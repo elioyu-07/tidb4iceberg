@@ -1,0 +1,241 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package executor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"iter"
+	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	plannercore "github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/privilege"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
+)
+
+type icebergScanExec struct {
+	exec.BaseExecutor
+	plan      *plannercore.PhysicalMemTable
+	cancel    context.CancelFunc
+	closeScan func() error
+	next      func() (arrow.RecordBatch, error, bool)
+	stop      func()
+	record    arrow.RecordBatch
+	row       int
+	ordinals  []int
+	stats     *icebergcatalog.ScanStats
+}
+
+func (e *icebergScanExec) Open(ctx context.Context) error {
+	vars := e.Ctx().GetSessionVars()
+	pm := privilege.GetPrivilegeManager(e.Ctx())
+	if pm != nil && !pm.RequestIcebergSelect(vars.ActiveRoles, e.plan.DBName.O, e.plan.Table.Name.O, e.plan.IcebergScan.PrivilegeKey) {
+		user, host := auth.GetUserAndHostName(vars.User)
+		return exeerrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, e.plan.Table.Name.O)
+	}
+	fields := make([]string, len(e.plan.Columns))
+	for i, col := range e.plan.Columns {
+		fields[i] = col.Name.O
+	}
+	ctx, e.cancel = context.WithCancel(ctx)
+	if vars.StmtCtx.RuntimeStatsColl != nil {
+		e.stats = &icebergcatalog.ScanStats{}
+	}
+	schema, records, closeScan, err := e.plan.IcebergScan.Open(ctx, fields, e.plan.IcebergFilter(), e.MaxChunkSize(), e.stats)
+	if err != nil {
+		e.cancel()
+		return err
+	}
+	e.ordinals = make([]int, len(fields))
+	for i, field := range fields {
+		index := schema.FieldIndices(field)
+		if len(index) != 1 {
+			e.cancel()
+			_ = closeScan()
+			return fmt.Errorf("Iceberg scan schema does not contain exactly one field named %q", field)
+		}
+		e.ordinals[i] = index[0]
+	}
+	e.closeScan = closeScan
+	e.next, e.stop = iter.Pull2(records)
+	e.row = 0
+	return nil
+}
+
+func (e *icebergScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
+	req.Reset()
+	stopCancel := context.AfterFunc(ctx, e.cancel)
+	defer stopCancel()
+	for !req.IsFull() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.record == nil {
+			record, err, ok := e.next()
+			if !ok || err != nil {
+				return err
+			}
+			e.record = record
+		}
+		for i, ordinal := range e.ordinals {
+			value := e.record.Column(ordinal)
+			if value.IsNull(e.row) {
+				req.AppendNull(i)
+				continue
+			}
+			if err := e.appendValue(req, i, value, e.row); err != nil {
+				return err
+			}
+		}
+		e.row++
+		if int64(e.row) == e.record.NumRows() {
+			e.record.Release()
+			e.record = nil
+			e.row = 0
+		}
+	}
+	return nil
+}
+
+func (e *icebergScanExec) Close() error {
+	if e.cancel != nil {
+		e.cancel()
+		e.cancel = nil
+	}
+	if e.record != nil {
+		e.record.Release()
+		e.record = nil
+	}
+	if e.stop != nil {
+		e.stop()
+		e.stop = nil
+	}
+	if e.closeScan != nil {
+		err := e.closeScan()
+		e.closeScan = nil
+		if e.stats != nil {
+			firstIO, opens, bytesRead, peakArrow := e.stats.Snapshot()
+			e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), &icebergRuntimeStats{
+				firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
+			})
+			e.stats = nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (e *icebergScanExec) appendValue(req *chunk.Chunk, col int, data arrow.Array, row int) error {
+	switch values := data.(type) {
+	case *array.Boolean:
+		var value int64
+		if values.Value(row) {
+			value = 1
+		}
+		req.AppendInt64(col, value)
+	case *array.Int32:
+		req.AppendInt64(col, int64(values.Value(row)))
+	case *array.Int64:
+		req.AppendInt64(col, values.Value(row))
+	case *array.Float32:
+		req.AppendFloat32(col, values.Value(row))
+	case *array.Float64:
+		req.AppendFloat64(col, values.Value(row))
+	case *array.String:
+		req.AppendString(col, values.Value(row))
+	case *array.LargeString:
+		req.AppendString(col, values.Value(row))
+	case *array.Binary:
+		req.AppendBytes(col, values.Value(row))
+	case *array.LargeBinary:
+		req.AppendBytes(col, values.Value(row))
+	case *array.Decimal128:
+		var decimal types.MyDecimal
+		scale := values.DataType().(*arrow.Decimal128Type).Scale
+		if err := decimal.FromString([]byte(values.Value(row).ToString(scale))); err != nil {
+			return err
+		}
+		req.AppendMyDecimal(col, &decimal)
+	case *array.Date32:
+		return e.appendTime(req, col, values.Value(row).ToTime(), mysql.TypeDate, 0)
+	case *array.Time64:
+		unit := values.DataType().(*arrow.Time64Type).Unit
+		if unit != arrow.Microsecond {
+			return fmt.Errorf("unexpected Iceberg time unit %s", unit)
+		}
+		req.AppendDuration(col, types.Duration{Duration: time.Duration(values.Value(row)) * time.Microsecond, Fsp: 6})
+	case *array.Timestamp:
+		dt := values.DataType().(*arrow.TimestampType)
+		value := values.Value(row).ToTime(dt.Unit).UTC()
+		tp := e.plan.Columns[col].GetType()
+		if tp == mysql.TypeTimestamp {
+			value = value.In(e.Ctx().GetSessionVars().Location())
+		}
+		return e.appendTime(req, col, value, tp, 6)
+	default:
+		return fmt.Errorf("unsupported Iceberg Arrow column type %s", data.DataType())
+	}
+	return nil
+}
+
+func (e *icebergScanExec) appendTime(req *chunk.Chunk, col int, input time.Time, tp byte, fsp int) error {
+	if input.Year() < 1 || input.Year() > 9999 {
+		return errors.New("Iceberg timestamp is outside the TiDB date range")
+	}
+	value := types.NewTime(types.FromGoTime(input), tp, fsp)
+	if err := value.Check(e.Ctx().GetSessionVars().StmtCtx.TypeCtx()); err != nil {
+		return err
+	}
+	req.AppendTime(col, value)
+	return nil
+}
+
+type icebergRuntimeStats struct {
+	firstIO                            time.Duration
+	files, opens, bytesRead, peakArrow int64
+}
+
+func (s *icebergRuntimeStats) String() string {
+	return fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d}",
+		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow)
+}
+
+func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
+	n := other.(*icebergRuntimeStats)
+	if s.firstIO == 0 || (n.firstIO != 0 && n.firstIO < s.firstIO) {
+		s.firstIO = n.firstIO
+	}
+	s.files += n.files
+	s.opens += n.opens
+	s.bytesRead += n.bytesRead
+	s.peakArrow = max(s.peakArrow, n.peakArrow)
+}
+
+func (s *icebergRuntimeStats) Clone() execdetails.RuntimeStats {
+	cloned := *s
+	return &cloned
+}
+
+func (*icebergRuntimeStats) Tp() int { return execdetails.TpIcebergRuntimeStats }

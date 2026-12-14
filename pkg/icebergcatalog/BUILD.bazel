@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "catalog.go",
         "columns.go",
+        "scan.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/icebergcatalog",
     visibility = ["//visibility:public"],
@@ -16,11 +17,19 @@ go_library(
         "//pkg/parser/mysql",
         "//pkg/privilege",
         "//pkg/types",
+        "@com_github_apache_arrow_go_v18//arrow",
+        "@com_github_apache_arrow_go_v18//arrow/compute",
+        "@com_github_apache_arrow_go_v18//arrow/memory",
         "@com_github_apache_iceberg_go//:iceberg-go",
         "@com_github_apache_iceberg_go//catalog",
         "@com_github_apache_iceberg_go//catalog/rest",
+        "@com_github_apache_iceberg_go//io",
+        "@com_github_apache_iceberg_go//io/gocloud/blobfs",
         "@com_github_apache_iceberg_go//table",
+        "@com_github_aws_aws_sdk_go_v2_config//:config",
+        "@com_github_aws_aws_sdk_go_v2_service_s3//:s3",
         "@com_github_google_uuid//:uuid",
+        "@dev_gocloud//blob/s3blob",
     ],
 )
 

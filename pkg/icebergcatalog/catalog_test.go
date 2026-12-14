@@ -15,12 +15,18 @@
 package icebergcatalog
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/stretchr/testify/require"
@@ -72,4 +78,76 @@ func TestCatalogReadOnlyOrigin(t *testing.T) {
 	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "fixture-token")
 	_, _, _, err = Open(context.Background(), cfg)
 	require.ErrorContains(t, err, "bearer authentication requires HTTPS")
+}
+
+func TestIcebergDataRoot(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "table")
+	require.NoError(t, os.Mkdir(root, 0700))
+	inside := filepath.Join(root, "inside")
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.WriteFile(inside, []byte("parquet"), 0600))
+	require.NoError(t, os.WriteFile(outside, []byte("outside"), 0600))
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "escape")))
+
+	cfg := config.IcebergCatalog{DataRoot: (&url.URL{Scheme: "file", Path: root}).String()}
+	fsys, owner, err := openDataRoot(context.Background(), cfg)
+	require.NoError(t, err)
+	defer owner.Close()
+
+	f, err := fsys.Open((&url.URL{Scheme: "file", Path: inside}).String())
+	require.NoError(t, err)
+	got, err := io.ReadAll(f)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.Equal(t, "parquet", string(got))
+
+	for _, location := range []string{
+		outside, root + "/../outside", root + "_other/file", root + "/escape", "s3://bucket/file",
+	} {
+		f, err := fsys.Open(location)
+		if f != nil {
+			_ = f.Close()
+		}
+		require.Error(t, err, location)
+	}
+	require.Error(t, fsys.Remove(inside))
+}
+
+func TestIcebergS3DataRoot(t *testing.T) {
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path != "/bucket/warehouse/data.parquet" {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, "data.parquet", time.Time{}, bytes.NewReader([]byte("parquet-range")))
+	}))
+	defer server.Close()
+	t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "fixture-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+	fsys, owner, err := openDataRoot(context.Background(), config.IcebergCatalog{DataRoot: "s3://bucket/warehouse"})
+	require.NoError(t, err)
+	defer owner.Close()
+	f, err := fsys.Open("s3://bucket/warehouse/data.parquet")
+	require.NoError(t, err)
+	buf := make([]byte, 5)
+	_, err = f.ReadAt(buf, 8)
+	require.NoError(t, err)
+	require.Equal(t, "range", string(buf))
+	require.NoError(t, f.Close())
+	before := requests.Load()
+	require.Greater(t, before, int64(0))
+
+	for _, location := range []string{"s3://other/warehouse/data.parquet", "s3://bucket/warehouse-other/data.parquet"} {
+		_, err := fsys.Open(location)
+		require.ErrorIs(t, err, errIcebergPath)
+	}
+	require.Equal(t, before, requests.Load())
 }

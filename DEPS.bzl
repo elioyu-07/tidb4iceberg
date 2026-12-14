@@ -246,8 +246,8 @@ def go_deps():
         name = "com_github_aws_aws_sdk_go",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/aws/aws-sdk-go",
-        sum = "h1:UJrkFq7es5CShfBwlWAC8DA077vp8PyVbQd3lqLiztE=",
-        version = "v1.55.7",
+        sum = "h1:JRmEUbU52aJQZ2AjX4q4Wu7t4uZjOu71uyNmaWlUkJQ=",
+        version = "v1.55.8",
     )
     go_repository(
         name = "com_github_aws_aws_sdk_go_v2",
@@ -290,6 +290,13 @@ def go_deps():
         importpath = "github.com/aws/aws-sdk-go-v2/feature/s3/manager",
         sum = "h1:2FFgK3oFA8PTNBjprLFfcmkgg7U9YuSimBvR64RUmiA=",
         version = "v1.19.0",
+    )
+    go_repository(
+        name = "com_github_aws_aws_sdk_go_v2_feature_s3_transfermanager",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager",
+        sum = "h1:I3mWvASaICc5c8vJ3ftYjroh7LT3jG0q/KtzSu5wW/s=",
+        version = "v0.4.1",
     )
     go_repository(
         name = "com_github_aws_aws_sdk_go_v2_internal_configsources",
@@ -386,8 +393,8 @@ def go_deps():
         name = "com_github_aws_aws_sdk_go_v2_service_kms",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/aws/aws-sdk-go-v2/service/kms",
-        sum = "h1:zJeUxFP7+XP52u23vrp4zMcVhShTWbNO8dHV6xCSvFo=",
-        version = "v1.41.2",
+        sum = "h1:s/zDSG/a/Su9aX+v0Ld9cimUCdkr5FWPmBV8owaEbZY=",
+        version = "v1.50.3",
     )
     go_repository(
         name = "com_github_aws_aws_sdk_go_v2_service_lightsail",
@@ -2098,6 +2105,13 @@ def go_deps():
         importpath = "github.com/google/uuid",
         sum = "h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=",
         version = "v1.6.0",
+    )
+    go_repository(
+        name = "com_github_google_wire",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/google/wire",
+        sum = "h1:JxUKI6+CVBgCO2WToKy/nQk0sS+amI9z9EjVmdaocj4=",
+        version = "v0.7.0",
     )
     go_repository(
         name = "com_github_googleapis_enterprise_certificate_proxy",
@@ -5536,6 +5550,13 @@ def go_deps():
         importpath = "cel.dev/expr",
         sum = "h1:K6j46C81hXtZQfuX60cVWQFBJahKSE2gfRbNuvr5bFs=",
         version = "v0.25.2",
+    )
+    go_repository(
+        name = "dev_gocloud",
+        build_file_proto_mode = "disable_global",
+        importpath = "gocloud.dev",
+        sum = "h1:niIuZwSjMtBx8K+ITB2s5kZullB13PGOS2ZoQPZxQ4Q=",
+        version = "v0.46.0",
     )
     go_repository(
         name = "in_gopkg_check_v1",

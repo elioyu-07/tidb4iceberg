@@ -17,6 +17,7 @@ package logicalop
 import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -42,10 +43,11 @@ import (
 type LogicalMemTable struct {
 	LogicalSchemaProducer
 
-	Extractor base.MemTablePredicateExtractor
-	DBName    pmodel.CIStr
-	TableInfo *model.TableInfo
-	Columns   []*model.ColumnInfo
+	Extractor   base.MemTablePredicateExtractor
+	DBName      pmodel.CIStr
+	TableInfo   *model.TableInfo
+	IcebergScan *icebergcatalog.ScanSource
+	Columns     []*model.ColumnInfo
 	// QueryTimeRange is used to specify the time range for metrics summary tables and inspection tables
 	// e.g: select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary;
 	//      select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary_by_label;
@@ -56,7 +58,11 @@ type LogicalMemTable struct {
 
 // Init initializes LogicalMemTable.
 func (p LogicalMemTable) Init(ctx base.PlanContext, offset int) *LogicalMemTable {
-	p.BaseLogicalPlan = NewBaseLogicalPlan(ctx, plancodec.TypeMemTableScan, &p, offset)
+	tp := plancodec.TypeMemTableScan
+	if p.IcebergScan != nil {
+		tp = plancodec.TypeIcebergScan
+	}
+	p.BaseLogicalPlan = NewBaseLogicalPlan(ctx, tp, &p, offset)
 	return &p
 }
 
@@ -91,7 +97,9 @@ func (p *LogicalMemTable) PruneColumns(parentUsedCols []*expression.Column, opt 
 		infoschema.ClusterTableDeadlocks,
 		infoschema.TableTables:
 	default:
-		return p, nil
+		if p.IcebergScan == nil {
+			return p, nil
+		}
 	}
 	prunedColumns := make([]*expression.Column, 0)
 	used := expression.GetUsedList(p.SCtx().GetExprCtx().GetEvalCtx(), parentUsedCols, p.Schema())

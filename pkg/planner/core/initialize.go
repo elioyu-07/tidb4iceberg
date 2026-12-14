@@ -190,7 +190,11 @@ func (p PhysicalIndexScan) Init(ctx base.PlanContext, offset int) *PhysicalIndex
 
 // Init initializes PhysicalMemTable.
 func (p PhysicalMemTable) Init(ctx base.PlanContext, stats *property.StatsInfo, offset int) *PhysicalMemTable {
-	p.BasePhysicalPlan = physicalop.NewBasePhysicalPlan(ctx, plancodec.TypeMemTableScan, &p, offset)
+	tp := plancodec.TypeMemTableScan
+	if p.IcebergScan != nil {
+		tp = plancodec.TypeIcebergScan
+	}
+	p.BasePhysicalPlan = physicalop.NewBasePhysicalPlan(ctx, tp, &p, offset)
 	p.SetStats(stats)
 	return &p
 }

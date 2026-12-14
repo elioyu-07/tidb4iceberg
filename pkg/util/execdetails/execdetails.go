@@ -1041,6 +1041,8 @@ const (
 	TpFKCascadeRuntimeStats
 	// TpRURuntimeStats is the tp for RURuntimeStats
 	TpRURuntimeStats
+	// TpIcebergRuntimeStats records Iceberg scan I/O and Arrow allocations.
+	TpIcebergRuntimeStats
 )
 
 // RuntimeStats is used to express the executor runtime information.

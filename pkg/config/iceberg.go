@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path"
 	"strings"
 	"unicode/utf8"
 )
@@ -28,6 +29,7 @@ type IcebergCatalog struct {
 	URI       string   `toml:"uri" json:"uri"`
 	Namespace []string `toml:"namespace" json:"namespace"`
 	Warehouse string   `toml:"warehouse" json:"warehouse"`
+	DataRoot  string   `toml:"data-root" json:"data-root"`
 }
 
 // Matches reports whether name is the configured schema alias.
@@ -37,7 +39,7 @@ func (c IcebergCatalog) Matches(name string) bool {
 
 // Valid checks the startup configuration without contacting the catalog.
 func (c IcebergCatalog) Valid() error {
-	if c.Schema == "" && c.URI == "" && len(c.Namespace) == 0 && c.Warehouse == "" {
+	if c.Schema == "" && c.URI == "" && len(c.Namespace) == 0 && c.Warehouse == "" && c.DataRoot == "" {
 		return nil
 	}
 	if !ValidIcebergIdentifier(c.Schema) || len(c.Namespace) == 0 {
@@ -59,7 +61,36 @@ func (c IcebergCatalog) Valid() error {
 	if u.Scheme != "https" && !(u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
 		return fmt.Errorf("iceberg catalog URI requires HTTPS or a loopback HTTP address")
 	}
+	if c.DataRoot != "" {
+		_, err := c.DataRootURL()
+		return err
+	}
 	return nil
+}
+
+// DataRootURL returns the configured read-only file or S3 prefix for scans.
+func (c IcebergCatalog) DataRootURL() (*url.URL, error) {
+	root, err := url.Parse(c.DataRoot)
+	if err != nil || root.User != nil || root.RawQuery != "" || root.ForceQuery || root.Fragment != "" || root.Opaque != "" {
+		return nil, fmt.Errorf("invalid iceberg data-root")
+	}
+	switch root.Scheme {
+	case "file":
+		if root.Host != "" || !path.IsAbs(root.Path) || path.Clean(root.Path) == "/" {
+			return nil, fmt.Errorf("iceberg file data-root requires an absolute directory below /")
+		}
+	case "s3":
+		if root.Host == "" || root.Host != root.Hostname() {
+			return nil, fmt.Errorf("iceberg S3 data-root requires a bucket")
+		}
+	default:
+		return nil, fmt.Errorf("iceberg scans require data-root with a file:// or s3:// URI")
+	}
+	root.Path = strings.TrimSuffix(root.Path, "/")
+	if root.Path != "" && path.Clean(root.Path) != root.Path {
+		return nil, fmt.Errorf("iceberg data-root path must be canonical")
+	}
+	return root, nil
 }
 
 // ValidIcebergIdentifier accepts names that can be addressed by a TiDB SQL identifier.

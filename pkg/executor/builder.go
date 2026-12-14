@@ -2276,6 +2276,9 @@ func (b *executorBuilder) getSnapshot() (kv.Snapshot, error) {
 }
 
 func (b *executorBuilder) buildMemTable(v *plannercore.PhysicalMemTable) exec.Executor {
+	if v.IcebergScan != nil {
+		return &icebergScanExec{BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()), plan: v}
+	}
 	switch v.DBName.L {
 	case util.MetricSchemaName.L:
 		return &MemTableReaderExec{

@@ -41,6 +41,8 @@ const (
 	TypeTableScan = "TableScan"
 	// TypeMemTableScan is the type of TableScan.
 	TypeMemTableScan = "MemTableScan"
+	// TypeIcebergScan is a root task over a pinned Iceberg snapshot.
+	TypeIcebergScan = "IcebergScan"
 	// TypeUnionScan is the type of UnionScan.
 	TypeUnionScan = "UnionScan"
 	// TypeIdxScan is the type of IndexScan.
@@ -207,6 +209,7 @@ const (
 	typeImportIntoID          int = 59
 	TypeScalarSubQueryID      int = 60
 	typeLocalIndexLookUpID    int = 61
+	typeIcebergScanID         int = 62
 )
 
 // TypeStringToPhysicalID converts the plan type string to plan id.
@@ -236,6 +239,8 @@ func TypeStringToPhysicalID(tp string) int {
 		return typeTableScanID
 	case TypeMemTableScan:
 		return typeMemTableScanID
+	case TypeIcebergScan:
+		return typeIcebergScanID
 	case TypeUnionScan:
 		return typeUnionScanID
 	case TypeIdxScan:
@@ -366,6 +371,8 @@ func PhysicalIDToTypeString(id int) string {
 		return TypeTableScan
 	case typeMemTableScanID:
 		return TypeMemTableScan
+	case typeIcebergScanID:
+		return TypeIcebergScan
 	case typeUnionScanID:
 		return TypeUnionScan
 	case typeIdxScanID:

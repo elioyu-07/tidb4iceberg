@@ -29,6 +29,7 @@ type TableNameW struct {
 	TableInfo *model.TableInfo
 	// ExternalPrivilegeKey identifies an Iceberg table without allocating a TiKV table ID.
 	ExternalPrivilegeKey string
+	IcebergScan          any
 }
 
 // NodeW is a wrapper around ast.Node to store resolve context.

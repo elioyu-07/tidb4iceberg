@@ -41,9 +41,6 @@ import (
 // ErrReadOnly is returned for statements that cannot operate on a mapped schema.
 var ErrReadOnly = errors.New("the Iceberg schema is read-only")
 
-// ErrScanUnavailable is returned until external scans can be planned and executed.
-var ErrScanUnavailable = errors.New("Iceberg row scans are not available")
-
 // Mapping returns an active mapping only when a native schema does not own the name.
 func Mapping(is infoschema.InfoSchema, name model.CIStr) (config.IcebergCatalog, bool) {
 	cfg := config.GetGlobalConfig().Iceberg

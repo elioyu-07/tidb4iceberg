@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -945,6 +946,7 @@ type PhysicalMemTable struct {
 
 	DBName         pmodel.CIStr
 	Table          *model.TableInfo
+	IcebergScan    *icebergcatalog.ScanSource
 	Columns        []*model.ColumnInfo
 	Extractor      base.MemTablePredicateExtractor
 	QueryTimeRange util.QueryTimeRange

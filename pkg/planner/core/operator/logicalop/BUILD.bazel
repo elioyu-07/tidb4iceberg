@@ -39,6 +39,7 @@ go_library(
     deps = [
         "//pkg/expression",
         "//pkg/expression/aggregation",
+        "//pkg/icebergcatalog",
         "//pkg/infoschema",
         "//pkg/kv",
         "//pkg/meta/model",

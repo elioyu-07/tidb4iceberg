@@ -486,3 +486,4 @@ tidb_enable_ddl = true
 # uri = "https://catalog.example.com"
 # namespace = ["analytics"]
 # warehouse = ""
+# data-root = "s3://example-warehouse/analytics"

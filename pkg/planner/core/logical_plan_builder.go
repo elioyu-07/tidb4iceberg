@@ -5071,8 +5071,9 @@ func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.
 }
 
 func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, asName *pmodel.CIStr) (base.LogicalPlan, error) {
-	if resolved := b.resolveCtx.GetTableName(tn); resolved != nil && resolved.ExternalPrivilegeKey != "" {
-		return nil, icebergcatalog.ErrScanUnavailable
+	if resolved := b.resolveCtx.GetTableName(tn); resolved != nil && resolved.IcebergScan != nil {
+		b.optFlag |= rule.FlagPredicateSimplification
+		return b.buildMemTable(ctx, tn.Schema, resolved.TableInfo, resolved.IcebergScan.(*icebergcatalog.ScanSource))
 	}
 	b.optFlag |= rule.FlagPredicateSimplification
 	dbName := tn.Schema
@@ -5114,7 +5115,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		if tn.TableSample != nil {
 			return nil, expression.ErrInvalidTableSample.GenWithStackByArgs("Unsupported TABLESAMPLE in virtual tables")
 		}
-		return b.buildMemTable(ctx, dbName, tableInfo)
+		return b.buildMemTable(ctx, dbName, tableInfo, nil)
 	}
 
 	tblName := *asName
@@ -5493,7 +5494,7 @@ func (b *PlanBuilder) timeRangeForSummaryTable() util.QueryTimeRange {
 	return util.QueryTimeRange{From: from, To: to}
 }
 
-func (b *PlanBuilder) buildMemTable(_ context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo) (base.LogicalPlan, error) {
+func (b *PlanBuilder) buildMemTable(_ context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, external *icebergcatalog.ScanSource) (base.LogicalPlan, error) {
 	// We can use the `TableInfo.Columns` directly because the memory table has
 	// a stable schema and there is no online DDL on the memory table.
 	schema := expression.NewSchema(make([]*expression.Column, 0, len(tableInfo.Columns))...)
@@ -5529,13 +5530,19 @@ func (b *PlanBuilder) buildMemTable(_ context.Context, dbName pmodel.CIStr, tabl
 
 	// NOTE: Add a `LogicalUnionScan` if we support update memory table in the future
 	p := logicalop.LogicalMemTable{
-		DBName:    dbName,
-		TableInfo: tableInfo,
-		Columns:   make([]*model.ColumnInfo, len(tableInfo.Columns)),
+		DBName:      dbName,
+		TableInfo:   tableInfo,
+		IcebergScan: external,
+		Columns:     make([]*model.ColumnInfo, len(tableInfo.Columns)),
 	}.Init(b.ctx, b.getSelectOffset())
 	p.SetSchema(schema)
 	p.SetOutputNames(names)
 	copy(p.Columns, tableInfo.Columns)
+
+	if external != nil {
+		p.Extractor = &icebergPredicateExtractor{}
+		return p, nil
+	}
 
 	// Some memory tables can receive some predicates
 	switch dbName.L {
