@@ -481,12 +481,14 @@ tidb_enable_ddl = true
 # data_root = '...'). The registration carries its own Catalog settings.
 #
 # [iceberg]
-# For registered tables that require Bearer authentication, set
-# TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN in the server environment. The token
-# applies to catalog_uri values matching this HTTPS base URI (before /v1),
-# with or without a final slash. Use a read-only credential. Set the URI and
-# token on all TiDB nodes that serve these tables.
+# The token for registered tables applies only to catalog_uri values matching
+# this HTTPS base URI (before /v1), with or without a final slash. Configure
+# the URI and a read-only token on all TiDB nodes that serve these tables.
 # registered-catalog-uri = "https://catalog.example.com"
+# The file contains the token and is read for each Catalog connection. Replace
+# it atomically to rotate the token. With no file configured, TiDB uses
+# TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN from the server environment.
+# registered-catalog-token-file = "/run/secrets/iceberg-catalog-token"
 #
 # The optional mapping below exposes one Iceberg REST Catalog namespace as a TiDB schema.
 # Set these values on all TiDB instances that serve the same cluster.

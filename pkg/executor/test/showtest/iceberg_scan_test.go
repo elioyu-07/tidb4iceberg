@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -319,6 +321,30 @@ func TestIcebergAuthenticatedRegistrationSQL(t *testing.T) {
 	require.Contains(t, showCreate, catalogURI)
 	require.NotContains(t, showCreate, rotatedToken)
 
+	tokenPath := filepath.Join(t.TempDir(), "catalog-token")
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Iceberg.RegisteredCatalogTokenFile = tokenPath
+	})
+	count := requests.Load()
+	err = admin.ExecToErr(query)
+	require.ErrorContains(t, err, "Iceberg registered Catalog token file could not be read")
+	require.NotContains(t, err.Error(), tokenPath)
+	require.NoError(t, os.WriteFile(tokenPath, []byte(" \n"), 0600))
+	admin.MustContainErrMsg(query, "Iceberg registered Catalog token file is empty")
+	require.Equal(t, count, requests.Load())
+
+	replaceTokenFile := func(token string) {
+		replacement := tokenPath + ".next"
+		require.NoError(t, os.WriteFile(replacement, []byte(token+"\n"), 0600))
+		require.NoError(t, os.Rename(replacement, tokenPath))
+		expectedToken.Store(token)
+	}
+	replaceTokenFile("first-file-token")
+	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
+	replaceTokenFile("second-file-token")
+	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
+
+	require.NoError(t, os.Remove(tokenPath))
 	admin.MustExec(fmt.Sprintf(registration, "anonymous_orders", server.URL+"/secured-public", warehouse))
 	admin.MustQuery("select id from test.anonymous_orders order by id").Check(testkit.Rows("1", "2"))
 }

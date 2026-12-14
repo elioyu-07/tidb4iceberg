@@ -1356,10 +1356,15 @@ func TestConfigExample(t *testing.T) {
 
 func TestIcebergRegisteredCatalogConfig(t *testing.T) {
 	conf := NewConfig()
-	metadata, err := toml.Decode("[iceberg]\nregistered-catalog-uri = \"https://catalog.example.com/api/\"\n", conf)
+	metadata, err := toml.Decode(`
+[iceberg]
+registered-catalog-uri = "https://catalog.example.com/api/"
+registered-catalog-token-file = "/run/secrets/catalog"
+`, conf)
 	require.NoError(t, err)
 	require.Empty(t, metadata.Undecoded())
 	require.Equal(t, "https://catalog.example.com/api/", conf.Iceberg.RegisteredCatalogURI)
+	require.Equal(t, "/run/secrets/catalog", conf.Iceberg.RegisteredCatalogTokenFile)
 	require.NoError(t, conf.Valid())
 
 	for _, uri := range []string{
@@ -1369,6 +1374,8 @@ func TestIcebergRegisteredCatalogConfig(t *testing.T) {
 		conf.Iceberg.RegisteredCatalogURI = uri
 		require.ErrorContains(t, conf.Valid(), "registered-catalog-uri requires a valid HTTPS Catalog URI")
 	}
+	conf.Iceberg.RegisteredCatalogURI = ""
+	require.ErrorContains(t, conf.Valid(), "registered-catalog-token-file requires registered-catalog-uri")
 }
 
 func TestStatsLoadLimit(t *testing.T) {

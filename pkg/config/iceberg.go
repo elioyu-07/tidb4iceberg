@@ -25,13 +25,15 @@ import (
 
 // IcebergCatalog configures REST Catalog access and an optional SQL schema mapping.
 type IcebergCatalog struct {
-	Schema               string   `toml:"schema" json:"schema"`
-	URI                  string   `toml:"uri" json:"uri"`
-	Namespace            []string `toml:"namespace" json:"namespace"`
-	Warehouse            string   `toml:"warehouse" json:"warehouse"`
-	DataRoot             string   `toml:"data-root" json:"data-root"`
-	AllowCreateTable     bool     `toml:"allow-create-table" json:"allow-create-table"`
-	RegisteredCatalogURI string   `toml:"registered-catalog-uri" json:"registered-catalog-uri"`
+	Schema           string   `toml:"schema" json:"schema"`
+	URI              string   `toml:"uri" json:"uri"`
+	Namespace        []string `toml:"namespace" json:"namespace"`
+	Warehouse        string   `toml:"warehouse" json:"warehouse"`
+	DataRoot         string   `toml:"data-root" json:"data-root"`
+	AllowCreateTable bool     `toml:"allow-create-table" json:"allow-create-table"`
+
+	RegisteredCatalogURI       string `toml:"registered-catalog-uri" json:"registered-catalog-uri"`
+	RegisteredCatalogTokenFile string `toml:"registered-catalog-token-file" json:"registered-catalog-token-file"`
 }
 
 // Matches reports whether name is the configured schema alias.
@@ -46,6 +48,8 @@ func (c IcebergCatalog) Valid() error {
 		if err != nil || u.Scheme != "https" {
 			return fmt.Errorf("iceberg registered-catalog-uri requires a valid HTTPS Catalog URI")
 		}
+	} else if c.RegisteredCatalogTokenFile != "" {
+		return fmt.Errorf("iceberg registered-catalog-token-file requires registered-catalog-uri")
 	}
 	if c.Schema == "" && c.URI == "" && len(c.Namespace) == 0 && c.Warehouse == "" && c.DataRoot == "" && !c.AllowCreateTable {
 		return nil

@@ -86,14 +86,9 @@ func LoadRegistered(ctx context.Context, schema string, source *model.IcebergTab
 	if err != nil {
 		return nil, cfg, err
 	}
-	// Bind the registration credential to the operator-configured Catalog base URI.
-	var token string
-	registeredURI := config.GetGlobalConfig().Iceberg.RegisteredCatalogURI
-	if registeredURI != "" && strings.TrimSuffix(cfg.URI, "/") == strings.TrimSuffix(registeredURI, "/") {
-		token = os.Getenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN")
-		if token == "" {
-			return nil, cfg, errors.New("Iceberg registered Catalog requires TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN")
-		}
+	token, err := registeredCatalogToken(cfg.URI)
+	if err != nil {
+		return nil, cfg, err
 	}
 	ctx, catalog, closeCatalog, err := openCatalog(ctx, cfg, false, token)
 	if err != nil {
@@ -111,6 +106,32 @@ func LoadRegistered(ctx context.Context, schema string, source *model.IcebergTab
 		return nil, cfg, err
 	}
 	return tbl, cfg, nil
+}
+
+func registeredCatalogToken(uri string) (string, error) {
+	cfg := config.GetGlobalConfig().Iceberg
+	// Bind the credential to the operator-configured Catalog base URI.
+	if cfg.RegisteredCatalogURI == "" || strings.TrimSuffix(uri, "/") != strings.TrimSuffix(cfg.RegisteredCatalogURI, "/") {
+		return "", nil
+	}
+	if cfg.RegisteredCatalogTokenFile == "" {
+		token := os.Getenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN")
+		if token == "" {
+			return "", errors.New("Iceberg registered Catalog requires a token file or TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN")
+		}
+		return token, nil
+	}
+
+	// Read the file for each Catalog connection so atomic replacement rotates the token.
+	data, err := os.ReadFile(cfg.RegisteredCatalogTokenFile)
+	if err != nil {
+		return "", errors.New("Iceberg registered Catalog token file could not be read")
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", errors.New("Iceberg registered Catalog token file is empty")
+	}
+	return token, nil
 }
 
 // RegisteredPrivilegeKey scopes SELECT to the lifetime of a TiDB registration.
