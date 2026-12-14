@@ -147,8 +147,11 @@ func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *tabl
 
 func TestIcebergRegistrationSQL(t *testing.T) {
 	defer config.RestoreFunc()()
-	config.UpdateGlobal(func(c *config.Config) { c.Iceberg = config.IcebergCatalog{} })
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Iceberg = config.IcebergCatalog{RegisteredCatalogURI: "https://catalog.example.com"}
+	})
 	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "startup-catalog-only")
+	t.Setenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN", "registered-catalog-only")
 	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
 	before, after := makeIcebergScanFixture(t, warehouse)
 	var current atomic.Pointer[table.Table]
@@ -156,7 +159,7 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	var loads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
-			t.Error("registration must use read-only REST requests without the startup Catalog credential")
+			t.Error("unconfigured Catalog must receive read-only requests without credentials")
 			http.Error(w, "unexpected request", http.StatusForbidden)
 			return
 		}
@@ -234,4 +237,88 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	admin.MustExec(showCreate)
 	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
 	admin.MustQuery("select count(*) from sales.orders_ext").Check(testkit.Rows("2"))
+}
+
+func TestIcebergAuthenticatedRegistrationSQL(t *testing.T) {
+	defer config.RestoreFunc()()
+	const originalToken = "original-fixture-token"
+	const rotatedToken = "rotated-fixture-token"
+	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "startup-catalog-only")
+	t.Setenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN", "")
+	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
+	source, _ := makeIcebergScanFixture(t, warehouse)
+	var expectedToken atomic.Value
+	expectedToken.Store(originalToken)
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodGet {
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+			return
+		}
+		base, route, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		var authorization string
+		switch base {
+		case "secured":
+			authorization = "Bearer " + expectedToken.Load().(string)
+		case "secured-public":
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != authorization {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"error":{"type":"NotAuthorizedException","message":"fixture-private-message","code":401}}`)
+			return
+		}
+		switch route {
+		case "v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "v1/namespaces/analytics/tables/orders":
+			writeCreatedTable(w, source, nil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	originalTransport := http.DefaultTransport
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	http.DefaultTransport = transport
+	defer func() {
+		http.DefaultTransport = originalTransport
+		transport.CloseIdleConnections()
+	}()
+	catalogURI := server.URL + "/secured"
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Iceberg = config.IcebergCatalog{RegisteredCatalogURI: catalogURI + "/"}
+	})
+	require.NoError(t, config.GetGlobalConfig().Iceberg.Valid())
+
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	const registration = "create external table test.%s using iceberg options " +
+		"(catalog_uri = '%s', namespace = 'analytics', table_name = 'orders', data_root = '%s')"
+	ddl := fmt.Sprintf(registration, "secured_orders", catalogURI, warehouse)
+	admin.MustContainErrMsg(ddl, "Iceberg registered Catalog requires")
+	require.Zero(t, requests.Load())
+	t.Setenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN", originalToken)
+	admin.MustExec(ddl)
+	const query = "select id from test.secured_orders order by id"
+	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
+
+	expectedToken.Store(rotatedToken)
+	err := admin.ExecToErr(query)
+	require.ErrorContains(t, err, "Iceberg REST Catalog connect failed")
+	require.NotContains(t, err.Error(), "fixture-private-message")
+	require.NotContains(t, err.Error(), originalToken)
+	t.Setenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN", rotatedToken)
+	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
+	showCreate := admin.MustQuery("show create table test.secured_orders").Rows()[0][1].(string)
+	require.Contains(t, showCreate, catalogURI)
+	require.NotContains(t, showCreate, rotatedToken)
+
+	admin.MustExec(fmt.Sprintf(registration, "anonymous_orders", server.URL+"/secured-public", warehouse))
+	admin.MustQuery("select id from test.anonymous_orders order by id").Check(testkit.Rows("1", "2"))
 }

@@ -23,14 +23,15 @@ import (
 	"unicode/utf8"
 )
 
-// IcebergCatalog maps one REST Catalog namespace to a SQL schema.
+// IcebergCatalog configures REST Catalog access and an optional SQL schema mapping.
 type IcebergCatalog struct {
-	Schema           string   `toml:"schema" json:"schema"`
-	URI              string   `toml:"uri" json:"uri"`
-	Namespace        []string `toml:"namespace" json:"namespace"`
-	Warehouse        string   `toml:"warehouse" json:"warehouse"`
-	DataRoot         string   `toml:"data-root" json:"data-root"`
-	AllowCreateTable bool     `toml:"allow-create-table" json:"allow-create-table"`
+	Schema               string   `toml:"schema" json:"schema"`
+	URI                  string   `toml:"uri" json:"uri"`
+	Namespace            []string `toml:"namespace" json:"namespace"`
+	Warehouse            string   `toml:"warehouse" json:"warehouse"`
+	DataRoot             string   `toml:"data-root" json:"data-root"`
+	AllowCreateTable     bool     `toml:"allow-create-table" json:"allow-create-table"`
+	RegisteredCatalogURI string   `toml:"registered-catalog-uri" json:"registered-catalog-uri"`
 }
 
 // Matches reports whether name is the configured schema alias.
@@ -40,6 +41,12 @@ func (c IcebergCatalog) Matches(name string) bool {
 
 // Valid checks the startup configuration without contacting the catalog.
 func (c IcebergCatalog) Valid() error {
+	if c.RegisteredCatalogURI != "" {
+		u, err := parseIcebergCatalogURI(c.RegisteredCatalogURI)
+		if err != nil || u.Scheme != "https" {
+			return fmt.Errorf("iceberg registered-catalog-uri requires a valid HTTPS Catalog URI")
+		}
+	}
 	if c.Schema == "" && c.URI == "" && len(c.Namespace) == 0 && c.Warehouse == "" && c.DataRoot == "" && !c.AllowCreateTable {
 		return nil
 	}
@@ -55,9 +62,9 @@ func (c IcebergCatalog) Valid() error {
 			return fmt.Errorf("invalid iceberg namespace component")
 		}
 	}
-	u, err := url.Parse(c.URI)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return fmt.Errorf("invalid iceberg catalog URI")
+	u, err := parseIcebergCatalogURI(c.URI)
+	if err != nil {
+		return err
 	}
 	if u.Scheme != "https" && !(u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
 		return fmt.Errorf("iceberg catalog URI requires HTTPS or a loopback HTTP address")
@@ -67,6 +74,14 @@ func (c IcebergCatalog) Valid() error {
 		return err
 	}
 	return nil
+}
+
+func parseIcebergCatalogURI(uri string) (*url.URL, error) {
+	u, err := url.Parse(uri)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, fmt.Errorf("invalid iceberg catalog URI")
+	}
+	return u, nil
 }
 
 // DataRootURL returns the configured read-only file or S3 prefix for scans.

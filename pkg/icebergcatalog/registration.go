@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
@@ -85,8 +86,16 @@ func LoadRegistered(ctx context.Context, schema string, source *model.IcebergTab
 	if err != nil {
 		return nil, cfg, err
 	}
-	// A DDL-supplied endpoint must never receive the startup Catalog's bearer token.
-	ctx, catalog, closeCatalog, err := openCatalog(ctx, cfg, false, "")
+	// Bind the registration credential to the operator-configured Catalog base URI.
+	var token string
+	registeredURI := config.GetGlobalConfig().Iceberg.RegisteredCatalogURI
+	if registeredURI != "" && strings.TrimSuffix(cfg.URI, "/") == strings.TrimSuffix(registeredURI, "/") {
+		token = os.Getenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN")
+		if token == "" {
+			return nil, cfg, errors.New("Iceberg registered Catalog requires TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN")
+		}
+	}
+	ctx, catalog, closeCatalog, err := openCatalog(ctx, cfg, false, token)
 	if err != nil {
 		return nil, cfg, err
 	}

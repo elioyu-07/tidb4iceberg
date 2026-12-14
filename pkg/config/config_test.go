@@ -1354,6 +1354,23 @@ func TestConfigExample(t *testing.T) {
 	}
 }
 
+func TestIcebergRegisteredCatalogConfig(t *testing.T) {
+	conf := NewConfig()
+	metadata, err := toml.Decode("[iceberg]\nregistered-catalog-uri = \"https://catalog.example.com/api/\"\n", conf)
+	require.NoError(t, err)
+	require.Empty(t, metadata.Undecoded())
+	require.Equal(t, "https://catalog.example.com/api/", conf.Iceberg.RegisteredCatalogURI)
+	require.NoError(t, conf.Valid())
+
+	for _, uri := range []string{
+		"http://127.0.0.1/catalog",
+		"https://catalog.example.com/api?extra=1",
+	} {
+		conf.Iceberg.RegisteredCatalogURI = uri
+		require.ErrorContains(t, conf.Valid(), "registered-catalog-uri requires a valid HTTPS Catalog URI")
+	}
+}
+
 func TestStatsLoadLimit(t *testing.T) {
 	conf := NewConfig()
 	checkConcurrencyValid := func(concurrency int, shouldBeValid bool) {

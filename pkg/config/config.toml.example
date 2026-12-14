@@ -480,13 +480,20 @@ tidb_enable_ddl = true
 # ICEBERG OPTIONS (catalog_uri = '...', namespace = '...', table_name = '...',
 # data_root = '...'). The registration carries its own Catalog settings.
 #
+# [iceberg]
+# For registered tables that require Bearer authentication, set
+# TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN in the server environment. The token
+# applies to catalog_uri values matching this HTTPS base URI (before /v1),
+# with or without a final slash. Use a read-only credential. Set the URI and
+# token on all TiDB nodes that serve these tables.
+# registered-catalog-uri = "https://catalog.example.com"
+#
 # The optional mapping below exposes one Iceberg REST Catalog namespace as a TiDB schema.
 # Set these values on all TiDB instances that serve the same cluster.
 # For bearer authentication, set TIDB_ICEBERG_CATALOG_TOKEN in the server
 # environment and use an HTTPS URI. The URI is the base URL before /v1.
 # Use a catalog credential scoped to this namespace. Enable CREATE EXTERNAL
 # TABLE only if the Catalog may create v2 tables beneath data-root.
-# [iceberg]
 # schema = "lake"
 # uri = "https://catalog.example.com"
 # namespace = ["analytics"]
