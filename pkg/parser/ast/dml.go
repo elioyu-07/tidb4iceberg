@@ -283,6 +283,8 @@ type TableName struct {
 	TableSample    *TableSample
 	// AS OF is used to see the data as it was at a specific point in time.
 	AsOf *AsOfClause
+	// Version selects a historical version of an external table.
+	Version *TableVersion
 	// IsAlias is true if this table name is an alias.
 	//  sometime, we need to distinguish the table name is an alias or not.
 	//   for example ```delete tt1 from t1 tt1,(select max(id) id from t2)tt2 where tt1.id<=tt2.id```
@@ -335,9 +337,28 @@ func (n *TableName) restoreIndexHints(ctx *format.RestoreCtx) error {
 	return nil
 }
 
+// TableVersion is the literal in a FOR VERSION AS OF clause.
+type TableVersion struct {
+	Value  string
+	Quoted bool
+}
+
+func (n *TableName) restoreVersion(ctx *format.RestoreCtx) {
+	if n.Version == nil {
+		return
+	}
+	ctx.WriteKeyWord(" FOR VERSION AS OF ")
+	if n.Version.Quoted {
+		ctx.WriteString(n.Version.Value)
+	} else {
+		ctx.WritePlain(n.Version.Value)
+	}
+}
+
 func (n *TableName) Restore(ctx *format.RestoreCtx) error {
 	n.restoreName(ctx)
 	n.restorePartitions(ctx)
+	n.restoreVersion(ctx)
 	if err := n.restoreIndexHints(ctx); err != nil {
 		return err
 	}
@@ -579,6 +600,7 @@ func (n *TableSource) Restore(ctx *format.RestoreCtx) error {
 
 		tn.restoreName(ctx)
 		tn.restorePartitions(ctx)
+		tn.restoreVersion(ctx)
 
 		if asName := n.AsName.String(); asName != "" {
 			ctx.WriteKeyWord(" AS ")
@@ -3115,6 +3137,7 @@ const (
 	ShowDistributionJobs
 	ShowDistributions
 	ShowAffinity
+	ShowSnapshots
 )
 
 const (
@@ -3208,6 +3231,11 @@ func (n *ShowStmt) Restore(ctx *format.RestoreCtx) error {
 	switch n.Tp {
 	case ShowBinlogStatus:
 		ctx.WriteKeyWord("BINARY LOG STATUS")
+	case ShowSnapshots:
+		ctx.WriteKeyWord("SNAPSHOTS FROM ")
+		if err := n.Table.Restore(ctx); err != nil {
+			return errors.Annotate(err, "An error occurred while restore ShowStmt.Table")
+		}
 	case ShowCreateTable:
 		ctx.WriteKeyWord("CREATE TABLE ")
 		if err := n.Table.Restore(ctx); err != nil {

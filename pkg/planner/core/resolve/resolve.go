@@ -18,6 +18,8 @@
 package resolve
 
 import (
+	"time"
+
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 )
@@ -30,6 +32,15 @@ type TableNameW struct {
 	// ExternalPrivilegeKey identifies an Iceberg table for SELECT checks.
 	ExternalPrivilegeKey string
 	IcebergScan          any
+	Snapshots            []Snapshot
+}
+
+// Snapshot is a retained external table version displayed by SHOW SNAPSHOTS.
+type Snapshot struct {
+	Version     string
+	CommittedAt time.Time
+	Operation   string
+	IsCurrent   bool
 }
 
 // NodeW is a wrapper around ast.Node to store resolve context.
@@ -97,13 +108,13 @@ func (c *Context) GetTableNames() map[*ast.TableName]*TableNameW {
 	return c.tableNames
 }
 
-// HasIcebergScan reports whether resolving the statement pinned an Iceberg snapshot.
-func (c *Context) HasIcebergScan() bool {
+// UsesIcebergSnapshots reports whether the resolved statement scans or lists Iceberg snapshots.
+func (c *Context) UsesIcebergSnapshots() bool {
 	if c == nil {
 		return false
 	}
 	for _, table := range c.tableNames {
-		if table.IcebergScan != nil {
+		if table.IcebergScan != nil || table.Snapshots != nil {
 			return true
 		}
 	}

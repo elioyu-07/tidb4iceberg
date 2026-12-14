@@ -6078,6 +6078,14 @@ func buildShowSchema(s *ast.ShowStmt, isView bool, isSequence bool) (schema *exp
 		ftypes = []byte{mysql.TypeVarchar, mysql.TypeVarchar, mysql.TypeLonglong,
 			mysql.TypeVarchar, mysql.TypeVarchar, mysql.TypeLonglong, mysql.TypeVarchar}
 		flags = []uint{0, 0, mysql.UnsignedFlag | mysql.NotNullFlag, 0, 0, 0, 0}
+	case ast.ShowSnapshots:
+		schema, names := convert2OutputSchemasAndNames(
+			[]string{"version", "committed_at", "operation", "is_current"},
+			[]byte{mysql.TypeVarchar, mysql.TypeDatetime, mysql.TypeVarchar, mysql.TypeTiny}, nil,
+		)
+		schema.Columns[1].RetType.SetDecimal(3)
+		schema.Columns[1].RetType.SetFlen(23)
+		return schema, names
 	case ast.ShowCreateTable, ast.ShowCreateSequence:
 		if isSequence {
 			names = []string{"Sequence", "Create Sequence"}

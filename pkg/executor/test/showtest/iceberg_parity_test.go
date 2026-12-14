@@ -43,6 +43,7 @@ func TestIcebergSparkParity(t *testing.T) {
 	require.NoError(t, err)
 	var cases []struct {
 		Name             string
+		Table            string
 		Columns          []string
 		Snapshot         int64
 		MetadataLocation string `json:"metadata_location"`
@@ -58,6 +59,7 @@ func TestIcebergSparkParity(t *testing.T) {
 		Metadata json.RawMessage `json:"metadata"`
 	}
 	tables := make(map[string]loadResponse, len(cases))
+	history := make(map[string]string)
 	for _, tc := range cases {
 		location, err := url.Parse(tc.MetadataLocation)
 		require.NoError(t, err)
@@ -71,6 +73,8 @@ func TestIcebergSparkParity(t *testing.T) {
 		require.Equal(t, tc.Snapshot, snapshot.ID, tc.Name)
 		require.NotContains(t, tables, tc.Name)
 		tables[tc.Name] = loadResponse{Location: tc.MetadataLocation, Metadata: metadata}
+		history[tc.Table] = "history_" + tc.Table
+		tables[history[tc.Table]] = tables[tc.Name]
 	}
 
 	const tablePath = "/v1/namespaces/checks/tables/"
@@ -107,6 +111,11 @@ func TestIcebergSparkParity(t *testing.T) {
 			"(catalog_uri = '%s', namespace = 'checks', table_name = '%s', data_root = '%s')",
 			alias, server.URL, source, warehouse))
 	}
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	for _, name := range history {
+		register(admin, "test."+name, name)
+	}
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			t.Logf("compare Iceberg snapshot %d", tc.Snapshot)
@@ -115,10 +124,10 @@ func TestIcebergSparkParity(t *testing.T) {
 			tk.MustExec(fmt.Sprintf("set time_zone = '%s'", tc.TimeZone))
 			alias := "test." + tc.Name
 			register(tk, alias, tc.Name)
-			query := fmt.Sprintf("select %s from %s", strings.Join(tc.Columns, ", "), alias)
+			var predicate string
 			if len(tc.Predicate) != 0 {
 				require.Len(t, tc.Predicate, 2)
-				query += fmt.Sprintf(" where %s = '%s'", tc.Predicate[0], tc.Predicate[1])
+				predicate = fmt.Sprintf(" where %s = '%s'", tc.Predicate[0], tc.Predicate[1])
 			}
 			expected := make([][]any, len(tc.Rows))
 			for i, row := range tc.Rows {
@@ -131,6 +140,11 @@ func TestIcebergSparkParity(t *testing.T) {
 					}
 				}
 			}
+			projection := strings.Join(tc.Columns, ", ")
+			query := fmt.Sprintf("select %s from %s%s", projection, alias, predicate)
+			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
+			// Resolve every retained version using the same registration and latest metadata.
+			query = fmt.Sprintf("select %s from test.%s for version as of %d%s", projection, history[tc.Table], tc.Snapshot, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
 		})
 	}

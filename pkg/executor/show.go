@@ -190,6 +190,8 @@ func (e *ShowExec) fetchAll(ctx context.Context) error {
 		return e.fetchShowColumns(ctx)
 	case ast.ShowConfig:
 		return e.fetchShowClusterConfigs()
+	case ast.ShowSnapshots:
+		return e.fetchShowSnapshots()
 	case ast.ShowCreateTable:
 		return e.fetchShowCreateTable()
 	case ast.ShowCreateSequence:
@@ -1636,6 +1638,27 @@ func (e *ShowExec) fetchShowClusterConfigs() error {
 			row = append(row, item.GetString())
 		}
 		e.appendRow(row)
+	}
+	return nil
+}
+
+func (e *ShowExec) fetchShowSnapshots() error {
+	vars := e.Ctx().GetSessionVars()
+	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
+		!pm.RequestIcebergSelect(vars.ActiveRoles, e.Table.Schema.O, e.Table.Name.O, e.Table.ExternalPrivilegeKey) {
+		return e.tableAccessDenied("SELECT", e.Table.Name.O)
+	}
+	for _, snapshot := range e.Table.Snapshots {
+		var operation any
+		if snapshot.Operation != "" {
+			operation = snapshot.Operation
+		}
+		isCurrent := 0
+		if snapshot.IsCurrent {
+			isCurrent = 1
+		}
+		committedAt := types.NewTime(types.FromGoTime(snapshot.CommittedAt), mysql.TypeDatetime, 3)
+		e.appendRow([]any{snapshot.Version, committedAt, operation, isCurrent})
 	}
 	return nil
 }

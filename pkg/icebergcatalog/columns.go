@@ -28,6 +28,22 @@ import (
 
 // TableInfo translates Iceberg field IDs and public columns for SQL name resolution.
 func TableInfo(tbl *table.Table) (*model.TableInfo, error) {
+	return tableInfo(tbl, tbl.Schema())
+}
+
+// TableInfo returns the schema the SQL planner should use for this scan.
+func (s *ScanSource) TableInfo() (*model.TableInfo, error) {
+	if s.snapshotID == 0 {
+		return TableInfo(s.Table)
+	}
+	schema, err := s.Table.Scan(table.WithSnapshotID(s.snapshotID)).Projection()
+	if err != nil {
+		return nil, err
+	}
+	return tableInfo(s.Table, schema)
+}
+
+func tableInfo(tbl *table.Table, schema *iceberg.Schema) (*model.TableInfo, error) {
 	if tbl.Metadata().Version() < 1 || tbl.Metadata().Version() > 2 {
 		return nil, fmt.Errorf("unsupported Iceberg format version %d", tbl.Metadata().Version())
 	}
@@ -37,7 +53,7 @@ func TableInfo(tbl *table.Table) (*model.TableInfo, error) {
 		Charset: mysql.DefaultCharset, Collate: mysql.DefaultCollationName,
 	}
 	seen := make(map[string]struct{})
-	for offset, field := range tbl.Schema().Fields() {
+	for offset, field := range schema.Fields() {
 		name := pmodel.NewCIStr(field.Name)
 		if _, exists := seen[name.L]; exists || !config.ValidIcebergIdentifier(name.O) {
 			return nil, fmt.Errorf("invalid or ambiguous Iceberg column name %q", name.O)

@@ -13,7 +13,16 @@ TILAKE_ICEBERG_FIXTURE_DIR="$fixture_dir" go test -tags=intest -count=1 -v \
   -run '^(TestIceberg|TestCatalogReadOnlyOrigin)' ./pkg/icebergcatalog ./pkg/executor/test/showtest
 ```
 
-Prepared SELECT resolves the current snapshot at each execution and bypasses the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
+Iceberg prepared statements resolve Catalog metadata at each execution and bypass the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
+
+## Historical reads
+
+```sql
+SHOW SNAPSHOTS FROM sales.orders_ext;
+SELECT * FROM sales.orders_ext FOR VERSION AS OF 2772380552246127692;
+```
+
+Both statements require SELECT on the external table. The list contains retained versions ordered by commit time, newest first. The columns are `version`, `committed_at` (UTC with millisecond precision), `operation`, and `is_current` (1 for the current snapshot). Copy the positive decimal `version` into the query with or without quotes. Historical reads use the snapshot's rows and its recorded schema. Older snapshots without a schema ID use the current table schema. An unknown or expired version returns an error. The clause applies to one table reference, and the usual Iceberg autocommit SELECT requirements still apply.
 
 ## End-to-end read-only smoke test
 
@@ -23,4 +32,4 @@ Use the Spark fixture generated above, Python 3, OpenSSL, a MySQL-compatible com
 python tests/iceberg/readonly_smoke.py --fixture-dir "$fixture_dir" --bin-dir /path/to/bin
 ```
 
-The command starts an isolated loopback cluster and an HTTPS REST Catalog. It registers a Spark-written Iceberg v2 table, compares the rows with Spark, and runs a filter, aggregate, and TiKV JOIN through the MySQL protocol. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The same session executes the same prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.
+The command starts an isolated loopback cluster and an HTTPS REST Catalog. It registers a Spark-written Iceberg v2 table, compares the rows with Spark, and runs a filter, aggregate, and TiKV JOIN through the MySQL protocol. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The test checks the snapshot list before and after publication and compares both explicit versions with Spark. The same session executes the prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.

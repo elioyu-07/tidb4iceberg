@@ -278,6 +278,26 @@ func (s *Scanner) Lex(v *yySymType) int {
 		s.lastKeyword = memberof
 		return memberof
 	}
+	// Keep VERSION and SNAPSHOTS usable as identifiers and function names.
+	if tok == forKwd || tok == show {
+		word, following, compound := "VERSION", as, forVersion
+		if tok == show {
+			word, following, compound = "SNAPSHOTS", from, showSnapshots
+		}
+		// Look ahead without changing comment state or reporting warnings twice.
+		lookahead := *s
+		lookahead.buf = bytes.Buffer{}
+		lookahead.errs, lookahead.warns = nil, nil
+		next, _, lit := lookahead.scan()
+		if next == identifier && strings.EqualFold(lit, word) && lookahead.getNextToken() == following {
+			_, pos, lit = s.scan()
+			v.ident = fmt.Sprintf("%s %s", v.ident, lit)
+			s.lastScanOffset = pos.Offset
+			v.offset = pos.Offset
+			s.lastKeyword = compound
+			return compound
+		}
+	}
 	if tok == to {
 		tok1, tok2 := s.getNextTwoTokens()
 		if tok1 == timestampType && tok2 == stringLit {

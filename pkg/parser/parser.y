@@ -26,6 +26,7 @@
 package parser
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -54,6 +55,8 @@ import (
 	/*yy:token "%c"     */
 	identifier           "identifier"
 	asof                 "AS OF"
+	forVersion           "FOR VERSION"
+	showSnapshots        "SHOW SNAPSHOTS"
 	toTimestamp          "TO TIMESTAMP"
 	toTSO                "TO TSO"
 	memberof             "MEMBER OF"
@@ -1199,6 +1202,7 @@ import (
 	HavingClause                           "HAVING clause"
 	AsOfClause                             "AS OF clause"
 	AsOfClauseOpt                          "AS OF clause optional"
+	TableVersion                           "table version literal"
 	HandleRange                            "handle range"
 	HandleRangeList                        "handle range list"
 	IfExists                               "If Exists"
@@ -9965,6 +9969,12 @@ TableFactor:
 		}
 		$$ = &ast.TableSource{Source: tn, AsName: $3.(model.CIStr)}
 	}
+|	TableName forVersion asof TableVersion TableAsNameOpt
+	{
+		tn := $1.(*ast.TableName)
+		tn.Version = $4.(*ast.TableVersion)
+		$$ = &ast.TableSource{Source: tn, AsName: $5.(model.CIStr)}
+	}
 |	SubSelect TableAsNameOpt
 	{
 		resultNode := $1.(*ast.SubqueryExpr).Query
@@ -9983,6 +9993,16 @@ TableFactor:
 		j := $2.(*ast.Join)
 		j.ExplicitParens = true
 		$$ = $2
+	}
+
+TableVersion:
+	intLit
+	{
+		$$ = &ast.TableVersion{Value: fmt.Sprint($1)}
+	}
+|	stringLit
+	{
+		$$ = &ast.TableVersion{Value: $1, Quoted: true}
 	}
 
 PartitionNameListOpt:
@@ -11578,6 +11598,10 @@ ShowStmt:
 			}
 		}
 		$$ = stmt
+	}
+|	showSnapshots "FROM" TableName
+	{
+		$$ = &ast.ShowStmt{Tp: ast.ShowSnapshots, Table: $3.(*ast.TableName)}
 	}
 |	"SHOW" "CREATE" "TABLE" TableName
 	{

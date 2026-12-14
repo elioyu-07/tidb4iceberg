@@ -7313,6 +7313,16 @@ func TestAsOfClause(t *testing.T) {
 	RunTest(t, table, false)
 }
 
+func TestExternalTableVersions(t *testing.T) {
+	RunTest(t, []testCase{
+		{"show snapshots from sales.orders_ext", true, "SHOW SNAPSHOTS FROM `sales`.`orders_ext`"},
+		{"select * from sales.orders_ext for version as of 2772380552246127692", true, "SELECT * FROM `sales`.`orders_ext` FOR VERSION AS OF 2772380552246127692"},
+		{"select v.id from orders for /* version */ version as of '20261214012301' v", true, "SELECT `v`.`id` FROM `orders` FOR VERSION AS OF '20261214012301' AS `v`"},
+		{"select version(), snapshots from version for update", true, "SELECT VERSION(),`snapshots` FROM `version` FOR UPDATE"},
+		{"select * from orders for version as of null", false, ""},
+	}, false)
+}
+
 // For `PARTITION BY [LINEAR] KEY ALGORITHM` syntax
 func TestPartitionKeyAlgorithm(t *testing.T) {
 	table := []testCase{

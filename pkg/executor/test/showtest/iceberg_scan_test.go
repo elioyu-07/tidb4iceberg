@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -234,8 +235,41 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	admin.MustQuery("select n.id from test.orders_ext n join sales.orders_ext e on e.id = n.id").Check(testkit.Rows("2"))
 	admin.MustQuery("select id from test.orders_ext order by id").Check(testkit.Rows("2", "9"))
 
+	old := before.CurrentSnapshot()
+	newest := after.CurrentSnapshot()
+	snapshotRow := func(snap *table.Snapshot, current int) string {
+		return fmt.Sprintf("%d|%s|append|%d", snap.SnapshotID, time.UnixMilli(snap.TimestampMs).UTC().Format("2006-01-02 15:04:05.000"), current)
+	}
+	olderRow, latestRow := snapshotRow(old, 0), snapshotRow(newest, 1)
+	expectedSnapshots := testkit.RowsWithSep("|", latestRow, olderRow)
+	if newest.TimestampMs == old.TimestampMs && newest.SnapshotID < old.SnapshotID {
+		expectedSnapshots = testkit.RowsWithSep("|", olderRow, latestRow)
+	}
+	const showSnapshots = "show snapshots from sales.orders_ext"
+	admin.MustExec("prepare list_snapshots from '" + showSnapshots + "'")
+	admin.MustQuery("execute list_snapshots").Check(testkit.RowsWithSep("|", snapshotRow(old, 1)))
+
 	current.Store(after)
+	admin.MustQuery("execute list_snapshots").Check(expectedSnapshots)
+	admin.MustExec("deallocate prepare list_snapshots")
 	admin.MustQuery("select id from sales.orders_ext order by id").Check(testkit.Rows("1", "2", "3"))
+	historical := fmt.Sprintf("select id from sales.orders_ext for version as of %d order by id", old.SnapshotID)
+	admin.MustQuery(historical).Check(testkit.Rows("1", "2"))
+	admin.MustQuery(fmt.Sprintf("select id from sales.orders_ext for version as of '%d' where id > 1", old.SnapshotID)).
+		Check(testkit.Rows("2"))
+	admin.MustContainErrMsg("select * from sales.orders_ext for version as of 0", "positive 64-bit snapshot ID")
+	missingSnapshot := int64(1)
+	for after.SnapshotByID(missingSnapshot) != nil {
+		missingSnapshot++
+	}
+	admin.MustContainErrMsg(fmt.Sprintf("select * from sales.orders_ext for version as of %d", missingSnapshot), "does not exist")
+	admin.MustContainErrMsg("show snapshots from test.orders_ext", "requires an external table")
+	admin.MustContainErrMsg("select * from test.orders_ext for version as of 1", "requires an external table")
+	admin.MustContainErrMsg("insert into test.orders_ext "+historical, "requires a read-only SELECT")
+	loadsBeforeJoin := loads.Load()
+	admin.MustQuery(fmt.Sprintf("select n.id, o.id from sales.orders_ext for version as of %d o right join sales.orders_ext for version as of %d n on n.id = o.id order by n.id", old.SnapshotID, newest.SnapshotID)).
+		Check(testkit.Rows("1 1", "2 2", "3 <nil>"))
+	require.EqualValues(t, 1, loads.Load()-loadsBeforeJoin)
 	admin.MustContainErrMsg("insert into sales.orders_ext values (9,'foreign')", "read-only")
 	admin.MustContainErrMsg("insert into test.orders_ext select id from sales.orders_ext", "read-only")
 	admin.MustContainErrMsg("update sales.orders_ext set title = 'foreign'", "read-only")
@@ -248,12 +282,17 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	count := loads.Load()
 	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
 	reader.MustGetErrCode("prepare denied from 'select * from sales.orders_ext'", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode(showSnapshots, mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode(historical, mysql.ErrTableaccessDenied)
 	require.Equal(t, count, loads.Load())
 	admin.MustExec("grant select on sales.orders_ext to 'reader'@'%'")
 	reader.MustQuery("select count(*) from sales.orders_ext").Check(testkit.Rows("3"))
 	reader.MustExec("prepare reader_stmt from 'select count(*) from sales.orders_ext'")
 	reader.MustQuery("execute reader_stmt").Check(testkit.Rows("3"))
 	reader.MustQuery("show tables from sales").Check(testkit.Rows("orders_ext"))
+	reader.MustQuery(showSnapshots).Check(expectedSnapshots)
+	reader.MustExec("prepare reader_snapshots from '" + showSnapshots + "'")
+	reader.MustQuery(historical).Check(testkit.Rows("1", "2"))
 	reader.MustQuery("select table_type, engine from information_schema.tables where table_schema = 'sales' and table_name = 'orders_ext'").
 		Check(testkit.Rows("EXTERNAL TABLE Iceberg"))
 	showCreate := reader.MustQuery("show create table sales.orders_ext").Rows()[0][1].(string)
@@ -264,6 +303,7 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	count = loads.Load()
 	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
 	reader.MustGetErrCode("execute reader_stmt", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("execute reader_snapshots", mysql.ErrTableaccessDenied)
 	require.Equal(t, count, loads.Load())
 	admin.MustExec("grant select on sales.orders_ext to 'reader'@'%'")
 	reader.MustQuery("execute reader_stmt").Check(testkit.Rows("3"))

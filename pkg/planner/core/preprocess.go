@@ -18,7 +18,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
@@ -149,7 +151,7 @@ func Preprocess(ctx context.Context, sctx sessionctx.Context, node *resolve.Node
 	}
 	node.Node.Accept(&v)
 	if v.err == nil && len(v.icebergTables) > 0 && v.IsStaleness {
-		v.err = errors.New("Iceberg scans require an autocommit SELECT at the current snapshot")
+		v.err = errors.New("Iceberg scans require an autocommit SELECT without TiDB stale reads")
 	}
 	// InfoSchema must be non-nil after preprocessing
 	v.ensureInfoSchema()
@@ -261,7 +263,7 @@ type preprocessor struct {
 	*PreprocessorReturn
 	err error
 
-	icebergTables map[[2]string]*resolve.TableNameW
+	icebergTables map[[2]string]*icebergcatalog.ScanSource
 	resolveCtx    *resolve.Context
 	root          ast.Node
 }
@@ -1637,9 +1639,25 @@ func (p *preprocessor) stmtType() string {
 }
 
 func (p *preprocessor) handleTableName(tn *ast.TableName) {
+	if tn.Version != nil {
+		stmt := p.root
+		if explain, ok := stmt.(*ast.ExplainStmt); ok {
+			stmt = explain.Stmt
+		}
+		switch stmt.(type) {
+		case *ast.SelectStmt, *ast.SetOprStmt:
+		default:
+			p.err = errors.New("FOR VERSION AS OF requires a read-only SELECT")
+			return
+		}
+	}
 	if tn.Schema.L == "" {
 		for _, cte := range p.preprocessWith.cteCanUsed {
 			if cte == tn.Name.L {
+				if tn.Version != nil {
+					p.err = errors.New("FOR VERSION AS OF requires an external table with version history")
+					return
+				}
 				p.preprocessWith.UpdateCTEConsumerCount(tn.Name.L)
 				return
 			}
@@ -1722,6 +1740,14 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		p.err = p.resolveIcebergTable(tn, config.IcebergCatalog{}, tableInfo)
 		return
 	}
+	if tn.Version != nil {
+		p.err = errors.New("FOR VERSION AS OF requires an external table with version history")
+		return
+	}
+	if show, ok := p.root.(*ast.ShowStmt); ok && show.Tp == ast.ShowSnapshots {
+		p.err = errors.New("SHOW SNAPSHOTS requires an external table with version history")
+		return
+	}
 	dbInfo, _ := infoschema.SchemaByTable(p.ensureInfoSchema(), tableInfo)
 	// tableName should be checked as sequence object.
 	if p.flag&inSequenceFunction > 0 {
@@ -1750,13 +1776,13 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		stmt = explain.Stmt
 	}
 	vars := p.sctx.GetSessionVars()
-	var scanTable bool
+	var scanTable, showSnapshots bool
 	switch x := stmt.(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
 		if !ast.IsReadOnly(stmt) || !vars.IsAutocommit() || vars.InTxn() || tn.AsOf != nil ||
 			vars.SnapshotTS != 0 || vars.TxnReadTS.PeakTxnReadTS() != 0 || p.IsStaleness ||
 			(vars.TxnCtx != nil && vars.TxnCtx.IsStaleness) {
-			return errors.New("Iceberg scans require an autocommit SELECT at the current snapshot")
+			return errors.New("Iceberg scans require an autocommit SELECT without TiDB stale reads")
 		}
 		if tn.TableSample != nil || len(tn.PartitionNames) > 0 || len(tn.IndexHints) > 0 {
 			return errors.New("Iceberg scans do not support TABLESAMPLE, PARTITION, or index hints")
@@ -1764,7 +1790,21 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		vars.StmtCtx.SetSkipPlanCache("Iceberg table uses a statement snapshot")
 		scanTable = true
 	case *ast.ShowStmt:
-		if x.Tp != ast.ShowColumns && (x.Tp != ast.ShowCreateTable || registration == nil) {
+		switch x.Tp {
+		case ast.ShowSnapshots:
+			showSnapshots = true
+		case ast.ShowColumns:
+		case ast.ShowCreateTable:
+			if registration == nil {
+				return icebergcatalog.ErrReadOnly
+			}
+			key := icebergcatalog.RegisteredPrivilegeKey(registration.ID)
+			if err := p.checkIcebergSelect(tn, key); err != nil {
+				return err
+			}
+			p.resolveCtx.AddTableName(&resolve.TableNameW{TableName: tn, TableInfo: registration, ExternalPrivilegeKey: key})
+			return nil
+		default:
 			return icebergcatalog.ErrReadOnly
 		}
 	default:
@@ -1772,40 +1812,74 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	}
 
 	cacheKey := [2]string{tn.Schema.L, tn.Name.L}
-	if pinned := p.icebergTables[cacheKey]; pinned != nil {
-		ref := *pinned
-		ref.TableName = tn
-		p.resolveCtx.AddTableName(&ref)
-		return nil
-	}
-	source := &icebergcatalog.ScanSource{Config: cfg}
-	pm := privilege.GetPrivilegeManager(p.sctx)
-	checkSelect := func(key string) error {
-		if pm != nil && !pm.RequestIcebergSelect(vars.ActiveRoles, tn.Schema.O, tn.Name.O, key) {
-			user, host := auth.GetUserAndHostName(vars.User)
-			return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, tn.Name.O)
-		}
-		return nil
-	}
-
-	if registration != nil {
-		source.PrivilegeKey = icebergcatalog.RegisteredPrivilegeKey(registration.ID)
-		if err := checkSelect(source.PrivilegeKey); err != nil {
+	source := p.icebergTables[cacheKey]
+	if source == nil {
+		var err error
+		source, err = p.loadIcebergTable(tn, cfg, registration)
+		if err != nil {
 			return err
 		}
-		if show, ok := stmt.(*ast.ShowStmt); ok && show.Tp == ast.ShowCreateTable {
-			p.resolveCtx.AddTableName(&resolve.TableNameW{TableName: tn, TableInfo: registration, ExternalPrivilegeKey: source.PrivilegeKey})
-			return nil
+		if scanTable {
+			if p.icebergTables == nil {
+				p.icebergTables = make(map[[2]string]*icebergcatalog.ScanSource)
+			}
+			p.icebergTables[cacheKey] = source
+		}
+	}
+
+	resolved := &resolve.TableNameW{TableName: tn, ExternalPrivilegeKey: source.PrivilegeKey}
+	if showSnapshots {
+		resolved.Snapshots = icebergSnapshots(source)
+		p.resolveCtx.AddTableName(resolved)
+		return nil
+	}
+	if tn.Version != nil {
+		var err error
+		source, err = source.AtVersion(tn.Version.Value)
+		if err != nil {
+			return err
+		}
+	}
+	info, err := source.TableInfo()
+	if err != nil {
+		return err
+	}
+	if registration != nil {
+		info.ID, info.Name = registration.ID, registration.Name
+	}
+	resolved.TableInfo = info
+	if scanTable {
+		resolved.IcebergScan = source
+	}
+	p.resolveCtx.AddTableName(resolved)
+	return nil
+}
+
+func (p *preprocessor) checkIcebergSelect(tn *ast.TableName, key string) error {
+	vars := p.sctx.GetSessionVars()
+	if pm := privilege.GetPrivilegeManager(p.sctx); pm != nil && !pm.RequestIcebergSelect(vars.ActiveRoles, tn.Schema.O, tn.Name.O, key) {
+		user, host := auth.GetUserAndHostName(vars.User)
+		return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, tn.Name.O)
+	}
+	return nil
+}
+
+func (p *preprocessor) loadIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog, registration *model.TableInfo) (*icebergcatalog.ScanSource, error) {
+	source := &icebergcatalog.ScanSource{Config: cfg}
+	if registration != nil {
+		source.PrivilegeKey = icebergcatalog.RegisteredPrivilegeKey(registration.ID)
+		if err := p.checkIcebergSelect(tn, source.PrivilegeKey); err != nil {
+			return nil, err
 		}
 		var err error
 		source.Table, source.Config, err = icebergcatalog.LoadRegistered(p.ctx, tn.Schema.O, registration.Iceberg)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		ctx, catalog, closeCatalog, err := icebergcatalog.Open(p.ctx, cfg)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer closeCatalog()
 		source.Table, err = catalog.Resolve(ctx, tn.Name)
@@ -1813,31 +1887,33 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 			source.PrivilegeKey = catalog.PrivilegeKey(source.Table)
 		}
 		// With an empty table key, only database or global SELECT can disclose a lookup error.
-		if accessErr := checkSelect(source.PrivilegeKey); accessErr != nil {
-			return accessErr
+		if accessErr := p.checkIcebergSelect(tn, source.PrivilegeKey); accessErr != nil {
+			return nil, accessErr
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	info, err := icebergcatalog.TableInfo(source.Table)
-	if err != nil {
-		return err
-	}
-	if registration != nil {
-		info.ID, info.Name = registration.ID, registration.Name
-	}
-	resolved := &resolve.TableNameW{TableName: tn, TableInfo: info, ExternalPrivilegeKey: source.PrivilegeKey}
-	if scanTable {
-		resolved.IcebergScan = source
-		if p.icebergTables == nil {
-			p.icebergTables = make(map[[2]string]*resolve.TableNameW)
+	return source, nil
+}
+
+func icebergSnapshots(source *icebergcatalog.ScanSource) []resolve.Snapshot {
+	current := source.Table.CurrentSnapshot()
+	snapshots := source.Snapshots()
+	rows := make([]resolve.Snapshot, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		row := resolve.Snapshot{
+			Version:     strconv.FormatInt(snapshot.SnapshotID, 10),
+			CommittedAt: time.UnixMilli(snapshot.TimestampMs).UTC(),
+			IsCurrent:   current != nil && current.SnapshotID == snapshot.SnapshotID,
 		}
-		p.icebergTables[cacheKey] = resolved
+		if snapshot.Summary != nil {
+			row.Operation = string(snapshot.Summary.Operation)
+		}
+		rows = append(rows, row)
 	}
-	p.resolveCtx.AddTableName(resolved)
-	return nil
+	return rows
 }
 
 // lockRef records the FROM table and its alias (if any) for lock-clause name resolution.

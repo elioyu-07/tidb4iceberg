@@ -15,6 +15,7 @@
 package icebergcatalog
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,8 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -45,6 +48,32 @@ type ScanSource struct {
 	Table        *table.Table
 	Config       config.IcebergCatalog
 	PrivilegeKey string
+	snapshotID   int64
+}
+
+// AtVersion selects a snapshot from the same Catalog response as the live scan.
+func (s ScanSource) AtVersion(version string) (*ScanSource, error) {
+	id, err := strconv.ParseInt(version, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, errors.New("Iceberg version must be a positive 64-bit snapshot ID")
+	}
+	if s.Table.SnapshotByID(id) == nil {
+		return nil, fmt.Errorf("Iceberg snapshot %d does not exist", id)
+	}
+	s.snapshotID = id
+	return &s, nil
+}
+
+// Snapshots lists retained snapshots in newest-first order without reading data files.
+func (s *ScanSource) Snapshots() []table.Snapshot {
+	snapshots := s.Table.Metadata().Snapshots()
+	slices.SortFunc(snapshots, func(a, b table.Snapshot) int {
+		if order := cmp.Compare(b.TimestampMs, a.TimestampMs); order != 0 {
+			return order
+		}
+		return cmp.Compare(b.SnapshotID, a.SnapshotID)
+	})
+	return snapshots
 }
 
 // Open plans a scan of the snapshot in the pinned Catalog response.
@@ -66,7 +95,7 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 	pinned := table.New(s.Table.Identifier(), s.Table.Metadata(), s.Table.MetadataLocation(),
 		func(context.Context) (icebergio.IO, error) { return fsys, nil }, nil)
 	scan := pinned.Scan(table.WithSelectedFields(fields...), table.WithRowFilter(filter),
-		table.WithMaxConcurrency(2), table.WithArrowBatchSize(batchSize))
+		table.WithMaxConcurrency(2), table.WithArrowBatchSize(batchSize), table.WithSnapshotID(s.snapshotID))
 	closeScan := func() error { return errors.Join(scan.Close(), closer.Close()) }
 	tasks, err := scan.PlanFiles(ctx)
 	if err != nil {

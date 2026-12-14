@@ -16,6 +16,7 @@
 
 import argparse
 import contextlib
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -109,7 +110,24 @@ def check_results(client, output, statement, expected):
         raise RuntimeError(f"{statement}: expected {expected!r}, got {actual!r}")
 
 
-def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, publish):
+def snapshot_rows(metadata):
+    snapshots = sorted(
+        metadata.get("snapshots", []),
+        key=lambda snapshot: (snapshot["timestamp-ms"], snapshot["snapshot-id"]),
+        reverse=True,
+    )
+    rows = []
+    for snapshot in snapshots:
+        millis = snapshot["timestamp-ms"]
+        committed_at = datetime.fromtimestamp(millis // 1000, timezone.utc)
+        timestamp = committed_at.strftime("%Y-%m-%d %H:%M:%S") + f".{millis % 1000:03d}"
+        operation = snapshot.get("summary", {}).get("operation", "NULL")
+        current = int(snapshot["snapshot-id"] == metadata["current-snapshot-id"])
+        rows.append(f'{snapshot["snapshot-id"]}\t{timestamp}\t{operation}\t{current}')
+    return rows
+
+
+def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, responses, publish):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -155,7 +173,16 @@ def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, publish)
         client, output, "EXECUTE orders USING @min_id",
         [row[0] for row in cases[0]["rows"] if int(row[0]) >= 2],
     )
+    show = "SHOW SNAPSHOTS FROM test.iceberg_orders"
+    check_results(client, output, show, snapshot_rows(responses[0]["metadata"]))
     publish()
+    check_results(client, output, show, snapshot_rows(responses[1]["metadata"]))
+    for case in cases:
+        historical = (
+            "SELECT id, category FROM test.iceberg_orders "
+            f'FOR VERSION AS OF {case["snapshot"]} ORDER BY id'
+        )
+        check_results(client, output, historical, ["\t".join(row) for row in case["rows"]])
     check_results(
         client, output, "EXECUTE orders USING @min_id",
         [row[0] for row in cases[1]["rows"] if int(row[0]) >= 2],
@@ -261,7 +288,9 @@ def run(args, output_dir):
 
         wait_for(mysql_ready, [pd, kv, tidb])
         logs = stack.enter_context((output_dir / "mysql.log").open("wb"))
-        exercise_mysql(stack, mysql, logs, catalog_url, (args.fixture_dir / "warehouse").as_uri(), cases, publish)
+        exercise_mysql(
+            stack, mysql, logs, catalog_url, (args.fixture_dir / "warehouse").as_uri(), cases, responses, publish,
+        )
 
 
 def main():
@@ -276,7 +305,7 @@ def main():
     except (Exception, KeyboardInterrupt):
         print(f"Smoke test logs: {output_dir}", flush=True)
         raise
-    print(f"PASS: authenticated Iceberg SQL, TiKV JOIN, token rotation, and prepared snapshot refresh ({output_dir})")
+    print(f"PASS: authenticated Iceberg SQL, TiKV JOIN, token rotation, snapshot listing, historical reads, and prepared snapshot refresh ({output_dir})")
 
 
 if __name__ == "__main__":
