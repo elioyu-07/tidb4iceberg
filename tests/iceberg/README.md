@@ -10,10 +10,41 @@ Run from the repository root with Java 17, Go from `go.mod`, and Python with `py
 fixture_dir=$(mktemp -d)
 python tests/iceberg/fixture.py "$fixture_dir" --jars-dir /path/to/jars
 TILAKE_ICEBERG_FIXTURE_DIR="$fixture_dir" go test -tags=intest -count=1 -v \
-  -run '^(TestIceberg|TestCatalogReadOnlyOrigin)' ./pkg/icebergcatalog ./pkg/executor/test/showtest
+  -run '^(TestIceberg|TestCatalogReadOnlyOrigin)' ./pkg/config ./pkg/icebergcatalog ./pkg/executor/test/showtest
 ```
 
 Iceberg prepared statements resolve Catalog metadata at each execution and bypass the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
+
+## Connect a named REST Catalog
+
+Configure the Catalog once in the TiDB configuration file and choose which remote namespaces to expose as MySQL schemas.
+
+```toml
+[iceberg.catalogs.reporting]
+uri = "https://catalog.example.com"
+warehouse = ""
+data-root = "s3://example-warehouse/reporting"
+token-file = "/run/secrets/reporting-catalog-token"
+
+[iceberg.catalogs.reporting.namespaces]
+lake_sales = ["sales"]
+lake_finance = ["org", "finance"]
+```
+
+The namespace arrays use the Catalog's exact spelling. Use unique SQL aliases across Catalogs. A native TiDB schema takes precedence if it already has the same name. Configure the same mappings on all TiDB instances that serve the cluster. The optional token file uses HTTPS and is read for every Catalog connection, so atomically replacing it rotates the credential. Configure access to the S3 data root in the TiDB process's AWS environment or IAM role.
+
+```sql
+SHOW DATABASES LIKE 'lake_%';
+SHOW TABLES FROM lake_sales;
+GRANT SELECT ON lake_sales.orders TO 'report_reader'@'%';
+GRANT SELECT ON app.customers TO 'report_reader'@'%';
+SELECT c.region, COUNT(*)
+FROM lake_sales.orders AS o
+JOIN app.customers AS c ON c.id = o.customer_id
+GROUP BY c.region;
+```
+
+`SHOW TABLES` discovers the current tables and filters the output by the caller's privileges. The mapping is read-only and table grants are bound to the remote table's identity. A remote drop and recreation requires a new grant. The original single-namespace configuration and per-table registrations are also supported.
 
 ## Historical reads
 
@@ -32,4 +63,4 @@ Use the Spark fixture generated above, Python 3, OpenSSL, a MySQL-compatible com
 python tests/iceberg/readonly_smoke.py --fixture-dir "$fixture_dir" --bin-dir /path/to/bin
 ```
 
-The command starts an isolated loopback cluster and an HTTPS REST Catalog. It registers a Spark-written Iceberg v2 table, compares the rows with Spark, and runs a filter, aggregate, and TiKV JOIN through the MySQL protocol. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The test checks the snapshot list before and after publication and compares both explicit versions with Spark. The same session executes the prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.
+The command starts an isolated loopback cluster and an HTTPS REST Catalog. It connects one named Catalog with two namespaces and discovers and queries Spark-written tables through the MySQL protocol. It exercises per-table grants and revocation, multi-table Iceberg and TiKV JOIN, and the existing per-table registration workflow. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The test checks the snapshot list before and after publication and compares both explicit versions with Spark. The same session executes the prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.

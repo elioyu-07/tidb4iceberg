@@ -34,11 +34,64 @@ type IcebergCatalog struct {
 
 	RegisteredCatalogURI       string `toml:"registered-catalog-uri" json:"registered-catalog-uri"`
 	RegisteredCatalogTokenFile string `toml:"registered-catalog-token-file" json:"registered-catalog-token-file"`
+
+	Catalogs map[string]IcebergNamedCatalog `toml:"catalogs" json:"catalogs"`
+
+	// CatalogName and TokenFile are populated when resolving a named Catalog's namespace.
+	CatalogName string `toml:"-" json:"-"`
+	TokenFile   string `toml:"-" json:"-"`
 }
 
-// Matches reports whether name is the configured schema alias.
-func (c IcebergCatalog) Matches(name string) bool {
-	return c.Schema != "" && strings.EqualFold(c.Schema, name)
+// IcebergNamedCatalog configures one connection shared by mapped namespaces.
+type IcebergNamedCatalog struct {
+	URI        string              `toml:"uri" json:"uri"`
+	Warehouse  string              `toml:"warehouse" json:"warehouse"`
+	DataRoot   string              `toml:"data-root" json:"data-root"`
+	TokenFile  string              `toml:"token-file" json:"token-file"`
+	Namespaces map[string][]string `toml:"namespaces" json:"namespaces"`
+}
+
+func (c IcebergNamedCatalog) mapping(name, schema string, namespace []string) IcebergCatalog {
+	return IcebergCatalog{
+		Schema: schema, URI: c.URI, Namespace: namespace, Warehouse: c.Warehouse,
+		DataRoot: c.DataRoot, CatalogName: name, TokenFile: c.TokenFile,
+	}
+}
+
+// Matches reports whether a SQL schema is configured for Iceberg.
+func (c IcebergCatalog) Matches(schema string) bool {
+	_, ok := c.LookupSchema(schema)
+	return ok
+}
+
+// LookupSchema resolves a SQL schema to its configured Catalog namespace.
+func (c IcebergCatalog) LookupSchema(schema string) (IcebergCatalog, bool) {
+	schema = strings.ToLower(schema)
+	if c.Schema != "" && strings.ToLower(c.Schema) == schema {
+		return c, true
+	}
+	for name, catalog := range c.Catalogs {
+		for alias, namespace := range catalog.Namespaces {
+			if strings.ToLower(alias) == schema {
+				return catalog.mapping(name, alias, namespace), true
+			}
+		}
+	}
+	return IcebergCatalog{}, false
+}
+
+// SchemaAliases lists the MySQL schema names exposed by the configuration.
+func (c IcebergCatalog) SchemaAliases() []string {
+	var aliases []string
+	if c.Schema != "" {
+		aliases = append(aliases, c.Schema)
+	}
+	for _, catalog := range c.Catalogs {
+		for alias := range catalog.Namespaces {
+			aliases = append(aliases, alias)
+		}
+	}
+	return aliases
 }
 
 // Valid checks the startup configuration without contacting the catalog.
@@ -51,9 +104,39 @@ func (c IcebergCatalog) Valid() error {
 	} else if c.RegisteredCatalogTokenFile != "" {
 		return fmt.Errorf("iceberg registered-catalog-token-file requires registered-catalog-uri")
 	}
-	if c.Schema == "" && c.URI == "" && len(c.Namespace) == 0 && c.Warehouse == "" && c.DataRoot == "" && !c.AllowCreateTable {
-		return nil
+	aliases := make(map[string]struct{})
+	if c.Schema != "" || c.URI != "" || len(c.Namespace) != 0 || c.Warehouse != "" || c.DataRoot != "" || c.AllowCreateTable {
+		if err := c.validMapping(); err != nil {
+			return err
+		}
+		aliases[strings.ToLower(c.Schema)] = struct{}{}
 	}
+
+	names := make(map[string]struct{})
+	for name, catalog := range c.Catalogs {
+		if !ValidIcebergIdentifier(name) || len(catalog.Namespaces) == 0 {
+			return fmt.Errorf("iceberg named Catalog %q requires a valid name and at least one namespace", name)
+		}
+		lowerName := strings.ToLower(name)
+		if _, duplicate := names[lowerName]; duplicate {
+			return fmt.Errorf("duplicate iceberg Catalog name %q", name)
+		}
+		names[lowerName] = struct{}{}
+		for alias, namespace := range catalog.Namespaces {
+			if err := catalog.mapping(name, alias, namespace).validMapping(); err != nil {
+				return fmt.Errorf("iceberg Catalog %q schema %q: %w", name, alias, err)
+			}
+			key := strings.ToLower(alias)
+			if _, duplicate := aliases[key]; duplicate {
+				return fmt.Errorf("duplicate iceberg schema alias %q", alias)
+			}
+			aliases[key] = struct{}{}
+		}
+	}
+	return nil
+}
+
+func (c IcebergCatalog) validMapping() error {
 	if !ValidIcebergIdentifier(c.Schema) || len(c.Namespace) == 0 {
 		return fmt.Errorf("iceberg requires a valid schema alias and a namespace")
 	}
@@ -73,7 +156,10 @@ func (c IcebergCatalog) Valid() error {
 	if u.Scheme != "https" && !(u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
 		return fmt.Errorf("iceberg catalog URI requires HTTPS or a loopback HTTP address")
 	}
-	if c.DataRoot != "" || c.AllowCreateTable {
+	if c.TokenFile != "" && u.Scheme != "https" {
+		return fmt.Errorf("iceberg Catalog token-file requires HTTPS")
+	}
+	if c.DataRoot != "" || c.AllowCreateTable || c.CatalogName != "" {
 		_, err := c.DataRootURL()
 		return err
 	}

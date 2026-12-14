@@ -122,14 +122,18 @@ func registeredCatalogToken(uri string) (string, error) {
 		return token, nil
 	}
 
+	return readCatalogTokenFile(cfg.RegisteredCatalogTokenFile, "Iceberg registered Catalog")
+}
+
+func readCatalogTokenFile(file, scope string) (string, error) {
 	// Read the file for each Catalog connection so atomic replacement rotates the token.
-	data, err := os.ReadFile(cfg.RegisteredCatalogTokenFile)
+	data, err := os.ReadFile(file)
 	if err != nil {
-		return "", errors.New("Iceberg registered Catalog token file could not be read")
+		return "", fmt.Errorf("%s token file could not be read", scope)
 	}
 	token := strings.TrimSpace(string(data))
 	if token == "" {
-		return "", errors.New("Iceberg registered Catalog token file is empty")
+		return "", fmt.Errorf("%s token file is empty", scope)
 	}
 	return token, nil
 }

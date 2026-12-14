@@ -43,8 +43,8 @@ var ErrReadOnly = errors.New("the Iceberg schema is read-only")
 
 // Mapping returns an active mapping only when a native schema does not own the name.
 func Mapping(is infoschema.InfoSchema, name model.CIStr) (config.IcebergCatalog, bool) {
-	cfg := config.GetGlobalConfig().Iceberg
-	return cfg, cfg.Matches(name.L) && !is.SchemaExists(name)
+	cfg, mapped := config.GetGlobalConfig().Iceberg.LookupSchema(name.L)
+	return cfg, mapped && !is.SchemaExists(name)
 }
 
 // Catalog resolves names within the configured namespace.
@@ -55,7 +55,17 @@ type Catalog struct {
 
 // Open connects to the configured Catalog and bounds the metadata operation.
 func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Catalog, func(), error) {
-	return openCatalog(ctx, cfg, false, os.Getenv("TIDB_ICEBERG_CATALOG_TOKEN"))
+	var token string
+	if cfg.CatalogName == "" {
+		token = os.Getenv("TIDB_ICEBERG_CATALOG_TOKEN")
+	} else if cfg.TokenFile != "" {
+		var err error
+		token, err = readCatalogTokenFile(cfg.TokenFile, "Iceberg named Catalog")
+		if err != nil {
+			return ctx, nil, nil, err
+		}
+	}
+	return openCatalog(ctx, cfg, false, token)
 }
 
 func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool, token string) (context.Context, *Catalog, func(), error) {
@@ -180,6 +190,15 @@ func (c *Catalog) Load(ctx context.Context, name model.CIStr) (*table.Table, err
 	}
 	if tbl.Metadata().TableUUID() == uuid.Nil {
 		return nil, errors.New("Iceberg table metadata has no UUID")
+	}
+	if c.cfg.CatalogName != "" {
+		root, err := c.cfg.DataRootURL()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := locationInDataRoot(root, tbl.MetadataLocation()); err != nil {
+			return nil, err
+		}
 	}
 	return tbl, nil
 }

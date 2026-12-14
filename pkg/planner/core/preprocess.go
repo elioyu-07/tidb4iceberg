@@ -1675,7 +1675,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 	if create, ok := p.root.(*ast.CreateTableStmt); ok && create.Table == tn && len(create.IcebergOptions) > 0 {
 		return
 	}
-	if cfg := config.GetGlobalConfig().Iceberg; cfg.Matches(tn.Schema.L) && !p.ensureInfoSchema().SchemaExists(tn.Schema) {
+	if cfg, mapped := config.GetGlobalConfig().Iceberg.LookupSchema(tn.Schema.L); mapped && !p.ensureInfoSchema().SchemaExists(tn.Schema) {
 		if create, ok := p.root.(*ast.CreateTableStmt); ok && create.Table == tn &&
 			cfg.AllowCreateTable && create.TemporaryKeyword == ast.TemporaryNone {
 			return

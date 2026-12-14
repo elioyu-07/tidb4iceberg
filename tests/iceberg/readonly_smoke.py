@@ -152,6 +152,33 @@ def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, response
     check_results(client, output, registration, [])
     check_results(client, output, "CREATE TABLE test.native_orders (id BIGINT PRIMARY KEY)", [])
     check_results(client, output, "INSERT INTO test.native_orders VALUES (2), (3), (99)", [])
+    check_results(client, output, "SHOW DATABASES LIKE 'lake_%'", ["lake_checks", "lake_exports"])
+    check_results(client, output, "SHOW TABLES FROM lake_checks", ["v1", "v2_pos"])
+    check_results(client, output, "SHOW TABLES FROM lake_exports", ["v2_eq"])
+    check_results(
+        client, output,
+        "SELECT a.id FROM lake_checks.v1 a JOIN lake_checks.v2_pos b ON a.id = b.id "
+        "JOIN test.native_orders n ON a.id = n.id ORDER BY a.id",
+        ["2", "3"],
+    )
+    check_results(client, output, "SELECT id FROM lake_exports.v2_eq ORDER BY id", ["11", "13"])
+    check_results(client, output, "CREATE USER 'catalog_reader'@'%'", [])
+    check_results(client, output, "GRANT SELECT ON lake_checks.v2_pos TO 'catalog_reader'@'%'", [])
+    reader_command = command + ["--user=catalog_reader"]
+    reader = subprocess.run(
+        reader_command + ["-e", "SHOW TABLES FROM lake_checks; SELECT COUNT(*) FROM lake_checks.v2_pos"],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    if reader.stdout.splitlines() != ["v2_pos", "4"]:
+        raise RuntimeError(f"unexpected Catalog visibility or rows for the reader: {reader.stdout!r}")
+    check_results(client, output, "REVOKE SELECT ON lake_checks.v2_pos FROM 'catalog_reader'@'%'", [])
+    denied = subprocess.run(
+        reader_command + ["-e", "SELECT COUNT(*) FROM lake_checks.v2_pos"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if denied.returncode == 0 or "1142" not in denied.stderr:
+        raise RuntimeError(f"unexpected Catalog query after revocation: {denied.stderr!r}")
+
     check_results(
         client, output,
         "SELECT id, category FROM test.iceberg_orders ORDER BY id",
@@ -177,6 +204,7 @@ def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, response
     check_results(client, output, show, snapshot_rows(responses[0]["metadata"]))
     publish()
     check_results(client, output, show, snapshot_rows(responses[1]["metadata"]))
+    check_results(client, output, "SELECT id FROM lake_checks.v2_pos ORDER BY id", ["1", "3", "4"])
     for case in cases:
         historical = (
             "SELECT id, category FROM test.iceberg_orders "
@@ -195,6 +223,9 @@ def run(args, output_dir):
     cases_by_name = {case["name"]: case for case in json.loads((args.fixture_dir / "cases.json").read_text())}
     cases = [cases_by_name[name] for name in ("v2_pinned_before_delete", "v2_position_delete")]
     responses = [load_catalog_response(case) for case in cases]
+    v1_response = load_catalog_response(cases_by_name["v1_current"])
+    equality_response = load_catalog_response(cases_by_name["v2_equality_delete"])
+    warehouse = (args.fixture_dir / "warehouse").as_uri()
     token_file = output_dir / "catalog-token"
     catalog_state = ("iceberg-smoke-first-token", responses[0])
     replace_token(token_file, catalog_state[0])
@@ -213,8 +244,16 @@ def run(args, output_dir):
             route = urlsplit(self.path).path
             if route == "/catalog/v1/config":
                 body = {"defaults": {}, "overrides": {}}
+            elif route == "/catalog/v1/namespaces/checks/tables":
+                body = {"identifiers": [{"namespace": ["checks"], "name": name} for name in ("v1", "v2_pos")]}
+            elif route == "/catalog/v1/namespaces/exports/tables":
+                body = {"identifiers": [{"namespace": ["exports"], "name": "v2_eq"}]}
             elif route == "/catalog/v1/namespaces/checks/tables/v2_pos":
                 body = response
+            elif route == "/catalog/v1/namespaces/checks/tables/v1":
+                body = v1_response
+            elif route == "/catalog/v1/namespaces/exports/tables/v2_eq":
+                body = equality_response
             else:
                 self.send_error(404)
                 return
@@ -246,6 +285,13 @@ def run(args, output_dir):
         (output_dir / "tidb.toml").write_text(
             f'enable-telemetry = false\n[iceberg]\nregistered-catalog-uri = "{catalog_url}"\n'
             f"registered-catalog-token-file = {json.dumps(str(token_file))}\n"
+            "[iceberg.catalogs.reporting]\n"
+            f"uri = {json.dumps(catalog_url)}\n"
+            f"data-root = {json.dumps(warehouse)}\n"
+            f"token-file = {json.dumps(str(token_file))}\n"
+            "[iceberg.catalogs.reporting.namespaces]\n"
+            'lake_checks = ["checks"]\n'
+            'lake_exports = ["exports"]\n'
         )
         (output_dir / "pd.toml").write_text("[replication]\nmax-replicas = 1\n")
         (output_dir / "tikv.toml").write_text('[storage.block-cache]\ncapacity = "256MB"\n')
@@ -289,7 +335,7 @@ def run(args, output_dir):
         wait_for(mysql_ready, [pd, kv, tidb])
         logs = stack.enter_context((output_dir / "mysql.log").open("wb"))
         exercise_mysql(
-            stack, mysql, logs, catalog_url, (args.fixture_dir / "warehouse").as_uri(), cases, responses, publish,
+            stack, mysql, logs, catalog_url, warehouse, cases, responses, publish,
         )
 
 
@@ -305,7 +351,7 @@ def main():
     except (Exception, KeyboardInterrupt):
         print(f"Smoke test logs: {output_dir}", flush=True)
         raise
-    print(f"PASS: authenticated Iceberg SQL, TiKV JOIN, token rotation, snapshot listing, historical reads, and prepared snapshot refresh ({output_dir})")
+    print(f"PASS: named Iceberg Catalog discovery and grants, TiKV JOIN, token rotation, historical reads, and prepared snapshot refresh ({output_dir})")
 
 
 if __name__ == "__main__":

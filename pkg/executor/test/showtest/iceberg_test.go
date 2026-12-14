@@ -134,6 +134,69 @@ func TestIcebergCatalogSQL(t *testing.T) {
 	admin.MustQuery("select id from test.native").Check(testkit.Rows("42"))
 }
 
+func TestIcebergNamedCatalogSQL(t *testing.T) {
+	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "legacy-token-must-not-be-used")
+	defer config.RestoreFunc()()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
+			t.Error("an anonymous named Catalog must receive only unauthenticated reads")
+			http.Error(w, "unexpected request", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/analytics/tables":
+			fmt.Fprint(w, `{"identifiers":[{"namespace":["analytics"],"name":"Orders"},{"namespace":["analytics"],"name":"Customers"}]}`)
+		case "/v1/namespaces/org\x1ffinance/tables":
+			fmt.Fprint(w, `{"identifiers":[{"namespace":["org","finance"],"name":"Orders"}]}`)
+		case "/v1/namespaces/analytics/tables/Orders", "/v1/namespaces/org\x1ffinance/tables/Orders":
+			writeIcebergMetadata(w, "6bf87366-c6e5-4bb8-aeb4-f72bb004a6f9")
+		case "/v1/namespaces/analytics/tables/Customers":
+			writeIcebergMetadata(w, "9c03b026-f9e8-4cf5-8c0b-370ed2512caf")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	store := testkit.CreateMockStore(t)
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Iceberg = config.IcebergCatalog{
+			Catalogs: map[string]config.IcebergNamedCatalog{
+				"warehouse": {
+					URI: server.URL, DataRoot: "s3://test",
+					Namespaces: map[string][]string{
+						"lake_analytics": {"analytics"},
+						"lake_finance":   {"org", "finance"},
+					},
+				},
+			},
+		}
+	})
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	admin.MustExec("create user 'catalog_reader'@'%'")
+	admin.MustQuery("show databases like 'lake_%'").Check(testkit.Rows("lake_analytics", "lake_finance"))
+	admin.MustQuery("show tables from lake_analytics").Check(testkit.Rows("Customers", "Orders"))
+	admin.MustQuery("show tables from lake_finance").Check(testkit.Rows("Orders"))
+	admin.MustContainErrMsg("create database lake_finance", "read-only")
+	admin.MustContainErrMsg("create external table lake_finance.extra (id bigint)", "read-only")
+	admin.MustExec("grant select on lake_analytics.orders to catalog_reader")
+
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "catalog_reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustQuery("show databases like 'lake_%'").Check(testkit.Rows("lake_analytics"))
+	reader.MustExec("use lake_analytics")
+	reader.MustQuery("show tables").Check(testkit.Rows("Orders"))
+	reader.MustQuery("describe orders ID").Check(testkit.Rows("ID bigint(20) NO  <nil> "))
+	reader.MustGetErrCode("describe customers", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("describe lake_finance.orders", mysql.ErrTableaccessDenied)
+	admin.MustExec("revoke select on lake_analytics.orders from catalog_reader")
+	reader.MustGetErrCode("describe orders", mysql.ErrTableaccessDenied)
+}
+
 func writeIcebergMetadata(w http.ResponseWriter, uuid string) {
 	fmt.Fprintf(w, `{"metadata-location":"s3://test/metadata/00000.json","metadata":{
 		"format-version":2,"table-uuid":%q,"location":"s3://test",

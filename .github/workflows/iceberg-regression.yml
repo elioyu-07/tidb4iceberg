@@ -49,4 +49,4 @@ jobs:
       - name: Compare SQL rows and exercise failures
         run: |
           go test -tags=intest -count=1 -v -run '^(TestIceberg|TestCatalogReadOnlyOrigin)' \
-            ./pkg/icebergcatalog ./pkg/executor/test/showtest
+            ./pkg/config ./pkg/icebergcatalog ./pkg/executor/test/showtest

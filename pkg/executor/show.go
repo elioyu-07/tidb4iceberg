@@ -443,8 +443,10 @@ func moveInfoSchemaToFront(dbs []string) {
 
 func (e *ShowExec) fetchShowDatabases() error {
 	dbs := infoschema.AllSchemaNames(e.is)
-	if cfg := config.GetGlobalConfig().Iceberg; cfg.Schema != "" && !e.is.SchemaExists(pmodel.NewCIStr(cfg.Schema)) {
-		dbs = append(dbs, cfg.Schema)
+	for _, alias := range config.GetGlobalConfig().Iceberg.SchemaAliases() {
+		if !e.is.SchemaExists(pmodel.NewCIStr(alias)) {
+			dbs = append(dbs, alias)
+		}
 	}
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	slices.Sort(dbs)

@@ -502,3 +502,21 @@ tidb_enable_ddl = true
 # warehouse = ""
 # data-root = "s3://example-warehouse/analytics"
 # allow-create-table = false
+
+# Configure a named read-only REST Catalog once and share its connection among
+# namespaces. Each key in namespaces becomes a TiDB schema. Tables are
+# discovered from the Catalog at query time.
+#
+# [iceberg.catalogs.reporting]
+# uri = "https://catalog.example.com"
+# warehouse = ""
+# data-root = "s3://example-warehouse/reporting"
+# token-file = "/run/secrets/reporting-catalog-token"
+#
+# [iceberg.catalogs.reporting.namespaces]
+# lake_sales = ["sales"]
+# lake_finance = ["org", "finance"]
+#
+# Set the same Catalog and namespace mappings on all TiDB instances that serve
+# the cluster. For bearer authentication, use HTTPS and replace the token file
+# atomically to rotate it. Table access uses GRANT SELECT ON lake_sales.orders.
