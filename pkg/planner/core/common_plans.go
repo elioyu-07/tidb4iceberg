@@ -1379,7 +1379,11 @@ func binaryOpFromFlatOp(explainCtx base.PlanContext, fop *FlatOperator, out *tip
 
 func (e *Explain) prepareDotInfo(p base.PhysicalPlan) {
 	buffer := bytes.NewBufferString("")
-	fmt.Fprintf(buffer, "\ndigraph %s {\n", p.ExplainID())
+	name := p.ExplainID().String()
+	if strings.ContainsRune(name, ' ') {
+		name = strconv.Quote(name)
+	}
+	fmt.Fprintf(buffer, "\ndigraph %s {\n", name)
 	e.prepareTaskDot(p, "root", buffer)
 	buffer.WriteString("}\n")
 

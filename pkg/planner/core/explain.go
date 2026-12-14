@@ -1004,6 +1004,23 @@ func explainNormalizedByItems(buffer *bytes.Buffer, byItems []*util.ByItems) *by
 	return buffer
 }
 
+// ExplainID uses the Iceberg scan's access method and storage source in EXPLAIN.
+func (p *PhysicalMemTable) ExplainID() fmt.Stringer {
+	if p.IcebergScan == nil {
+		return p.BasePhysicalPlan.ExplainID()
+	}
+	return stringutil.MemoizeStr(func() string {
+		name := plancodec.TypeTableFullScan
+		if p.IcebergFilter() != nil {
+			name = plancodec.TypeTableRangeScan
+		}
+		if p.SCtx() == nil || !p.SCtx().GetSessionVars().StmtCtx.IgnoreExplainIDSuffix {
+			name += "_" + strconv.Itoa(p.ID())
+		}
+		return name + " [iceberg]"
+	})
+}
+
 // ExplainInfo implements Plan interface.
 func (p *PhysicalMemTable) ExplainInfo() string {
 	accessObject, operatorInfo := p.AccessObject().String(), p.OperatorInfo(false)

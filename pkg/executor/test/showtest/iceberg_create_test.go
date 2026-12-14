@@ -157,7 +157,8 @@ func TestIcebergCreateTableSQL(t *testing.T) {
 	require.NoError(t, err)
 	tk.MustQuery("select id, title from orders").Check(testkit.Rows("7 from catalog writer"))
 	plan := tk.MustQuery("explain analyze select id, title from orders")
-	plan.MultiCheckContain([]string{"IcebergScan", "files: 1"})
+	require.Regexp(t, `TableFullScan_[0-9]+ \[iceberg\]`, plan.String())
+	require.Contains(t, plan.String(), "files: 1")
 	require.Regexp(t, `read_bytes: [1-9][0-9]*`, plan.String())
 
 	tk.MustContainErrMsg("create external table lost_response (id bigint)", "run SHOW TABLES before retrying")

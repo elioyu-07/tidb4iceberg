@@ -93,7 +93,7 @@ func TestIcebergCatalogSQL(t *testing.T) {
 	admin.MustQuery("desc lake.orders").Check(testkit.Rows("ID bigint(20) NO  <nil> ", "category longtext YES  <nil> "))
 	admin.MustQuery("desc lake.orders ID").Check(testkit.Rows("ID bigint(20) NO  <nil> "))
 	admin.MustContainErrMsg("select * from lake.orders", "iceberg scans require data-root")
-	require.Contains(t, fmt.Sprint(admin.MustQuery("explain select * from lake.orders").Rows()), "IcebergScan")
+	require.Regexp(t, `TableFullScan_[0-9]+ \[iceberg\]`, admin.MustQuery("explain select * from lake.orders").String())
 	admin.MustContainErrMsg("create database lake", "Iceberg schema is read-only")
 	admin.MustContainErrMsg("drop database lake", "Iceberg schema is read-only")
 	admin.MustContainErrMsg("create table lake.new_table (a int)", "Iceberg schema is read-only")
