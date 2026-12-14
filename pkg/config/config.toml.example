@@ -481,6 +481,8 @@ tidb_enable_ddl = true
 # data_root = '...'). The registration carries its own Catalog settings.
 #
 # [iceberg]
+# Maximum file readers per scan. The default is 2. Supported values are 1–8.
+# read-concurrency = 2
 # The token for registered tables applies only to catalog_uri values matching
 # this HTTPS base URI (before /v1), with or without a final slash. Configure
 # the URI and a read-only token on all TiDB nodes that serve these tables.

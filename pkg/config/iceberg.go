@@ -25,6 +25,7 @@ import (
 
 // IcebergCatalog configures REST Catalog access and an optional SQL schema mapping.
 type IcebergCatalog struct {
+	ReadConcurrency  int      `toml:"read-concurrency" json:"read-concurrency"`
 	Schema           string   `toml:"schema" json:"schema"`
 	URI              string   `toml:"uri" json:"uri"`
 	Namespace        []string `toml:"namespace" json:"namespace"`
@@ -94,8 +95,19 @@ func (c IcebergCatalog) SchemaAliases() []string {
 	return aliases
 }
 
+// IcebergReadConcurrency returns the number of file readers allowed per scan.
+func (c IcebergCatalog) IcebergReadConcurrency() int {
+	if c.ReadConcurrency == 0 {
+		return 2
+	}
+	return min(max(c.ReadConcurrency, 1), 8)
+}
+
 // Valid checks the startup configuration without contacting the catalog.
 func (c IcebergCatalog) Valid() error {
+	if c.ReadConcurrency < 0 || c.ReadConcurrency > 8 {
+		return fmt.Errorf("iceberg read-concurrency must be between 1 and 8, or 0 for the default")
+	}
 	if c.RegisteredCatalogURI != "" {
 		u, err := parseIcebergCatalogURI(c.RegisteredCatalogURI)
 		if err != nil || u.Scheme != "https" {

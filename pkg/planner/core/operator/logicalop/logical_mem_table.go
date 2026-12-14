@@ -43,11 +43,12 @@ import (
 type LogicalMemTable struct {
 	LogicalSchemaProducer
 
-	Extractor   base.MemTablePredicateExtractor
-	DBName      pmodel.CIStr
-	TableInfo   *model.TableInfo
-	IcebergScan *icebergcatalog.ScanSource
-	Columns     []*model.ColumnInfo
+	Extractor       base.MemTablePredicateExtractor
+	DBName          pmodel.CIStr
+	TableInfo       *model.TableInfo
+	IcebergScan     *icebergcatalog.ScanSource
+	IcebergEstimate *icebergcatalog.ScanEstimate
+	Columns         []*model.ColumnInfo
 	// QueryTimeRange is used to specify the time range for metrics summary tables and inspection tables
 	// e.g: select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary;
 	//      select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary_by_label;
@@ -140,6 +141,16 @@ func (p *LogicalMemTable) DeriveStats(_ []*property.StatsInfo, selfSchema *expre
 		return p.StatsInfo(), nil
 	}
 	statsTable := statistics.PseudoTable(p.TableInfo, false, false)
+	if p.IcebergScan != nil {
+		if extractor, ok := p.Extractor.(interface {
+			EstimateIcebergScan(*icebergcatalog.ScanSource) *icebergcatalog.ScanEstimate
+		}); ok {
+			p.IcebergEstimate = extractor.EstimateIcebergScan(p.IcebergScan)
+		}
+		if p.IcebergEstimate != nil {
+			statsTable.RealtimeCount = p.IcebergEstimate.Rows
+		}
+	}
 	stats := &property.StatsInfo{
 		RowCount:     float64(statsTable.RealtimeCount),
 		ColNDVs:      make(map[int64]float64, len(p.TableInfo.Columns)),

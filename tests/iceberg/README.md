@@ -2,7 +2,7 @@
 
 `fixture.py` uses Spark 3.5.6, Iceberg 1.10.0, and SQLite JDBC 3.46.1.3 to create Parquet tables and query specific snapshots. Each case records the original metadata file and Spark rows. The TiDB test serves that metadata through a local REST Catalog and compares the rows returned by a registered external table.
 
-The comparison covers v1 reads, both v2 row delete encodings, equality deletes with the delete key omitted from the projection, schema and partition evolution, NULL, decimal, binary, dates, and both timestamp types. The SQL and Catalog tests also check statement-level snapshot consistency, new snapshots between prepared executions, SELECT grants and revocation, bearer credential rotation, caller deadlines, missing files, cancellation, and write rejection.
+The comparison covers v1 reads, both v2 row delete encodings, equality deletes with the delete key omitted from the projection, schema and partition evolution, NULL, decimal, binary, dates, and both timestamp types. Date-range cases check day-to-month partition evolution, position deletes, unpartitioned files with missing date metrics, and Parquet row-group pruning with the same selected file. The SQL and Catalog tests also check statement-level snapshot consistency, new snapshots between prepared executions, SELECT grants and revocation, bearer credential rotation, caller deadlines, missing files, cancellation, and write rejection.
 
 Run from the repository root with Java 17, Go from `go.mod`, and Python with `pyspark==3.5.6` installed. Place the Iceberg Spark 3.5 Scala 2.12 runtime and SQLite JDBC jars listed in the workflow in one directory.
 
@@ -14,6 +14,25 @@ TILAKE_ICEBERG_FIXTURE_DIR="$fixture_dir" go test -tags=intest -count=1 -v \
 ```
 
 Iceberg prepared statements resolve Catalog metadata at each execution and bypass the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
+
+## Date ranges and scan diagnostics
+
+Use ordinary SQL such as `WHERE order_date >= DATE '2026-12-08' AND order_date < DATE '2026-12-15'`.
+TiDB pushes safe comparisons of Iceberg DATE columns with midnight calendar constants
+through the Iceberg file and Parquet row-group filters. TiDB retains the SQL predicates
+for final evaluation. Other expressions, including time-of-day bounds, still use SQL evaluation.
+
+`EXPLAIN` displays the selected snapshot and its file filter. Candidate row, file, and byte
+estimates come from that snapshot's summary or bounded manifest planning. These rows
+include rows that may be dropped by deletes or remaining predicates. An unavailable or
+expensive estimate falls back to the snapshot summary or TiDB's pseudo statistics.
+`EXPLAIN ANALYZE` also shows planned data-file bytes, planning time, effective reader
+concurrency and bytes delivered by the storage reads, including metadata and deletes.
+
+Set `[iceberg].read-concurrency` on TiDB to choose at most 1–8 file readers per scan
+(default 2). Large files and concurrent scans can reduce the effective concurrency.
+Per-process limits bound extra readers and concurrent S3 read operations. TiDB accounts
+for Arrow scan allocations against the statement's memory tracker at batch handoff.
 
 ## Connect a named REST Catalog
 

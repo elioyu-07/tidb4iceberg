@@ -49,8 +49,10 @@ spark = (
 spark.sparkContext.setLogLevel("ERROR")
 
 
-def select(table, columns, snapshot, predicate, time_zone):
-    where = "" if predicate is None else f" WHERE {predicate[0]} = '{predicate[1]}'"
+def select(table, columns, snapshot, predicate, time_zone, where):
+    if predicate is not None:
+        where = f"{predicate[0]} = '{predicate[1]}'"
+    where = f" WHERE {where}" if where else ""
     query = f"SELECT {', '.join(columns)} FROM fixture.checks.{table} VERSION AS OF {snapshot}{where}"
     spark.conf.set("spark.sql.session.timeZone", time_zone)
     try:
@@ -82,10 +84,11 @@ def create():
     spark.sql("CREATE NAMESPACE fixture.checks")
     cases = []
 
-    def record(name, table, columns, expected, predicate=None, time_zone="+00:00"):
+    def record(name, table, columns, expected, predicate=None, time_zone="+00:00",
+               *, where="", planned_files=None, compare_row_group_io=False):
         snapshot = latest(table)
         expected = [[None if value is None else str(value) for value in row] for row in expected]
-        rows = select(table, columns, snapshot, predicate, time_zone)
+        rows = select(table, columns, snapshot, predicate, time_zone, where)
         assert rows == sorted(expected, key=json.dumps), name
         cases.append(dict(
             name=name,
@@ -94,6 +97,9 @@ def create():
             snapshot=snapshot,
             metadata_location=metadata_location(table),
             predicate=predicate,
+            where=where,
+            planned_files=planned_files,
+            compare_row_group_io=compare_row_group_io,
             time_zone=time_zone,
             rows=rows,
         ))
@@ -152,6 +158,44 @@ def create():
     record("v2_types_session_zone", "types", columns,
            [[1, "123456789.120", "2024-07-01", "2024-07-01 12:34:56.123456",
              "2024-07-02 03:34:56.123456", "00FA"], [2, "-0.001", "1969-12-31", None, None, None]], time_zone="+08:00")
+
+    window = "order_date >= DATE '2026-12-08' AND DATE '2026-12-15' > order_date"
+    spark.sql("CREATE TABLE fixture.checks.date_parts (id BIGINT, order_date DATE) USING iceberg "
+              "PARTITIONED BY (days(order_date)) "
+              "TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')")
+    spark.sql("INSERT INTO fixture.checks.date_parts VALUES "
+              "(1, DATE '2026-12-08'), (2, DATE '2026-12-08'), (3, DATE '2026-12-01'), (4, NULL)")
+    record("day_range_before_delete", "date_parts", ["id"], [[1], [2]], where=window, planned_files=1)
+    spark.sql("DELETE FROM fixture.checks.date_parts WHERE id = 2")
+    spark.sql("ALTER TABLE fixture.checks.date_parts REPLACE PARTITION FIELD days(order_date) "
+              "WITH months(order_date)")
+    spark.sql("INSERT INTO fixture.checks.date_parts VALUES "
+              "(5, DATE '2026-12-14'), (6, DATE '2026-12-15'), (7, DATE '2026-11-30')")
+    record("day_and_month_range_after_delete", "date_parts", ["id"], [[1], [5]],
+           where=window, planned_files=2)
+
+    spark.sql("CREATE TABLE fixture.checks.date_bounds (id BIGINT, order_date DATE) USING iceberg "
+              "TBLPROPERTIES ('format-version'='2')")
+    spark.sql("INSERT INTO fixture.checks.date_bounds VALUES (1, DATE '2026-12-08')")
+    spark.sql("INSERT INTO fixture.checks.date_bounds VALUES (2, DATE '2026-12-15')")
+    spark.sql("ALTER TABLE fixture.checks.date_bounds SET TBLPROPERTIES "
+              "('write.metadata.metrics.column.order_date'='none')")
+    spark.sql("SELECT CAST(id AS BIGINT) AS id, order_date FROM VALUES "
+              "(3, DATE '2026-12-14'), (4, DATE '2026-12-01'), (5, NULL) "
+              "AS batch(id, order_date)").coalesce(1).writeTo("fixture.checks.date_bounds").append()
+    assert spark.sql("SELECT COUNT(*) FROM fixture.checks.date_bounds.files").first()[0] == 3
+    record("date_bounds_with_missing_metrics", "date_bounds", ["id"], [[1], [3]],
+           where=window, planned_files=2)
+
+    spark.sql("CREATE TABLE fixture.checks.date_row_groups (order_date DATE, payload STRING) "
+              "USING iceberg TBLPROPERTIES ('format-version'='2', "
+              "'write.parquet.row-group-size-bytes'='16384', 'write.parquet.compression-codec'='uncompressed')")
+    spark.sql("INSERT INTO fixture.checks.date_row_groups "
+              "SELECT IF(id < 1000, DATE '2026-12-08', DATE '2026-12-15'), sha2(CAST(id AS STRING), 256) "
+              "FROM range(0, 16000, 1, 1)")
+    assert spark.sql("SELECT COUNT(*) FROM fixture.checks.date_row_groups.files").first()[0] == 1
+    record("date_parquet_row_groups", "date_row_groups", ["SUM(LENGTH(payload))"], [[64000]],
+           where=window, planned_files=1, compare_row_group_io=True)
 
     (root / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
 

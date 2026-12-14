@@ -645,12 +645,13 @@ func findBestTask4LogicalMemTable(lp base.LogicalPlan, prop *property.PhysicalPr
 		return base.InvalidTask, 0, nil
 	}
 	memTable := PhysicalMemTable{
-		DBName:         p.DBName,
-		Table:          p.TableInfo,
-		IcebergScan:    p.IcebergScan,
-		Columns:        p.Columns,
-		Extractor:      p.Extractor,
-		QueryTimeRange: p.QueryTimeRange,
+		DBName:          p.DBName,
+		Table:           p.TableInfo,
+		IcebergScan:     p.IcebergScan,
+		IcebergEstimate: p.IcebergEstimate,
+		Columns:         p.Columns,
+		Extractor:       p.Extractor,
+		QueryTimeRange:  p.QueryTimeRange,
 	}.Init(p.SCtx(), p.StatsInfo(), p.QueryBlockOffset())
 	memTable.SetSchema(p.Schema())
 	planCounter.Dec(1)

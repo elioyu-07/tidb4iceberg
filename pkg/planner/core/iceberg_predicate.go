@@ -15,73 +15,143 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/planner/property"
+	"github.com/pingcap/tidb/pkg/planner/util/costusage"
+	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/types"
 )
 
 type icebergPredicateExtractor struct {
+	ctx    context.Context
 	filter iceberg.BooleanExpression
 }
 
 func (e *icebergPredicateExtractor) Extract(_ base.PlanContext, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) []expression.Expression {
 	e.filter = nil
 	for _, pred := range predicates {
-		eq, ok := pred.(*expression.ScalarFunction)
-		if !ok || eq.FuncName.L != ast.EQ || len(eq.GetArgs()) != 2 {
-			continue
-		}
-		lhs, rhs := eq.GetArgs()[0], eq.GetArgs()[1]
-		if _, constant := lhs.(*expression.Constant); constant {
-			lhs, rhs = rhs, lhs
-		}
-		col, hasColumn := lhs.(*expression.Column)
-		literal, hasLiteral := rhs.(*expression.Constant)
-		if !hasColumn || !hasLiteral || literal.DeferredExpr != nil || literal.ParamMarker != nil ||
-			literal.Value.Kind() != types.KindInt64 {
-			continue
-		}
-		idx := schema.ColumnIndex(col)
-		if idx < 0 {
-			continue
-		}
-		ref := iceberg.Reference(names[idx].OrigColName.O)
-		value := literal.Value.GetInt64()
-		var filter iceberg.BooleanExpression
-		switch col.RetType.GetType() {
-		case mysql.TypeLong:
-			if value < math.MinInt32 || value > math.MaxInt32 {
-				continue
+		if filter := icebergFilePredicate(schema, names, pred); filter != nil {
+			if e.filter == nil {
+				e.filter = filter
+			} else {
+				e.filter = iceberg.NewAnd(e.filter, filter)
 			}
-			filter = iceberg.EqualTo(ref, int32(value))
-		case mysql.TypeLonglong:
-			filter = iceberg.EqualTo(ref, value)
-		default:
-			continue
-		}
-		if e.filter == nil {
-			e.filter = filter
-		} else {
-			e.filter = iceberg.NewAnd(e.filter, filter)
 		}
 	}
 	// Keep TiDB's predicate as the final SQL evaluation.
 	return predicates
 }
 
+func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.ScanSource) *icebergcatalog.ScanEstimate {
+	return source.Estimate(e.ctx, e.filter)
+}
+
+func icebergFilePredicate(schema *expression.Schema, names []*types.FieldName, pred expression.Expression) iceberg.BooleanExpression {
+	comparison, ok := pred.(*expression.ScalarFunction)
+	if !ok || len(comparison.GetArgs()) != 2 {
+		return nil
+	}
+	op := comparison.FuncName.L
+	lhs, rhs := comparison.GetArgs()[0], comparison.GetArgs()[1]
+	if _, constant := lhs.(*expression.Constant); constant {
+		lhs, rhs = rhs, lhs
+		switch op {
+		case ast.LT:
+			op = ast.GT
+		case ast.LE:
+			op = ast.GE
+		case ast.GT:
+			op = ast.LT
+		case ast.GE:
+			op = ast.LE
+		}
+	}
+	col, ok := lhs.(*expression.Column)
+	if !ok {
+		// Comparisons with DATETIME literals may widen a DATE to DATETIME.
+		// This preserves its calendar date and appends a zero time of day.
+		cast, castOK := lhs.(*expression.ScalarFunction)
+		if !castOK || cast.FuncName.L != ast.Cast || cast.RetType.GetType() != mysql.TypeDatetime || len(cast.GetArgs()) != 1 {
+			return nil
+		}
+		col, ok = cast.GetArgs()[0].(*expression.Column)
+		if !ok || col.RetType.GetType() != mysql.TypeDate {
+			return nil
+		}
+	}
+	literal, ok := rhs.(*expression.Constant)
+	if !ok || literal.DeferredExpr != nil || literal.ParamMarker != nil {
+		return nil
+	}
+	idx := schema.ColumnIndex(col)
+	if idx < 0 {
+		return nil
+	}
+	ref := iceberg.Reference(names[idx].OrigColName.O)
+	if col.RetType.GetType() == mysql.TypeDate {
+		return icebergDatePredicate(op, ref, literal.Value)
+	}
+	if op != ast.EQ || literal.Value.Kind() != types.KindInt64 {
+		return nil
+	}
+	value := literal.Value.GetInt64()
+	switch col.RetType.GetType() {
+	case mysql.TypeLong:
+		if value >= math.MinInt32 && value <= math.MaxInt32 {
+			return iceberg.EqualTo(ref, int32(value))
+		}
+	case mysql.TypeLonglong:
+		return iceberg.EqualTo(ref, value)
+	}
+	return nil
+}
+
+func icebergDatePredicate(op string, ref iceberg.UnboundTerm, literal types.Datum) iceberg.BooleanExpression {
+	if literal.Kind() != types.KindMysqlTime {
+		return nil
+	}
+	date := literal.GetMysqlTime()
+	if (date.Type() != mysql.TypeDate && date.Type() != mysql.TypeDatetime) ||
+		date.Hour() != 0 || date.Minute() != 0 || date.Second() != 0 || date.Microsecond() != 0 {
+		return nil
+	}
+	instant, err := date.GoTime(time.UTC)
+	if err != nil {
+		return nil
+	}
+	days := iceberg.Date(instant.Unix() / 86400)
+	switch op {
+	case ast.EQ:
+		return iceberg.EqualTo(ref, days)
+	case ast.LT:
+		return iceberg.LessThan(ref, days)
+	case ast.LE:
+		return iceberg.LessThanEqual(ref, days)
+	case ast.GT:
+		return iceberg.GreaterThan(ref, days)
+	case ast.GE:
+		return iceberg.GreaterThanEqual(ref, days)
+	}
+	return nil
+}
+
 func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 	scan := p.(*PhysicalMemTable)
 	info := "empty snapshot"
-	if snapshot := scan.IcebergScan.Table.CurrentSnapshot(); snapshot != nil {
+	if snapshot := scan.IcebergScan.Snapshot(); snapshot != nil {
 		info = fmt.Sprintf("snapshot:%d", snapshot.SnapshotID)
 	}
 	if e.filter != nil {
@@ -90,15 +160,65 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 	if filter := scan.IcebergJoinFilter; filter != nil {
 		info += ", runtime ranges for " + filter.Column.Name.O + " from HashJoin(Build)"
 	}
+	if estimate := scan.IcebergEstimate; estimate != nil {
+		source := "snapshot"
+		if estimate.FromFiles {
+			source = "files"
+		}
+		info += fmt.Sprintf(", estimate:%s, est_data_rows:%d", source, estimate.Rows)
+		if estimate.Files >= 0 {
+			info += fmt.Sprintf(", est_files:%d", estimate.Files)
+		}
+		if estimate.Bytes >= 0 {
+			info += fmt.Sprintf(", est_data_bytes:%d", estimate.Bytes)
+		}
+	}
 	return info
 }
 
-// IcebergFilter returns the exact integer equalities eligible for file pruning.
+// IcebergFilter returns the SQL comparisons eligible for file pruning.
 func (p *PhysicalMemTable) IcebergFilter() iceberg.BooleanExpression {
 	if extractor, ok := p.Extractor.(*icebergPredicateExtractor); ok {
 		return extractor.filter
 	}
 	return nil
+}
+
+// GetPlanCostVer1 prices Iceberg scans using snapshot statistics when available.
+func (p *PhysicalMemTable) GetPlanCostVer1(taskType property.TaskType, option *optimizetrace.PlanCostOption) (float64, error) {
+	if p.IcebergEstimate == nil {
+		return p.physicalSchemaProducer.GetPlanCostVer1(taskType, option)
+	}
+	rows, bytes, files := p.icebergCostInputs()
+	vars := p.SCtx().GetSessionVars()
+	return rows*vars.GetCPUFactor() + bytes*vars.GetNetworkFactor(p.Table) + files*vars.GetConcurrencyFactor(), nil
+}
+
+// GetPlanCostVer2 prices candidate data, decode work and file opens.
+func (p *PhysicalMemTable) GetPlanCostVer2(taskType property.TaskType, option *optimizetrace.PlanCostOption) (costusage.CostVer2, error) {
+	if p.IcebergEstimate == nil {
+		return p.physicalSchemaProducer.GetPlanCostVer2(taskType, option)
+	}
+	rows, bytes, files := p.icebergCostInputs()
+	requestFactor := getTaskRequestFactorVer2(p, taskType)
+	return costusage.SumCostVer2(
+		netCostVer2(option, 1, bytes, getTaskNetFactorVer2(p, taskType)),
+		scanCostVer2(option, rows, max(bytes/max(rows, 1), 2), getTaskScanFactorVer2(p, kv.TiKV, taskType)),
+		costusage.NewCostVer2(option, requestFactor, files*requestFactor.Value,
+			func() string { return fmt.Sprintf("icebergOpens(%v*%v)", files, requestFactor) }),
+	), nil
+}
+
+func (p *PhysicalMemTable) icebergCostInputs() (rows, bytes, files float64) {
+	estimate := p.IcebergEstimate
+	rows, bytes, files = float64(estimate.Rows), float64(estimate.Bytes), float64(estimate.Files)
+	if bytes < 0 {
+		bytes = rows * getAvgRowSize(p.StatsInfo(), p.Schema().Columns)
+	}
+	if files < 0 {
+		files = 0
+	}
+	return rows, bytes, files
 }
 
 // IcebergJoinFilter describes the build side and the Iceberg partition key it filters.

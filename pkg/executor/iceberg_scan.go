@@ -38,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/memory"
 )
 
 type icebergScanExec struct {
@@ -52,6 +53,7 @@ type icebergScanExec struct {
 	row           int
 	ordinals      []int
 	stats         *icebergcatalog.ScanStats
+	memTracker    *memory.Tracker
 	filter        iceberg.BooleanExpression
 	runtimeRanges string
 	skipScan      bool
@@ -84,8 +86,10 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 	e.filter = e.plan.IcebergFilter()
 	e.runtimeRanges = ""
 	e.skipScan = false
-	if vars.StmtCtx.RuntimeStatsColl != nil {
-		e.stats = &icebergcatalog.ScanStats{}
+	e.stats = &icebergcatalog.ScanStats{}
+	if vars.StmtCtx.MemTracker != nil {
+		e.memTracker = memory.NewTracker(e.ID(), -1)
+		e.memTracker.AttachTo(vars.StmtCtx.MemTracker)
 	}
 	if e.plan.IcebergJoinFilter != nil {
 		return nil // The hash join supplies the build keys before the first Next.
@@ -110,7 +114,7 @@ func (e *icebergScanExec) applyBuildKeyFilter(keys map[int64]struct{}) {
 		} else {
 			literals = append(literals, iceberg.NewLiteral(key))
 		}
-		if e.stats != nil {
+		if e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl != nil {
 			if ranges.Len() > 0 {
 				ranges.WriteString(", ")
 			}
@@ -181,6 +185,11 @@ func (e *icebergScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 				return err
 			}
 			e.record = record
+			if e.memTracker != nil {
+				// Account for workers' Arrow allocations at batch handoff so
+				// the session's memory-quota action runs on the executor thread.
+				e.memTracker.ReplaceBytesUsed(e.stats.ArrowBytes())
+			}
 		}
 		for i, ordinal := range e.ordinals {
 			value := e.record.Column(ordinal)
@@ -222,14 +231,19 @@ func (e *icebergScanExec) Close() error {
 		err = e.closeScan()
 		e.closeScan = nil
 	}
-	if e.stats != nil {
-		firstIO, opens, bytesRead, peakArrow := e.stats.Snapshot()
-		e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), &icebergRuntimeStats{
-			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
-			runtimeRanges: e.runtimeRanges,
-		})
-		e.stats = nil
+	if e.memTracker != nil {
+		e.memTracker.Detach()
+		e.memTracker = nil
 	}
+	if coll := e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl; e.stats != nil && coll != nil {
+		firstIO, opens, bytesRead, peakArrow := e.stats.Snapshot()
+		coll.RegisterStats(e.ID(), &icebergRuntimeStats{
+			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
+			runtimeRanges: e.runtimeRanges, planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes,
+			readConcurrency: e.stats.ReadConcurrency,
+		})
+	}
+	e.stats = nil
 	return err
 }
 
@@ -299,14 +313,16 @@ func (e *icebergScanExec) appendTime(req *chunk.Chunk, col int, input time.Time,
 }
 
 type icebergRuntimeStats struct {
-	firstIO                            time.Duration
+	firstIO, planTime                  time.Duration
+	plannedDataBytes                   int64
+	readConcurrency                    int
 	files, opens, bytesRead, peakArrow int64
 	runtimeRanges                      string
 }
 
 func (s *icebergRuntimeStats) String() string {
-	info := fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d",
-		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow)
+	info := fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d, plan_time: %s, planned_data_bytes: %d, readers: %d",
+		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow, execdetails.FormatDuration(s.planTime), s.plannedDataBytes, s.readConcurrency)
 	if s.runtimeRanges != "" {
 		info += ", runtime_ranges: " + s.runtimeRanges
 	}
@@ -318,6 +334,9 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	if s.firstIO == 0 || (n.firstIO != 0 && n.firstIO < s.firstIO) {
 		s.firstIO = n.firstIO
 	}
+	s.planTime += n.planTime
+	s.plannedDataBytes += n.plannedDataBytes
+	s.readConcurrency = max(s.readConcurrency, n.readConcurrency)
 	s.files += n.files
 	s.opens += n.opens
 	s.bytesRead += n.bytesRead

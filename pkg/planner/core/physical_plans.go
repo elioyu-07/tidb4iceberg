@@ -948,6 +948,7 @@ type PhysicalMemTable struct {
 	Table             *model.TableInfo
 	IcebergScan       *icebergcatalog.ScanSource
 	IcebergJoinFilter *IcebergJoinFilter
+	IcebergEstimate   *icebergcatalog.ScanEstimate
 	Columns           []*model.ColumnInfo
 	Extractor         base.MemTablePredicateExtractor
 	QueryTimeRange    util.QueryTimeRange

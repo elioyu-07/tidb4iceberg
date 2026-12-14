@@ -22,6 +22,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -42,14 +44,17 @@ func TestIcebergSparkParity(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "cases.json"))
 	require.NoError(t, err)
 	var cases []struct {
-		Name             string
-		Table            string
-		Columns          []string
-		Snapshot         int64
-		MetadataLocation string `json:"metadata_location"`
-		Predicate        []string
-		TimeZone         string `json:"time_zone"`
-		Rows             [][]*string
+		Name              string
+		Table             string
+		Columns           []string
+		Snapshot          int64
+		MetadataLocation  string `json:"metadata_location"`
+		Predicate         []string
+		Where             string
+		PlannedFiles      *int   `json:"planned_files"`
+		CompareRowGroupIO bool   `json:"compare_row_group_io"`
+		TimeZone          string `json:"time_zone"`
+		Rows              [][]*string
 	}
 	require.NoError(t, json.Unmarshal(data, &cases))
 	require.NotEmpty(t, cases)
@@ -125,6 +130,9 @@ func TestIcebergSparkParity(t *testing.T) {
 			alias := "test." + tc.Name
 			register(tk, alias, tc.Name)
 			var predicate string
+			if tc.Where != "" {
+				predicate = " where " + tc.Where
+			}
 			if len(tc.Predicate) != 0 {
 				require.Len(t, tc.Predicate, 2)
 				predicate = fmt.Sprintf(" where %s = '%s'", tc.Predicate[0], tc.Predicate[1])
@@ -146,6 +154,28 @@ func TestIcebergSparkParity(t *testing.T) {
 			// Resolve every retained version using the same registration and latest metadata.
 			query = fmt.Sprintf("select %s from test.%s for version as of %d%s", projection, history[tc.Table], tc.Snapshot, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
+			if tc.PlannedFiles != nil {
+				plan := tk.MustQuery("explain analyze " + query).String()
+				require.Contains(t, plan, fmt.Sprintf("snapshot:%d", tc.Snapshot))
+				require.Contains(t, plan, fmt.Sprintf("files: %d,", *tc.PlannedFiles))
+				require.Contains(t, plan, "plan_time:")
+				require.Contains(t, plan, "planned_data_bytes:")
+				if tc.CompareRowGroupIO {
+					full := tk.MustQuery(fmt.Sprintf("explain analyze select %s from %s", projection, alias)).String()
+					require.Contains(t, full, "files: 1,")
+					readBytes := regexp.MustCompile(`read_bytes: ([0-9]+)`)
+					prunedRead := readBytes.FindStringSubmatch(plan)
+					fullRead := readBytes.FindStringSubmatch(full)
+					require.Len(t, prunedRead, 2)
+					require.Len(t, fullRead, 2)
+					prunedBytes, err := strconv.ParseInt(prunedRead[1], 10, 64)
+					require.NoError(t, err)
+					fullBytes, err := strconv.ParseInt(fullRead[1], 10, 64)
+					require.NoError(t, err)
+					require.Less(t, prunedBytes, fullBytes/2, "row-group pruning: %s vs %s", plan, full)
+					t.Logf("one data file in both plans, bytes read %d → %d", fullBytes, prunedBytes)
+				}
+			}
 		})
 	}
 

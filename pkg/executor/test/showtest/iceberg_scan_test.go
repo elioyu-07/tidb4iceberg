@@ -125,6 +125,14 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	require.EqualValues(t, 1, loads.Load())
 	tk.MustQuery("select id from lake.orders order by id").Check(testkit.Rows("1", "2", "3"))
 
+	currentPlan := tk.MustQuery("explain select id from lake.orders where id = 3").String()
+	require.Contains(t, currentPlan, fmt.Sprintf("snapshot:%d", after.CurrentSnapshot().SnapshotID))
+	historical := fmt.Sprintf("select id from lake.orders for version as of %d where id = 3", before.CurrentSnapshot().SnapshotID)
+	historicalPlan := tk.MustQuery("explain analyze " + historical).String()
+	require.Contains(t, historicalPlan, fmt.Sprintf("snapshot:%d", before.CurrentSnapshot().SnapshotID))
+	require.Contains(t, historicalPlan, "files: 0,")
+	require.NotContains(t, historicalPlan, fmt.Sprintf("snapshot:%d", after.CurrentSnapshot().SnapshotID))
+
 	current.Store(before)
 	tk.MustExec("prepare iceberg_stmt from 'select id from lake.orders where id >= ? order by id'")
 	tk.MustExec("set @min_id = 2")

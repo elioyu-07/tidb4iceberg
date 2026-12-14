@@ -5501,7 +5501,7 @@ func (b *PlanBuilder) timeRangeForSummaryTable() util.QueryTimeRange {
 	return util.QueryTimeRange{From: from, To: to}
 }
 
-func (b *PlanBuilder) buildMemTable(_ context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, external *icebergcatalog.ScanSource) (base.LogicalPlan, error) {
+func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, external *icebergcatalog.ScanSource) (base.LogicalPlan, error) {
 	// We can use the `TableInfo.Columns` directly because the memory table has
 	// a stable schema and there is no online DDL on the memory table.
 	schema := expression.NewSchema(make([]*expression.Column, 0, len(tableInfo.Columns))...)
@@ -5547,7 +5547,7 @@ func (b *PlanBuilder) buildMemTable(_ context.Context, dbName pmodel.CIStr, tabl
 	copy(p.Columns, tableInfo.Columns)
 
 	if external != nil {
-		p.Extractor = &icebergPredicateExtractor{}
+		p.Extractor = &icebergPredicateExtractor{ctx: ctx}
 		return p, nil
 	}
 
