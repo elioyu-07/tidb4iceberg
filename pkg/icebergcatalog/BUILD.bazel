@@ -43,6 +43,7 @@ go_test(
     embed = [":icebergcatalog"],
     deps = [
         "//pkg/config",
+        "//pkg/parser/model",
         "@com_github_stretchr_testify//require",
     ],
 )

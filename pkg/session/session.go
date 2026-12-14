@@ -2552,9 +2552,9 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 
 	// Store the result in the dedup cache for future Prepares of the same SQL.
 	if s.sessionVars.EnableCachePrepareStmt {
-		if prepareExec.Stmt != nil {
+		if stmt, ok := prepareExec.Stmt.(*plannercore.PlanCacheStmt); ok && !stmt.ResolveCtx.HasIcebergScan() {
 			s.sessionVars.SetPrepareStmtDedupCache(dedupKey, &plannercore.PrepareStmtCacheEntry{
-				Stmt:       prepareExec.Stmt.(*plannercore.PlanCacheStmt),
+				Stmt:       stmt,
 				Fields:     prepareExec.Fields,
 				ParamCount: prepareExec.ParamCount,
 			})
@@ -2605,6 +2605,9 @@ func (s *session) rebuildFromPrepareCache(
 	// fall through to the full prepare path.
 	if ret.InfoSchema.SchemaMetaVersion() != cached.Stmt.SchemaVersion {
 		return nil, errors.New("schema version changed during rebuild")
+	}
+	if nodeW.GetResolveContext().HasIcebergScan() {
+		return nil, errors.New("Iceberg table uses a statement snapshot")
 	}
 
 	newStmt := &plannercore.PlanCacheStmt{

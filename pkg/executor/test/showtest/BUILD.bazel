@@ -5,6 +5,7 @@ go_test(
     timeout = "moderate",
     srcs = [
         "iceberg_create_test.go",
+        "iceberg_parity_test.go",
         "iceberg_scan_test.go",
         "iceberg_test.go",
         "main_test.go",

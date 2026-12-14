@@ -138,7 +138,9 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 		cacheable bool
 		reason    string
 	)
-	if (isPrepStmt && !vars.EnablePreparedPlanCache) || // prepared statement
+	if nodeW.GetResolveContext().HasIcebergScan() {
+		reason = "Iceberg table uses a statement snapshot"
+	} else if (isPrepStmt && !vars.EnablePreparedPlanCache) || // prepared statement
 		(!isPrepStmt && !vars.EnableNonPreparedPlanCache) { // non-prepared statement
 		cacheable = false
 		reason = "plan cache is disabled"

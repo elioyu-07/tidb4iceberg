@@ -96,3 +96,16 @@ func (c *Context) GetTableName(tableName *ast.TableName) *TableNameW {
 func (c *Context) GetTableNames() map[*ast.TableName]*TableNameW {
 	return c.tableNames
 }
+
+// HasIcebergScan reports whether resolving the statement pinned an Iceberg snapshot.
+func (c *Context) HasIcebergScan() bool {
+	if c == nil {
+		return false
+	}
+	for _, table := range c.tableNames {
+		if table.IcebergScan != nil {
+			return true
+		}
+	}
+	return false
+}
