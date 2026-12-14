@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,7 +48,9 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
 	before, after := makeIcebergScanFixture(t, warehouse)
 	var loads atomic.Int64
-	var advance atomic.Bool
+	var publishOnLoad atomic.Bool
+	var current atomic.Pointer[table.Table]
+	current.Store(before)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -56,10 +59,11 @@ func TestIcebergStreamingSQL(t *testing.T) {
 		case "/v1/namespaces/analytics/tables":
 			fmt.Fprint(w, `{"identifiers":[{"namespace":["analytics"],"name":"orders"}]}`)
 		case "/v1/namespaces/analytics/tables/orders":
-			count := loads.Add(1)
-			tbl := before
-			if advance.Load() && count > 1 {
-				tbl = after
+			loads.Add(1)
+			tbl := current.Load()
+			// Publish the new snapshot while replying with the snapshot this request resolved.
+			if publishOnLoad.Swap(false) {
+				current.Store(after)
 			}
 			err := json.NewEncoder(w).Encode(map[string]any{
 				"metadata-location": tbl.MetadataLocation(),
@@ -84,6 +88,7 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	tk.MustExec("set tidb_init_chunk_size=2, tidb_max_chunk_size=32")
 	tk.MustExec("create table native_ids (id bigint primary key, name varchar(20))")
 	tk.MustExec("insert into native_ids values (1,'first'), (2,'second'), (99,'missing')")
+	tk.MustExec("set tidb_enable_non_prepared_plan_cache = on, tidb_enable_prepared_plan_cache = on")
 	tk.MustQuery("select id, title from lake.orders order by id").Check(testkit.Rows("1 red", "2 <nil>"))
 	tk.MustQuery("select count(*) from lake.orders").Check(testkit.Rows("2"))
 	tk.MustQuery("select title from lake.orders where id = 2").Check(testkit.Rows("<nil>"))
@@ -100,17 +105,38 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	require.Len(t, tk.MustQuery("select id from lake.orders limit 1").Rows(), 1)
 
 	loads.Store(0)
-	advance.Store(true)
+	publishOnLoad.Store(true)
 	tk.MustQuery("select a.id, b.id from lake.orders a join lake.orders b on a.id = b.id order by a.id").
 		Check(testkit.Rows("1 1", "2 2"))
 	require.EqualValues(t, 1, loads.Load())
 	tk.MustQuery("select id from lake.orders order by id").Check(testkit.Rows("1", "2", "3"))
 
+	current.Store(before)
+	tk.MustExec("prepare iceberg_stmt from 'select id from lake.orders where id >= ? order by id'")
+	tk.MustExec("set @min_id = 2")
+	loads.Store(0)
+	publishOnLoad.Store(true)
+	tk.MustQuery("execute iceberg_stmt using @min_id").Check(testkit.Rows("2"))
+	require.EqualValues(t, 1, loads.Load())
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+	tk.MustQuery("execute iceberg_stmt using @min_id").Check(testkit.Rows("2", "3"))
+	require.EqualValues(t, 2, loads.Load())
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+
+	tk.MustExec("set tidb_enable_cache_prepare_stmt = on")
+	const binarySQL = "select id from lake.orders where id >= ? order by id"
+	current.Store(before)
+	tk.MustQuery(binarySQL, 2).Check(testkit.Rows("2"))
+	current.Store(after)
+	tk.MustQuery(binarySQL, 2).Check(testkit.Rows("2", "3"))
+	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
+
 	tk.MustContainErrMsg("select * from lake.orders for update", "require an autocommit SELECT")
-	tk.MustContainErrMsg("prepare s from 'select id from lake.orders'", "prepared statements")
 	tk.MustExec("begin")
 	tk.MustContainErrMsg("select * from lake.orders", "require an autocommit SELECT")
+	tk.MustContainErrMsg("execute iceberg_stmt using @min_id", "require an autocommit SELECT")
 	tk.MustExec("rollback")
+	tk.MustExec("deallocate prepare iceberg_stmt")
 }
 
 func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *table.Table) {
@@ -211,14 +237,22 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	current.Store(after)
 	admin.MustQuery("select id from sales.orders_ext order by id").Check(testkit.Rows("1", "2", "3"))
 	admin.MustContainErrMsg("insert into sales.orders_ext values (9,'foreign')", "read-only")
+	admin.MustContainErrMsg("insert into test.orders_ext select id from sales.orders_ext", "read-only")
+	admin.MustContainErrMsg("update sales.orders_ext set title = 'foreign'", "read-only")
+	admin.MustContainErrMsg("delete from sales.orders_ext where id = 1", "read-only")
 	admin.MustContainErrMsg("alter table sales.orders_ext add column extra int", "read-only")
 	admin.MustContainErrMsg("rename table sales.orders_ext to sales.renamed", "read-only")
 	admin.MustContainErrMsg("truncate table sales.orders_ext", "read-only")
 	admin.MustContainErrMsg("create table sales.copy like sales.orders_ext", "read-only")
 
+	count := loads.Load()
 	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("prepare denied from 'select * from sales.orders_ext'", mysql.ErrTableaccessDenied)
+	require.Equal(t, count, loads.Load())
 	admin.MustExec("grant select on sales.orders_ext to 'reader'@'%'")
 	reader.MustQuery("select count(*) from sales.orders_ext").Check(testkit.Rows("3"))
+	reader.MustExec("prepare reader_stmt from 'select count(*) from sales.orders_ext'")
+	reader.MustQuery("execute reader_stmt").Check(testkit.Rows("3"))
 	reader.MustQuery("show tables from sales").Check(testkit.Rows("orders_ext"))
 	reader.MustQuery("select table_type, engine from information_schema.tables where table_schema = 'sales' and table_name = 'orders_ext'").
 		Check(testkit.Rows("EXTERNAL TABLE Iceberg"))
@@ -227,18 +261,103 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	require.Contains(t, showCreate, server.URL)
 
 	admin.MustExec("revoke select on sales.orders_ext from 'reader'@'%'")
+	count = loads.Load()
 	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("execute reader_stmt", mysql.ErrTableaccessDenied)
+	require.Equal(t, count, loads.Load())
 	admin.MustExec("grant select on sales.orders_ext to 'reader'@'%'")
+	reader.MustQuery("execute reader_stmt").Check(testkit.Rows("3"))
+	reader.MustExec("deallocate prepare reader_stmt")
 
 	replacement, _ := makeIcebergScanFixture(t, warehouse+"/replacement")
 	current.Store(replacement)
 	admin.MustContainErrMsg("select * from sales.orders_ext", "UUID changed")
-	count := loads.Load()
+	count = loads.Load()
 	admin.MustExec("drop table sales.orders_ext")
 	require.Equal(t, count, loads.Load())
 	admin.MustExec(showCreate)
 	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
 	admin.MustQuery("select count(*) from sales.orders_ext").Check(testkit.Rows("2"))
+}
+
+func TestIcebergQueryFailures(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) { c.Iceberg = config.IcebergCatalog{} })
+	dir := t.TempDir()
+	warehouse := (&url.URL{Scheme: "file", Path: dir}).String()
+	before, _ := makeIcebergScanFixture(t, warehouse)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/analytics/tables/orders":
+			writeCreatedTable(w, before, nil)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	tk.MustExec(fmt.Sprintf("create external table test.orders using iceberg options "+
+		"(catalog_uri = '%s', namespace = 'analytics', table_name = 'orders', data_root = '%s')", server.URL, warehouse))
+	const query = "select id from test.orders"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rs, err := tk.Exec(query)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if rs != nil {
+			_ = rs.Close()
+		}
+	})
+	batch := rs.NewChunk(nil)
+	batch.SetRequiredRows(1, batch.RequiredRows())
+	require.NoError(t, rs.Next(ctx, batch))
+	require.Equal(t, 1, batch.NumRows())
+	cancel()
+	require.ErrorIs(t, rs.Next(ctx, batch), context.Canceled)
+	require.NoError(t, rs.Close())
+	rs = nil
+	requireNoIcebergFilesOpen(t, dir)
+
+	verify := func() { tk.MustQuery(query).Sort().Check(testkit.Rows("1", "2")) }
+	verify()
+	scan := before.Scan()
+	tasks, err := scan.PlanFiles(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, scan.Close())
+	require.Len(t, tasks, 2)
+	missing, err := url.Parse(tasks[0].File.FilePath())
+	require.NoError(t, err)
+	require.NoError(t, os.Rename(missing.Path, missing.Path+".missing"))
+	err = tk.QueryToErr(query)
+	require.ErrorContains(t, err, "Iceberg scan could not read files")
+	require.NotContains(t, err.Error(), dir)
+	requireNoIcebergFilesOpen(t, dir)
+	require.NoError(t, os.Rename(missing.Path+".missing", missing.Path))
+	verify()
+}
+
+func requireNoIcebergFilesOpen(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return
+	}
+	fds, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+		if os.IsNotExist(err) {
+			continue
+		}
+		require.NoError(t, err)
+		require.NotEqual(t, dir, target, "Iceberg data root is still open")
+		require.False(t, strings.HasPrefix(target, dir+string(filepath.Separator)), "Iceberg file is still open: %s", target)
+	}
 }
 
 func TestIcebergAuthenticatedRegistrationSQL(t *testing.T) {

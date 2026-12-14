@@ -1758,9 +1758,6 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 			(vars.TxnCtx != nil && vars.TxnCtx.IsStaleness) {
 			return errors.New("Iceberg scans require an autocommit SELECT at the current snapshot")
 		}
-		if p.flag&inPrepare != 0 {
-			return errors.New("prepared statements for Iceberg scans are not available")
-		}
 		if tn.TableSample != nil || len(tn.PartitionNames) > 0 || len(tn.IndexHints) > 0 {
 			return errors.New("Iceberg scans do not support TABLESAMPLE, PARTITION, or index hints")
 		}

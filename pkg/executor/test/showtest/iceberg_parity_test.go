@@ -1,0 +1,156 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package showtest
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/stretchr/testify/require"
+)
+
+func TestIcebergSparkParity(t *testing.T) {
+	dir := os.Getenv("TILAKE_ICEBERG_FIXTURE_DIR")
+	if dir == "" {
+		t.Skip("generate the Spark Iceberg fixtures in tests/iceberg")
+	}
+	dir, err := filepath.Abs(dir)
+	require.NoError(t, err)
+	data, err := os.ReadFile(filepath.Join(dir, "cases.json"))
+	require.NoError(t, err)
+	var cases []struct {
+		Name             string
+		Columns          []string
+		Snapshot         int64
+		MetadataLocation string `json:"metadata_location"`
+		Predicate        []string
+		TimeZone         string `json:"time_zone"`
+		Rows             [][]*string
+	}
+	require.NoError(t, json.Unmarshal(data, &cases))
+	require.NotEmpty(t, cases)
+
+	type loadResponse struct {
+		Location string          `json:"metadata-location"`
+		Metadata json.RawMessage `json:"metadata"`
+	}
+	tables := make(map[string]loadResponse, len(cases))
+	for _, tc := range cases {
+		location, err := url.Parse(tc.MetadataLocation)
+		require.NoError(t, err)
+		metadata, err := os.ReadFile(location.Path)
+		require.NoError(t, err)
+		var snapshot struct {
+			ID int64 `json:"current-snapshot-id"`
+		}
+		require.NoError(t, json.Unmarshal(metadata, &snapshot))
+		require.NotZero(t, tc.Snapshot)
+		require.Equal(t, tc.Snapshot, snapshot.ID, tc.Name)
+		require.NotContains(t, tables, tc.Name)
+		tables[tc.Name] = loadResponse{Location: tc.MetadataLocation, Metadata: metadata}
+	}
+
+	const tablePath = "/v1/namespaces/checks/tables/"
+	var evolving atomic.Pointer[loadResponse]
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/config" {
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+			return
+		}
+		name, found := strings.CutPrefix(r.URL.Path, tablePath)
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		table, ok := tables[name]
+		if version := evolving.Load(); name == "evolving" && version != nil {
+			table, ok = *version, true
+		}
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(table); err != nil {
+			t.Errorf("encode Iceberg metadata: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	warehouse := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "warehouse")}).String()
+	store := testkit.CreateMockStore(t)
+	register := func(tk *testkit.TestKit, alias, source string) {
+		tk.MustExec(fmt.Sprintf("create external table %s using iceberg options "+
+			"(catalog_uri = '%s', namespace = 'checks', table_name = '%s', data_root = '%s')",
+			alias, server.URL, source, warehouse))
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			t.Logf("compare Iceberg snapshot %d", tc.Snapshot)
+			tk := testkit.NewTestKit(t, store)
+			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+			tk.MustExec(fmt.Sprintf("set time_zone = '%s'", tc.TimeZone))
+			alias := "test." + tc.Name
+			register(tk, alias, tc.Name)
+			query := fmt.Sprintf("select %s from %s", strings.Join(tc.Columns, ", "), alias)
+			if len(tc.Predicate) != 0 {
+				require.Len(t, tc.Predicate, 2)
+				query += fmt.Sprintf(" where %s = '%s'", tc.Predicate[0], tc.Predicate[1])
+			}
+			expected := make([][]any, len(tc.Rows))
+			for i, row := range tc.Rows {
+				expected[i] = make([]any, len(row))
+				for j, value := range row {
+					if value == nil {
+						expected[i][j] = "<nil>"
+					} else {
+						expected[i][j] = *value
+					}
+				}
+			}
+			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
+		})
+	}
+
+	t.Run("prepared_schema_evolution", func(t *testing.T) {
+		before, ok := tables["v2_position_delete"]
+		require.True(t, ok)
+		after, ok := tables["v2_evolved_schema_and_partition"]
+		require.True(t, ok)
+		evolving.Store(&before)
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+		register(tk, "test.evolving", "evolving")
+		tk.MustExec("prepare old_column from 'select category from test.evolving where id = 1'")
+		tk.MustQuery("execute old_column").Check(testkit.Rows("red"))
+		evolving.Store(&after)
+		tk.MustGetErrCode("execute old_column", mysql.ErrBadField)
+		tk.MustExec("deallocate prepare old_column")
+		tk.MustExec("prepare new_column from 'select label from test.evolving where id = 1'")
+		tk.MustQuery("execute new_column").Check(testkit.Rows("red"))
+		tk.MustExec("deallocate prepare new_column")
+	})
+}

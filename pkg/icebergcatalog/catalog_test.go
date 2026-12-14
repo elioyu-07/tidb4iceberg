@@ -24,11 +24,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,6 +82,93 @@ func TestCatalogReadOnlyOrigin(t *testing.T) {
 	require.ErrorContains(t, err, "bearer authentication requires HTTPS")
 }
 
+func TestIcebergCatalogCredentialRotation(t *testing.T) {
+	const original = "first-fixture-token"
+	const rotated = "second-fixture-token"
+	var expected atomic.Value
+	expected.Store(original)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer "+expected.Load().(string) {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"error":{"code":401,"type":"NotAuthorizedException","message":"fixture-private-message"}}`)
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/analytics/tables":
+			fmt.Fprint(w, `{"identifiers":[{"namespace":["analytics"],"name":"orders"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	// Trust the local TLS fixture for the duration of this test.
+	originalTransport := http.DefaultTransport
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	http.DefaultTransport = transport
+	defer func() {
+		http.DefaultTransport = originalTransport
+		transport.CloseIdleConnections()
+	}()
+	cfg := config.IcebergCatalog{Schema: "lake", URI: server.URL, Namespace: []string{"analytics"}}
+	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", original)
+	verify := func() {
+		ctx, remote, closeCatalog, err := Open(context.Background(), cfg)
+		require.NoError(t, err)
+		defer closeCatalog()
+		names, err := remote.Names(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []model.CIStr{model.NewCIStr("orders")}, names)
+	}
+	verify()
+
+	expected.Store(rotated)
+	_, _, _, err := Open(context.Background(), cfg)
+	require.ErrorContains(t, err, "Iceberg REST Catalog connect failed")
+	require.NotContains(t, err.Error(), "fixture-private-message")
+	require.NotContains(t, err.Error(), original)
+	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", rotated)
+	verify()
+}
+
+func TestIcebergCatalogDeadline(t *testing.T) {
+	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "")
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/config":
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/analytics/tables/orders":
+			select {
+			case <-r.Context().Done():
+				close(canceled)
+			case <-release:
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	cfg := config.IcebergCatalog{Schema: "lake", URI: server.URL, Namespace: []string{"analytics"}}
+	ctx, remote, closeCatalog, err := Open(context.Background(), cfg)
+	require.NoError(t, err)
+	defer closeCatalog()
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, err = remote.Load(ctx, model.NewCIStr("orders"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the Catalog request stayed open after its deadline")
+	}
+}
+
 func TestIcebergDataRoot(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "table")
@@ -116,10 +205,17 @@ func TestIcebergDataRoot(t *testing.T) {
 
 func TestIcebergS3DataRoot(t *testing.T) {
 	var requests atomic.Int64
+	var accessKey atomic.Value
+	accessKey.Store("fixture-key")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		if r.URL.Path != "/bucket/warehouse/data.parquet" {
 			http.NotFound(w, r)
+			return
+		}
+		credential := "Credential=" + accessKey.Load().(string) + "/"
+		if !strings.Contains(r.Header.Get("Authorization"), credential) {
+			http.Error(w, "fixture credential expired", http.StatusForbidden)
 			return
 		}
 		http.ServeContent(w, r, "data.parquet", time.Time{}, bytes.NewReader([]byte("parquet-range")))
@@ -132,7 +228,8 @@ func TestIcebergS3DataRoot(t *testing.T) {
 	t.Setenv("AWS_SESSION_TOKEN", "")
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
 
-	fsys, owner, err := openDataRoot(context.Background(), config.IcebergCatalog{DataRoot: "s3://bucket/warehouse"})
+	cfg := config.IcebergCatalog{DataRoot: "s3://bucket/warehouse"}
+	fsys, owner, err := openDataRoot(context.Background(), cfg)
 	require.NoError(t, err)
 	defer owner.Close()
 	f, err := fsys.Open("s3://bucket/warehouse/data.parquet")
@@ -150,4 +247,17 @@ func TestIcebergS3DataRoot(t *testing.T) {
 		require.ErrorIs(t, err, errIcebergPath)
 	}
 	require.Equal(t, before, requests.Load())
+
+	accessKey.Store("rotated-fixture-key")
+	t.Setenv("AWS_ACCESS_KEY_ID", "rotated-fixture-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "rotated-fixture-secret")
+	fsys, rotatedOwner, err := openDataRoot(context.Background(), cfg)
+	require.NoError(t, err)
+	defer rotatedOwner.Close()
+	f, err = fsys.Open("s3://bucket/warehouse/data.parquet")
+	require.NoError(t, err)
+	_, err = f.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.Equal(t, "parqu", string(buf))
 }
