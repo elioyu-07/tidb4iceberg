@@ -1651,6 +1651,10 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 	}
 
 	if cfg := config.GetGlobalConfig().Iceberg; cfg.Matches(tn.Schema.L) && !p.ensureInfoSchema().SchemaExists(tn.Schema) {
+		if create, ok := p.root.(*ast.CreateTableStmt); ok && create.Table == tn &&
+			cfg.AllowCreateTable && create.TemporaryKeyword == ast.TemporaryNone {
+			return
+		}
 		p.err = p.resolveIcebergTable(tn, cfg)
 		return
 	}

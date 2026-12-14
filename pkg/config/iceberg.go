@@ -23,13 +23,14 @@ import (
 	"unicode/utf8"
 )
 
-// IcebergCatalog maps one REST Catalog namespace to a read-only SQL schema.
+// IcebergCatalog maps one REST Catalog namespace to a SQL schema.
 type IcebergCatalog struct {
-	Schema    string   `toml:"schema" json:"schema"`
-	URI       string   `toml:"uri" json:"uri"`
-	Namespace []string `toml:"namespace" json:"namespace"`
-	Warehouse string   `toml:"warehouse" json:"warehouse"`
-	DataRoot  string   `toml:"data-root" json:"data-root"`
+	Schema           string   `toml:"schema" json:"schema"`
+	URI              string   `toml:"uri" json:"uri"`
+	Namespace        []string `toml:"namespace" json:"namespace"`
+	Warehouse        string   `toml:"warehouse" json:"warehouse"`
+	DataRoot         string   `toml:"data-root" json:"data-root"`
+	AllowCreateTable bool     `toml:"allow-create-table" json:"allow-create-table"`
 }
 
 // Matches reports whether name is the configured schema alias.
@@ -39,7 +40,7 @@ func (c IcebergCatalog) Matches(name string) bool {
 
 // Valid checks the startup configuration without contacting the catalog.
 func (c IcebergCatalog) Valid() error {
-	if c.Schema == "" && c.URI == "" && len(c.Namespace) == 0 && c.Warehouse == "" && c.DataRoot == "" {
+	if c.Schema == "" && c.URI == "" && len(c.Namespace) == 0 && c.Warehouse == "" && c.DataRoot == "" && !c.AllowCreateTable {
 		return nil
 	}
 	if !ValidIcebergIdentifier(c.Schema) || len(c.Namespace) == 0 {
@@ -61,7 +62,7 @@ func (c IcebergCatalog) Valid() error {
 	if u.Scheme != "https" && !(u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
 		return fmt.Errorf("iceberg catalog URI requires HTTPS or a loopback HTTP address")
 	}
-	if c.DataRoot != "" {
+	if c.DataRoot != "" || c.AllowCreateTable {
 		_, err := c.DataRootURL()
 		return err
 	}

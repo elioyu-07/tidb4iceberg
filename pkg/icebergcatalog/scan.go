@@ -160,18 +160,27 @@ func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIceber
 	return &rootedIcebergIO{root: root, open: blob.Open}, bucket, nil
 }
 
-func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
+func locationInDataRoot(root *url.URL, location string) (*url.URL, error) {
 	u, err := url.Parse(location)
 	if err != nil || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
-		(u.Scheme != fsys.root.Scheme && !(u.Scheme == "" && fsys.root.Scheme == "file")) || u.Host != fsys.root.Host || path.Clean(u.Path) != u.Path ||
-		!strings.HasPrefix(u.Path, fsys.root.Path+"/") {
+		(u.Scheme != root.Scheme && !(u.Scheme == "" && root.Scheme == "file")) ||
+		u.Host != root.Host || path.Clean(u.Path) != u.Path || !strings.HasPrefix(u.Path, root.Path+"/") {
 		return nil, errIcebergPath
+	}
+	// S3 FileIO extracts the object key from the original URI.
+	if root.Scheme == "s3" && !strings.HasPrefix(u.EscapedPath(), root.EscapedPath()+"/") {
+		return nil, errIcebergPath
+	}
+	return u, nil
+}
+
+func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
+	u, err := locationInDataRoot(fsys.root, location)
+	if err != nil {
+		return nil, err
 	}
 	if fsys.root.Scheme == "file" {
 		location = u.Path
-	} else if !strings.HasPrefix(u.EscapedPath(), fsys.root.EscapedPath()+"/") {
-		// S3 FileIO extracts the object key from the original URI.
-		return nil, errIcebergPath
 	}
 	if fsys.stats == nil {
 		return fsys.open(location)

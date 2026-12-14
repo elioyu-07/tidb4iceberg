@@ -55,16 +55,23 @@ type Catalog struct {
 
 // Open connects to the configured Catalog and bounds the metadata operation.
 func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Catalog, func(), error) {
+	return openCatalog(ctx, cfg, false)
+}
+
+func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool) (context.Context, *Catalog, func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	origin, err := url.Parse(cfg.URI)
 	if err != nil {
 		cancel()
 		return ctx, nil, nil, errors.New("invalid Iceberg REST Catalog URI")
 	}
-	transport := readOnlyTransport{
+	transport := catalogTransport{
 		origin:   origin,
 		basePath: strings.TrimSuffix(origin.EscapedPath(), "/") + "/v1/",
 		token:    os.Getenv("TIDB_ICEBERG_CATALOG_TOKEN"),
+	}
+	if create {
+		transport.createPath = "/namespaces/" + strings.Join(cfg.Namespace, "\x1f") + "/tables"
 	}
 	if origin.Scheme != "https" && transport.token != "" {
 		cancel()
@@ -82,16 +89,22 @@ func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Cat
 	}, nil
 }
 
-type readOnlyTransport struct {
-	origin   *url.URL
-	basePath string
-	token    string
+type catalogTransport struct {
+	origin     *url.URL
+	basePath   string
+	createPath string
+	token      string
 }
 
-func (t readOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method != http.MethodGet || req.URL.Scheme != t.origin.Scheme ||
-		!strings.EqualFold(req.URL.Host, t.origin.Host) || !strings.HasPrefix(req.URL.EscapedPath(), t.basePath) {
-		return nil, errors.New("Iceberg REST Catalog request leaves the configured read-only origin")
+func (t catalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != t.origin.Scheme || !strings.EqualFold(req.URL.Host, t.origin.Host) ||
+		req.URL.User != nil || !strings.HasPrefix(req.URL.EscapedPath(), t.basePath) {
+		return nil, errors.New("Iceberg REST Catalog request leaves the configured origin")
+	}
+	create := req.Method == http.MethodPost && t.createPath != "" && req.URL.RawQuery == "" &&
+		strings.HasSuffix(req.URL.Path, t.createPath)
+	if req.Method != http.MethodGet && !create {
+		return nil, errors.New("Iceberg REST Catalog method or path is forbidden")
 	}
 	req = req.Clone(req.Context())
 	req.Header.Del("Authorization")

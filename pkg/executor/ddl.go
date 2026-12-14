@@ -24,15 +24,18 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
@@ -160,7 +163,7 @@ func (e *DDLExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 	case *ast.FlashBackDatabaseStmt:
 		err = e.executeFlashbackDatabase(x)
 	case *ast.CreateTableStmt:
-		err = e.executeCreateTable(x)
+		err = e.executeCreateTable(ctx, x)
 	case *ast.CreateViewStmt:
 		err = e.executeCreateView(ctx, x)
 	case *ast.DropIndexStmt:
@@ -267,8 +270,25 @@ func (e *DDLExec) executeAlterDatabase(s *ast.AlterDatabaseStmt) error {
 	return err
 }
 
-func (e *DDLExec) executeCreateTable(s *ast.CreateTableStmt) error {
-	err := e.ddlExecutor.CreateTable(e.Ctx(), s)
+func (e *DDLExec) executeCreateTable(ctx context.Context, s *ast.CreateTableStmt) error {
+	cfg, mapped := icebergcatalog.Mapping(domain.GetDomain(e.Ctx()).InfoSchema(), s.Table.Schema)
+	if !mapped {
+		return e.ddlExecutor.CreateTable(e.Ctx(), s)
+	}
+	if !cfg.AllowCreateTable {
+		return icebergcatalog.ErrReadOnly
+	}
+	vars := e.Ctx().GetSessionVars()
+	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
+		!pm.RequestVerification(vars.ActiveRoles, cfg.Schema, "", "", mysql.CreatePriv) {
+		user, host := auth.GetUserAndHostName(vars.User)
+		return exeerrors.ErrDBaccessDenied.GenWithStackByArgs(user, host, cfg.Schema)
+	}
+	err := icebergcatalog.CreateTable(ctx, cfg, s)
+	if s.IfNotExists && infoschema.ErrTableExists.Equal(err) {
+		vars.StmtCtx.AppendNote(err)
+		return nil
+	}
 	return err
 }
 
