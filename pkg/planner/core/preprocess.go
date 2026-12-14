@@ -21,8 +21,10 @@ import (
 	"strings"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
@@ -128,6 +130,7 @@ func Preprocess(ctx context.Context, sctx sessionctx.Context, node *resolve.Node
 	defer tracing.StartRegion(ctx, "planner.Preprocess").End()
 	v := preprocessor{
 		ctx:                ctx,
+		root:               node.Node,
 		sctx:               sctx,
 		tableAliasInJoin:   make([]map[string]any, 0),
 		preprocessWith:     &preprocessWith{cteCanUsed: make([]string, 0), cteBeforeOffset: make([]int, 0)},
@@ -256,6 +259,7 @@ type preprocessor struct {
 	err error
 
 	resolveCtx *resolve.Context
+	root       ast.Node
 }
 
 func (p *preprocessor) Enter(in ast.Node) (out ast.Node, skipChildren bool) {
@@ -852,6 +856,14 @@ func (p *preprocessor) checkCreateDatabaseGrammar(stmt *ast.CreateDatabaseStmt) 
 }
 
 func (p *preprocessor) checkAlterDatabaseGrammar(stmt *ast.AlterDatabaseStmt) {
+	name := stmt.Name
+	if stmt.AlterDefaultDatabase {
+		name = pmodel.NewCIStr(p.sctx.GetSessionVars().CurrentDB)
+	}
+	if cfg := config.GetGlobalConfig().Iceberg; cfg.Matches(name.L) && !p.ensureInfoSchema().SchemaExists(name) {
+		p.err = icebergcatalog.ErrReadOnly
+		return
+	}
 	// for 'ALTER DATABASE' statement, database name can be empty to alter default database.
 	if util.IsInCorrectIdentifierName(stmt.Name.L) && !stmt.AlterDefaultDatabase {
 		p.err = dbterror.ErrWrongDBName.GenWithStackByArgs(stmt.Name)
@@ -859,6 +871,10 @@ func (p *preprocessor) checkAlterDatabaseGrammar(stmt *ast.AlterDatabaseStmt) {
 }
 
 func (p *preprocessor) checkDropDatabaseGrammar(stmt *ast.DropDatabaseStmt) {
+	if cfg := config.GetGlobalConfig().Iceberg; cfg.Matches(stmt.Name.L) && !p.ensureInfoSchema().SchemaExists(stmt.Name) {
+		p.err = icebergcatalog.ErrReadOnly
+		return
+	}
 	if util.IsInCorrectIdentifierName(stmt.Name.L) {
 		p.err = dbterror.ErrWrongDBName.GenWithStackByArgs(stmt.Name)
 	}
@@ -1630,6 +1646,11 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		tn.Schema = pmodel.NewCIStr(currentDB)
 	}
 
+	if cfg := config.GetGlobalConfig().Iceberg; cfg.Matches(tn.Schema.L) && !p.ensureInfoSchema().SchemaExists(tn.Schema) {
+		p.err = p.resolveIcebergTable(tn, cfg)
+		return
+	}
+
 	if p.flag&inCreateOrDropTable > 0 {
 		// The table may not exist in create table or drop table statement.
 		if p.flag&inRepairTable > 0 {
@@ -1686,6 +1707,49 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		DBInfo:    dbInfo,
 		TableInfo: tableInfo,
 	})
+}
+
+func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog) error {
+	stmt := p.root
+	if explain, ok := stmt.(*ast.ExplainStmt); ok {
+		stmt = explain.Stmt
+	}
+	switch x := stmt.(type) {
+	case *ast.SelectStmt, *ast.SetOprStmt:
+	case *ast.ShowStmt:
+		if x.Tp != ast.ShowColumns {
+			return icebergcatalog.ErrReadOnly
+		}
+	default:
+		return icebergcatalog.ErrReadOnly
+	}
+
+	ctx, catalog, closeCatalog, err := icebergcatalog.Open(p.ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer closeCatalog()
+	tbl, err := catalog.Resolve(ctx, tn.Name)
+	var key string
+	if err == nil {
+		key = catalog.PrivilegeKey(tbl)
+	}
+	// With an empty table key, only a database or global SELECT grant can disclose a lookup error.
+	vars := p.sctx.GetSessionVars()
+	if pm := privilege.GetPrivilegeManager(p.sctx); pm != nil &&
+		!pm.RequestIcebergSelect(vars.ActiveRoles, cfg.Schema, tn.Name.O, key) {
+		user, host := auth.GetUserAndHostName(vars.User)
+		return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, tn.Name.O)
+	}
+	if err != nil {
+		return err
+	}
+	info, err := icebergcatalog.TableInfo(tbl)
+	if err != nil {
+		return err
+	}
+	p.resolveCtx.AddTableName(&resolve.TableNameW{TableName: tn, TableInfo: info, ExternalPrivilegeKey: key})
+	return nil
 }
 
 // lockRef records the FROM table and its alias (if any) for lock-clause name resolution.

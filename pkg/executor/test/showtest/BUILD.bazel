@@ -4,6 +4,7 @@ go_test(
     name = "showtest_test",
     timeout = "moderate",
     srcs = [
+        "iceberg_test.go",
         "main_test.go",
         "show_test.go",
     ],

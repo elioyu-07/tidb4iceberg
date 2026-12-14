@@ -1,0 +1,35 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "icebergcatalog",
+    srcs = [
+        "catalog.go",
+        "columns.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/icebergcatalog",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/config",
+        "//pkg/infoschema",
+        "//pkg/meta/model",
+        "//pkg/parser/model",
+        "//pkg/parser/mysql",
+        "//pkg/privilege",
+        "//pkg/types",
+        "@com_github_apache_iceberg_go//:iceberg-go",
+        "@com_github_apache_iceberg_go//catalog",
+        "@com_github_apache_iceberg_go//catalog/rest",
+        "@com_github_apache_iceberg_go//table",
+        "@com_github_google_uuid//:uuid",
+    ],
+)
+
+go_test(
+    name = "icebergcatalog_test",
+    srcs = ["catalog_test.go"],
+    embed = [":icebergcatalog"],
+    deps = [
+        "//pkg/config",
+        "@com_github_stretchr_testify//require",
+    ],
+)

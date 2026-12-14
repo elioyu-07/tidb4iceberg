@@ -1,0 +1,70 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package config
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+	"unicode/utf8"
+)
+
+// IcebergCatalog maps one REST Catalog namespace to a read-only SQL schema.
+type IcebergCatalog struct {
+	Schema    string   `toml:"schema" json:"schema"`
+	URI       string   `toml:"uri" json:"uri"`
+	Namespace []string `toml:"namespace" json:"namespace"`
+	Warehouse string   `toml:"warehouse" json:"warehouse"`
+}
+
+// Matches reports whether name is the configured schema alias.
+func (c IcebergCatalog) Matches(name string) bool {
+	return c.Schema != "" && strings.EqualFold(c.Schema, name)
+}
+
+// Valid checks the startup configuration without contacting the catalog.
+func (c IcebergCatalog) Valid() error {
+	if c.Schema == "" && c.URI == "" && len(c.Namespace) == 0 && c.Warehouse == "" {
+		return nil
+	}
+	if !ValidIcebergIdentifier(c.Schema) || len(c.Namespace) == 0 {
+		return fmt.Errorf("iceberg requires a valid schema alias and a namespace")
+	}
+	switch strings.ToLower(c.Schema) {
+	case "mysql", "information_schema", "performance_schema", "metrics_schema", "sys":
+		return fmt.Errorf("iceberg schema alias is reserved")
+	}
+	for _, part := range c.Namespace {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, "/\\\x00\x1f") {
+			return fmt.Errorf("invalid iceberg namespace component")
+		}
+	}
+	u, err := url.Parse(c.URI)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("invalid iceberg catalog URI")
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()) {
+		return fmt.Errorf("iceberg catalog URI requires HTTPS or a loopback HTTP address")
+	}
+	return nil
+}
+
+// ValidIcebergIdentifier accepts names that can be addressed by a TiDB SQL identifier.
+func ValidIcebergIdentifier(name string) bool {
+	return name != "" && name != "." && name != ".." && utf8.ValidString(name) &&
+		utf8.RuneCountInString(name) <= 64 && !strings.HasSuffix(name, " ") &&
+		!strings.ContainsAny(name, "/\\\x00")
+}

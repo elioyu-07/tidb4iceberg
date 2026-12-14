@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/br/pkg/utils"
 	"github.com/pingcap/tidb/pkg/bindinfo"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/ddl"
 	fstorage "github.com/pingcap/tidb/pkg/disttask/framework/storage"
 	"github.com/pingcap/tidb/pkg/disttask/importinto"
@@ -38,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
@@ -439,6 +441,9 @@ func moveInfoSchemaToFront(dbs []string) {
 
 func (e *ShowExec) fetchShowDatabases() error {
 	dbs := infoschema.AllSchemaNames(e.is)
+	if cfg := config.GetGlobalConfig().Iceberg; cfg.Schema != "" && !e.is.SchemaExists(pmodel.NewCIStr(cfg.Schema)) {
+		dbs = append(dbs, cfg.Schema)
+	}
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	slices.Sort(dbs)
 	var (
@@ -565,13 +570,14 @@ func (e *ShowExec) fetchShowFullTables(ctx context.Context) ([]*showInfo, error)
 }
 
 func (e *ShowExec) fetchShowTables(ctx context.Context) error {
+	cfg, external := icebergcatalog.Mapping(e.is, e.DBName)
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	if checker != nil && e.Ctx().GetSessionVars().User != nil {
 		if !checker.DBIsVisible(e.Ctx().GetSessionVars().ActiveRoles, e.DBName.O) {
 			return e.dbAccessDenied()
 		}
 	}
-	if !e.is.SchemaExists(e.DBName) {
+	if !external && !e.is.SchemaExists(e.DBName) {
 		return exeerrors.ErrBadDB.GenWithStackByArgs(e.DBName)
 	}
 	var (
@@ -591,7 +597,9 @@ func (e *ShowExec) fetchShowTables(ctx context.Context) error {
 		fieldPatternsLike = e.Extractor.FieldPatternLike()
 	}
 
-	if fieldFilter != "" {
+	if external {
+		showInfos, err = e.fetchIcebergTables(ctx, cfg, fieldFilter, fieldPatternsLike)
+	} else if fieldFilter != "" {
 		showInfos, err = e.fetchShowInfoByName(ctx, fieldFilter)
 	} else if e.Full {
 		showInfos, err = e.fetchShowFullTables(ctx)
@@ -604,7 +612,7 @@ func (e *ShowExec) fetchShowTables(ctx context.Context) error {
 	for _, v := range showInfos {
 		// Test with mysql.AllPrivMask means any privilege would be OK.
 		// TODO: Should consider column privileges, which also make a table visible.
-		if checker != nil && !checker.RequestVerification(activeRoles, e.DBName.O, v.Name.O, "", mysql.AllPrivMask) {
+		if !external && checker != nil && !checker.RequestVerification(activeRoles, e.DBName.O, v.Name.O, "", mysql.AllPrivMask) {
 			continue
 		} else if fieldFilter != "" && v.Name.L != fieldFilter {
 			continue
@@ -625,6 +633,40 @@ func (e *ShowExec) fetchShowTables(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (e *ShowExec) fetchIcebergTables(ctx context.Context, cfg config.IcebergCatalog, filter string, pattern collate.WildcardPattern) ([]*showInfo, error) {
+	ctx, catalog, closeCatalog, err := icebergcatalog.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer closeCatalog()
+	names, err := catalog.Names(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pm := privilege.GetPrivilegeManager(e.Ctx())
+	roles := e.Ctx().GetSessionVars().ActiveRoles
+	visible := make([]*showInfo, 0, len(names))
+	for _, name := range names {
+		if (filter != "" && name.L != filter) || (pattern != nil && !pattern.DoMatch(name.L)) {
+			continue
+		}
+		if pm != nil && !pm.RequestIcebergSelect(roles, cfg.Schema, name.O, "") {
+			tbl, err := catalog.Load(ctx, name)
+			if terror.ErrorEqual(err, infoschema.ErrTableNotExists) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !pm.RequestIcebergSelect(roles, cfg.Schema, name.O, catalog.PrivilegeKey(tbl)) {
+				continue
+			}
+		}
+		visible = append(visible, &showInfo{Name: name, TableType: "BASE TABLE"})
+	}
+	return visible, nil
 }
 
 func (e *ShowExec) fetchShowTableStatus(ctx context.Context) error {
@@ -688,14 +730,36 @@ func (e *ShowExec) fetchShowTableStatus(ctx context.Context) error {
 }
 
 func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
-	tb, err := e.getTable()
-	if err != nil {
-		return errors.Trace(err)
+	var cols []*table.Column
+	var name, externalKey string
+	if e.Table != nil {
+		externalKey = e.Table.ExternalPrivilegeKey
 	}
-	// we will fill the column type information later, so clone a new table here.
-	tb, err = table.TableFromMeta(tb.Allocators(e.Ctx().GetTableCtx()), tb.Meta().Clone())
-	if err != nil {
-		return errors.Trace(err)
+	if externalKey != "" {
+		name = e.Table.TableInfo.Name.O
+		cols = make([]*table.Column, 0, len(e.Table.TableInfo.Columns))
+		for _, col := range e.Table.TableInfo.Columns {
+			cols = append(cols, table.ToColumn(col))
+		}
+	} else {
+		tb, err := e.getTable()
+		if err != nil {
+			return errors.Trace(err)
+		}
+		// Fill view column types on a clone to keep shared metadata immutable.
+		tb, err = table.TableFromMeta(tb.Allocators(e.Ctx().GetTableCtx()), tb.Meta().Clone())
+		if err != nil {
+			return errors.Trace(err)
+		}
+		name = tb.Meta().Name.O
+		if e.Extended {
+			cols = tb.Cols()
+		} else {
+			cols = tb.VisibleCols()
+		}
+		if err := tryFillViewColumnType(ctx, e.Ctx(), e.is, e.DBName, tb.Meta()); err != nil {
+			return err
+		}
 	}
 	var (
 		fieldPatternsLike collate.WildcardPattern
@@ -716,24 +780,15 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
 	priv := mysql.InsertPriv | mysql.SelectPriv | mysql.UpdatePriv | mysql.ReferencesPriv
-	if checker != nil && e.Ctx().GetSessionVars().User != nil {
-		if checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, "", priv) {
-			passTblPrivCheck = true
+	if externalKey != "" {
+		if checker != nil && !checker.RequestIcebergSelect(activeRoles, e.DBName.O, name, externalKey) {
+			return e.tableAccessDenied("SELECT", name)
 		}
+		passTblPrivCheck = true
+	} else if checker != nil && e.Ctx().GetSessionVars().User != nil {
+		passTblPrivCheck = checker.RequestVerification(activeRoles, e.DBName.O, name, "", priv)
 	} else {
 		passTblPrivCheck = true
-	}
-
-	var cols []*table.Column
-	// The optional EXTENDED keyword causes the output to include information about hidden columns that MySQL uses internally and are not accessible by users.
-	// See https://dev.mysql.com/doc/refman/8.0/en/show-columns.html
-	if e.Extended {
-		cols = tb.Cols()
-	} else {
-		cols = tb.VisibleCols()
-	}
-	if err := tryFillViewColumnType(ctx, e.Ctx(), e.is, e.DBName, tb.Meta()); err != nil {
-		return err
 	}
 	for _, col := range cols {
 		if fieldFilter != "" && col.Name.L != fieldFilter {
@@ -742,13 +797,16 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 			continue
 		}
 		if !passTblPrivCheck {
-			if !checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, col.Name.O, priv) {
+			if !checker.RequestVerification(activeRoles, e.DBName.O, name, col.Name.O, priv) {
 				// check privileges in column level
 				continue
 			}
 			passColPrivCheck = true
 		}
 		desc := table.NewColDesc(col)
+		if externalKey != "" {
+			desc.Privileges = "select"
+		}
 		var columnDefault any
 		if desc.DefaultValue != nil {
 			// SHOW COLUMNS result expects string value
@@ -795,7 +853,7 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 		}
 	}
 	if !passTblPrivCheck && !passColPrivCheck {
-		return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
+		return e.tableAccessDenied("SELECT", name)
 	}
 	return nil
 }

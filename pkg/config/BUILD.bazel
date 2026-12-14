@@ -6,6 +6,7 @@ go_library(
         "config.go",
         "config_util.go",
         "const.go",
+        "iceberg.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/config",
     visibility = ["//visibility:public"],

@@ -26,6 +26,9 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
 
+// IcebergTableGrantPrefix marks UUID-bound entries in mysql.tables_priv.
+const IcebergTableGrantPrefix = "\x00#:"
+
 type keyType int
 
 func (k keyType) String() string {
@@ -44,6 +47,9 @@ type VerificationInfo struct {
 
 // Manager is the interface for providing privilege related operations.
 type Manager interface {
+	// RequestIcebergSelect checks SELECT for an Iceberg table's catalog identity.
+	RequestIcebergSelect(roles []*auth.RoleIdentity, db, table, key string) bool
+
 	// ShowGrants shows granted privileges for user.
 	ShowGrants(sctx sessionctx.Context, user *auth.UserIdentity, roles []*auth.RoleIdentity) ([]string, error)
 

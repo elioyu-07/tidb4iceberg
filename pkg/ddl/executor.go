@@ -39,6 +39,7 @@ import (
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -288,6 +289,9 @@ func (e *executor) CreateSchemaWithInfo(
 	onExist OnExist,
 ) error {
 	is := e.infoCache.GetLatest()
+	if _, mapped := icebergcatalog.Mapping(is, dbInfo.Name); mapped {
+		return icebergcatalog.ErrReadOnly
+	}
 	_, ok := is.SchemaByName(dbInfo.Name)
 	if ok {
 		// since this error may be seen as error, keep it stack info.

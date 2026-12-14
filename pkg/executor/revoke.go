@@ -66,6 +66,13 @@ func (e *RevokeExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		return nil
 	}
 	e.done = true
+	level, err := icebergGrantLevel(ctx, e.Ctx(), e.Level, e.Privs, false)
+	if err != nil {
+		return err
+	}
+	if level != nil {
+		e.Level = level
+	}
 	internalCtx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnPrivilege)
 
 	// Commit the old transaction, like DDL.

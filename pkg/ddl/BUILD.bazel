@@ -104,6 +104,7 @@ go_library(
         "//pkg/expression",
         "//pkg/expression/exprctx",
         "//pkg/expression/exprstatic",
+        "//pkg/icebergcatalog",
         "//pkg/infoschema",
         "//pkg/infoschema/context",
         "//pkg/kv",

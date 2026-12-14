@@ -475,3 +475,14 @@ max_connections = 0
 
 # Run ddl worker on this tidb-server.
 tidb_enable_ddl = true
+
+# Map one Iceberg REST Catalog namespace to a read-only TiDB schema.
+# Set these values on all TiDB instances that serve the same cluster.
+# For bearer authentication, set TIDB_ICEBERG_CATALOG_TOKEN in the server
+# environment and use an HTTPS URI. The URI is the base URL before /v1.
+# Use a catalog credential scoped to metadata reads for this namespace.
+# [iceberg]
+# schema = "lake"
+# uri = "https://catalog.example.com"
+# namespace = ["analytics"]
+# warehouse = ""

@@ -23,9 +23,11 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/extension"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
@@ -83,8 +85,16 @@ func (e *GrantExec) Next(ctx context.Context, _ *chunk.Chunk) error {
 		dbName = getTargetSchemaName(e.Ctx(), dbName, e.is)
 	}
 
-	// For table & column level, check whether table exists and privilege is valid
-	if e.Level.Level == ast.GrantLevelTable {
+	level, err := icebergGrantLevel(ctx, e.Ctx(), e.Level, e.Privs, e.WithGrant)
+	if err != nil {
+		return err
+	}
+	if level != nil {
+		e.Level, dbName = level, level.DBName
+	}
+
+	// For table & column level, check whether table exists and privilege is valid.
+	if e.Level.Level == ast.GrantLevelTable && level == nil {
 		// Return if privilege is invalid, to fail before not existing table, see issue #29302
 		for _, p := range e.Privs {
 			if len(p.Cols) == 0 {
@@ -855,6 +865,48 @@ func getTargetSchemaName(sctx sessionctx.Context, dbName string, is infoschema.I
 		return db.Name.O
 	}
 	return dbName
+}
+
+// icebergGrantLevel resolves the grant or revoke once for all grantees.
+func icebergGrantLevel(ctx context.Context, sctx sessionctx.Context, level *ast.GrantLevel, privs []*ast.PrivElem, withGrant bool) (*ast.GrantLevel, error) {
+	if level.Level != ast.GrantLevelTable {
+		return nil, nil
+	}
+	if strings.HasPrefix(level.TableName, privilege.IcebergTableGrantPrefix) {
+		return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(level.DBName, level.TableName)
+	}
+	db := level.DBName
+	if db == "" {
+		db = sctx.GetSessionVars().CurrentDB
+	}
+	is := sctx.GetDomainInfoSchema().(infoschema.InfoSchema)
+	cfg, mapped := icebergcatalog.Mapping(is, model.NewCIStr(db))
+	if !mapped {
+		return nil, nil
+	}
+	if withGrant || len(privs) != 1 || privs[0].Priv != mysql.SelectPriv || len(privs[0].Cols) != 0 {
+		return nil, errors.New("Iceberg table grants support table-level SELECT only")
+	}
+	vars := sctx.GetSessionVars()
+	if pm := privilege.GetPrivilegeManager(sctx); pm != nil &&
+		(!pm.RequestVerification(vars.ActiveRoles, cfg.Schema, "", "", mysql.GrantPriv) ||
+			!pm.RequestIcebergSelect(vars.ActiveRoles, cfg.Schema, level.TableName, "")) {
+		user, host := auth.GetUserAndHostName(vars.User)
+		return nil, exeerrors.ErrDBaccessDenied.GenWithStackByArgs(user, host, cfg.Schema)
+	}
+	ctx, catalog, closeCatalog, err := icebergcatalog.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer closeCatalog()
+	tbl, err := catalog.Resolve(ctx, model.NewCIStr(level.TableName))
+	if err != nil {
+		return nil, err
+	}
+	resolved := *level
+	resolved.DBName = cfg.Schema
+	resolved.TableName = catalog.PrivilegeKey(tbl)
+	return &resolved, nil
 }
 
 // getTargetSchemaAndTable finds the schema and table by dbName and tableName.

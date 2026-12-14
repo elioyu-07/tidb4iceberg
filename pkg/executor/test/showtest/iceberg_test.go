@@ -1,0 +1,148 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package showtest
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/stretchr/testify/require"
+)
+
+func TestIcebergCatalogSQL(t *testing.T) {
+	const oldUUID = "6bf87366-c6e5-4bb8-aeb4-f72bb004a6f9"
+	const newUUID = "3f1cd1ea-85ec-4dc2-adfd-7053e6faaa4d"
+	var tableUUID atomic.Value
+	tableUUID.Store(oldUUID)
+	var publishNew, publishCollision atomic.Bool
+	const namespace = `{"namespace":["analytics"],"name":%q}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected Catalog method %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{"prefix":"test"}}`)
+		case "/v1/test/namespaces/analytics/tables":
+			if r.URL.Query().Get("pageToken") == "next" {
+				fmt.Fprintf(w, `{"identifiers":[`+namespace+`]}`, "Daily")
+				return
+			}
+			fmt.Fprintf(w, `{"identifiers":[`+namespace, "Orders")
+			if publishNew.Load() {
+				fmt.Fprintf(w, ","+namespace, "NewTable")
+			}
+			if publishCollision.Load() {
+				fmt.Fprintf(w, ","+namespace, "orders")
+			}
+			fmt.Fprint(w, `],"next-page-token":"next"}`)
+		case "/v1/test/namespaces/analytics/tables/Orders":
+			writeIcebergMetadata(w, tableUUID.Load().(string))
+		case "/v1/test/namespaces/analytics/tables/Daily":
+			writeIcebergMetadata(w, "9c03b026-f9e8-4cf5-8c0b-370ed2512caf")
+		case "/v1/test/namespaces/analytics/tables/NewTable":
+			writeIcebergMetadata(w, "1bee556c-4164-457c-a6ff-34780b6de9da")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "")
+	defer config.RestoreFunc()()
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	admin.MustExec("use test")
+	admin.MustExec("create table native (id int)")
+	admin.MustExec("insert into native values (42)")
+	admin.MustExec(`create user 'lake_reader'@'%'`)
+	admin.MustExec("create role lake_role")
+	admin.MustExec("grant lake_role to lake_reader")
+	admin.MustExec("set default role lake_role to lake_reader")
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Iceberg = config.IcebergCatalog{Schema: "lake", URI: server.URL, Namespace: []string{"analytics"}}
+	})
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "lake_reader", Hostname: "%"}, nil, nil, nil))
+
+	admin.MustQuery("show databases like 'lake'").Check(testkit.Rows("lake"))
+	admin.MustQuery("show tables from lake").Check(testkit.Rows("Daily", "Orders"))
+	admin.MustQuery("show full tables from lake like 'Ord%'").Check(testkit.Rows("Orders BASE TABLE"))
+	admin.MustQuery("desc lake.orders").Check(testkit.Rows("ID bigint(20) NO  <nil> ", "category longtext YES  <nil> "))
+	admin.MustQuery("desc lake.orders ID").Check(testkit.Rows("ID bigint(20) NO  <nil> "))
+	admin.MustContainErrMsg("select * from lake.orders", "Iceberg row scans are not available")
+	admin.MustContainErrMsg("explain select * from lake.orders", "Iceberg row scans are not available")
+	admin.MustContainErrMsg("create database lake", "Iceberg schema is read-only")
+	admin.MustContainErrMsg("drop database lake", "Iceberg schema is read-only")
+	admin.MustContainErrMsg("create table lake.new_table (a int)", "Iceberg schema is read-only")
+	admin.MustContainErrMsg("drop table if exists lake.orders", "Iceberg schema is read-only")
+	admin.MustContainErrMsg("insert into lake.orders values (1)", "Iceberg schema is read-only")
+	admin.MustContainErrMsg("grant insert on lake.orders to lake_reader", "table-level SELECT only")
+
+	reader.MustGetErrCode("desc lake.orders", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("desc lake.missing", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("select * from lake.orders", mysql.ErrTableaccessDenied)
+	admin.MustExec("grant select on LAKE.ORDERS to lake_role")
+	reader.MustExec("use lake")
+	reader.MustQuery("show tables").Check(testkit.Rows("Orders"))
+	reader.MustQuery("desc orders ID").Check(testkit.Rows("ID bigint(20) NO  <nil> "))
+	reader.MustGetErrCode("desc daily", mysql.ErrTableaccessDenied)
+
+	publishNew.Store(true)
+	admin.MustQuery("show tables from lake").Check(testkit.Rows("Daily", "NewTable", "Orders"))
+	reader.MustQuery("show tables").Check(testkit.Rows("Orders"))
+
+	admin.MustExec("revoke select on lake.orders from lake_role")
+	reader.MustGetErrCode("desc orders", mysql.ErrTableaccessDenied)
+	admin.MustExec("grant select on lake.orders to lake_role")
+	tableUUID.Store(newUUID)
+	reader.MustQuery("show tables").Check(testkit.Rows())
+	reader.MustGetErrCode("desc orders", mysql.ErrTableaccessDenied)
+	admin.MustExec("grant select on lake.orders to lake_role")
+	reader.MustQuery("desc orders ID").Check(testkit.Rows("ID bigint(20) NO  <nil> "))
+
+	publishCollision.Store(true)
+	require.ErrorContains(t, admin.QueryToErr("show tables from lake"), "collide in TiDB")
+	admin.MustContainErrMsg("desc lake.orders", "collide in TiDB")
+	admin.MustQuery("select id from test.native").Check(testkit.Rows("42"))
+
+	config.UpdateGlobal(func(c *config.Config) { c.Iceberg.Schema = "test" })
+	admin.MustQuery("show tables from test like 'native'").Check(testkit.Rows("native"))
+	admin.MustQuery("select id from test.native").Check(testkit.Rows("42"))
+}
+
+func writeIcebergMetadata(w http.ResponseWriter, uuid string) {
+	fmt.Fprintf(w, `{"metadata-location":"s3://test/metadata/00000.json","metadata":{
+		"format-version":2,"table-uuid":%q,"location":"s3://test",
+		"last-sequence-number":0,"last-updated-ms":1797233725038,"last-column-id":2,
+		"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[
+			{"id":1,"name":"ID","required":true,"type":"long"},
+			{"id":2,"name":"category","required":false,"type":"string"}
+		]}],
+		"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,
+		"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],
+		"current-snapshot-id":-1,"refs":{},"snapshots":[],"snapshot-log":[],"metadata-log":[]
+	}}`, uuid)
+}

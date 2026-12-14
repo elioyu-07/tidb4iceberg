@@ -142,6 +142,21 @@ func (p *UserPrivileges) RequestDynamicVerification(activeRoles []*auth.RoleIden
 
 // RequestVerification implements the Manager interface.
 func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool {
+	if strings.HasPrefix(table, privilege.IcebergTableGrantPrefix) {
+		return false
+	}
+	return p.requestVerification(activeRoles, db, table, table, column, priv)
+}
+
+// RequestIcebergSelect checks SELECT using the UUID-bound privilege key.
+func (p *UserPrivileges) RequestIcebergSelect(activeRoles []*auth.RoleIdentity, db, table, key string) bool {
+	if key != "" && !strings.HasPrefix(key, privilege.IcebergTableGrantPrefix) {
+		return false
+	}
+	return p.requestVerification(activeRoles, db, table, key, "", mysql.SelectPriv)
+}
+
+func (p *UserPrivileges) requestVerification(activeRoles []*auth.RoleIdentity, db, table, key, column string, priv mysql.PrivilegeType) bool {
 	if SkipWithGrant {
 		return true
 	}
@@ -197,7 +212,7 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 	}
 
 	mysqlPriv := p.Handle.Get()
-	if !mysqlPriv.RequestVerification(activeRoles, p.user, p.host, db, table, column, priv) {
+	if !mysqlPriv.RequestVerification(activeRoles, p.user, p.host, db, key, column, priv) {
 		return false
 	}
 	return p.authPluginRequestVerification == nil || p.authPluginRequestVerification(p.user, p.host, activeRoles, db, table, column, priv)
@@ -205,6 +220,9 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 
 // RequestVerificationWithUser implements the Manager interface.
 func (p *UserPrivileges) RequestVerificationWithUser(db, table, column string, priv mysql.PrivilegeType, user *auth.UserIdentity) bool {
+	if strings.HasPrefix(table, privilege.IcebergTableGrantPrefix) {
+		return false
+	}
 	if SkipWithGrant {
 		return true
 	}

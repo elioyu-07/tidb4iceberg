@@ -143,6 +143,7 @@ go_library(
         "//pkg/expression/exprctx",
         "//pkg/expression/sessionexpr",
         "//pkg/extension",
+        "//pkg/icebergcatalog",
         "//pkg/infoschema",
         "//pkg/infoschema/context",
         "//pkg/keyspace",
