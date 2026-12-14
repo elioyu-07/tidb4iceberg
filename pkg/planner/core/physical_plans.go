@@ -944,12 +944,13 @@ func AddExtraPhysTblIDColumn(sctx base.PlanContext, columns []*model.ColumnInfo,
 type PhysicalMemTable struct {
 	physicalSchemaProducer
 
-	DBName         pmodel.CIStr
-	Table          *model.TableInfo
-	IcebergScan    *icebergcatalog.ScanSource
-	Columns        []*model.ColumnInfo
-	Extractor      base.MemTablePredicateExtractor
-	QueryTimeRange util.QueryTimeRange
+	DBName            pmodel.CIStr
+	Table             *model.TableInfo
+	IcebergScan       *icebergcatalog.ScanSource
+	IcebergJoinFilter *IcebergJoinFilter
+	Columns           []*model.ColumnInfo
+	Extractor         base.MemTablePredicateExtractor
+	QueryTimeRange    util.QueryTimeRange
 }
 
 // MemoryUsage return the memory usage of PhysicalMemTable

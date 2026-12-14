@@ -64,6 +64,25 @@ func (s ScanSource) AtVersion(version string) (*ScanSource, error) {
 	return &s, nil
 }
 
+// IdentityPartitionedBy reports whether all partition specs can prune by this field.
+func (s *ScanSource) IdentityPartitionedBy(fieldID int64) bool {
+	specs := s.Table.Metadata().PartitionSpecs()
+	for _, spec := range specs {
+		found := false
+		for _, field := range spec.Fields() {
+			if _, identity := field.Transform.(iceberg.IdentityTransform); identity &&
+				len(field.SourceIDs) == 1 && int64(field.SourceIDs[0]) == fieldID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return len(specs) != 0
+}
+
 // Snapshots lists retained snapshots in newest-first order without reading data files.
 func (s *ScanSource) Snapshots() []table.Snapshot {
 	snapshots := s.Table.Metadata().Snapshots()

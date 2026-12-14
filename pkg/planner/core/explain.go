@@ -1011,7 +1011,7 @@ func (p *PhysicalMemTable) ExplainID() fmt.Stringer {
 	}
 	return stringutil.MemoizeStr(func() string {
 		name := plancodec.TypeTableFullScan
-		if p.IcebergFilter() != nil {
+		if p.IcebergFilter() != nil || p.IcebergJoinFilter != nil {
 			name = plancodec.TypeTableRangeScan
 		}
 		if p.SCtx() == nil || !p.SCtx().GetSessionVars().StmtCtx.IgnoreExplainIDSuffix {

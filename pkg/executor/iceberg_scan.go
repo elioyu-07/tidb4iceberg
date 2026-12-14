@@ -19,10 +19,15 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
+	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -37,15 +42,35 @@ import (
 
 type icebergScanExec struct {
 	exec.BaseExecutor
-	plan      *plannercore.PhysicalMemTable
-	cancel    context.CancelFunc
-	closeScan func() error
-	next      func() (arrow.RecordBatch, error, bool)
-	stop      func()
-	record    arrow.RecordBatch
-	row       int
-	ordinals  []int
-	stats     *icebergcatalog.ScanStats
+	plan          *plannercore.PhysicalMemTable
+	scanCtx       context.Context
+	cancel        context.CancelFunc
+	closeScan     func() error
+	next          func() (arrow.RecordBatch, error, bool)
+	stop          func()
+	record        arrow.RecordBatch
+	row           int
+	ordinals      []int
+	stats         *icebergcatalog.ScanStats
+	filter        iceberg.BooleanExpression
+	runtimeRanges string
+	skipScan      bool
+}
+
+func findIcebergJoinFilterScan(probe exec.Executor, joinID int) *icebergScanExec {
+	for {
+		switch e := probe.(type) {
+		case *icebergScanExec:
+			if filter := e.plan.IcebergJoinFilter; filter != nil && filter.JoinID == joinID {
+				return e
+			}
+			return nil
+		case *SelectionExec, *ProjectionExec:
+			probe = probe.AllChildren()[0]
+		default:
+			return nil
+		}
+	}
 }
 
 func (e *icebergScanExec) Open(ctx context.Context) error {
@@ -55,15 +80,62 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 		user, host := auth.GetUserAndHostName(vars.User)
 		return exeerrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, e.plan.Table.Name.O)
 	}
+	e.scanCtx, e.cancel = context.WithCancel(ctx)
+	e.filter = e.plan.IcebergFilter()
+	e.runtimeRanges = ""
+	e.skipScan = false
+	if vars.StmtCtx.RuntimeStatsColl != nil {
+		e.stats = &icebergcatalog.ScanStats{}
+	}
+	if e.plan.IcebergJoinFilter != nil {
+		return nil // The hash join supplies the build keys before the first Next.
+	}
+	return e.openScan()
+}
+
+func (e *icebergScanExec) applyBuildKeyFilter(keys map[int64]struct{}) {
+	if keys == nil {
+		e.runtimeRanges = "skipped (too many build keys)"
+		return
+	}
+	column := e.plan.IcebergJoinFilter.Column
+	var ranges strings.Builder
+	literals := make([]iceberg.Literal, 0, len(keys))
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		if column.GetType() == mysql.TypeLong {
+			if key < math.MinInt32 || key > math.MaxInt32 {
+				continue
+			}
+			literals = append(literals, iceberg.NewLiteral(int32(key)))
+		} else {
+			literals = append(literals, iceberg.NewLiteral(key))
+		}
+		if e.stats != nil {
+			if ranges.Len() > 0 {
+				ranges.WriteString(", ")
+			}
+			fmt.Fprintf(&ranges, "[%d,%d]", key, key)
+		}
+	}
+	if len(literals) == 0 {
+		e.skipScan = true
+		e.runtimeRanges = "empty"
+		return
+	}
+	e.runtimeRanges = ranges.String()
+	dynamic := iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference(column.Name.O), literals)
+	if e.filter != nil {
+		dynamic = iceberg.NewAnd(e.filter, dynamic)
+	}
+	e.filter = dynamic
+}
+
+func (e *icebergScanExec) openScan() error {
 	fields := make([]string, len(e.plan.Columns))
 	for i, col := range e.plan.Columns {
 		fields[i] = col.Name.O
 	}
-	ctx, e.cancel = context.WithCancel(ctx)
-	if vars.StmtCtx.RuntimeStatsColl != nil {
-		e.stats = &icebergcatalog.ScanStats{}
-	}
-	schema, records, closeScan, err := e.plan.IcebergScan.Open(ctx, fields, e.plan.IcebergFilter(), e.MaxChunkSize(), e.stats)
+	schema, records, closeScan, err := e.plan.IcebergScan.Open(e.scanCtx, fields, e.filter, e.MaxChunkSize(), e.stats)
 	if err != nil {
 		e.cancel()
 		return err
@@ -88,6 +160,17 @@ func (e *icebergScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	req.Reset()
 	stopCancel := context.AfterFunc(ctx, e.cancel)
 	defer stopCancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.skipScan {
+		return nil
+	}
+	if e.next == nil {
+		if err := e.openScan(); err != nil {
+			return err
+		}
+	}
 	for !req.IsFull() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -132,19 +215,22 @@ func (e *icebergScanExec) Close() error {
 		e.stop()
 		e.stop = nil
 	}
+	e.next = nil
+	e.scanCtx = nil
+	var err error
 	if e.closeScan != nil {
-		err := e.closeScan()
+		err = e.closeScan()
 		e.closeScan = nil
-		if e.stats != nil {
-			firstIO, opens, bytesRead, peakArrow := e.stats.Snapshot()
-			e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), &icebergRuntimeStats{
-				firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
-			})
-			e.stats = nil
-		}
-		return err
 	}
-	return nil
+	if e.stats != nil {
+		firstIO, opens, bytesRead, peakArrow := e.stats.Snapshot()
+		e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), &icebergRuntimeStats{
+			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
+			runtimeRanges: e.runtimeRanges,
+		})
+		e.stats = nil
+	}
+	return err
 }
 
 func (e *icebergScanExec) appendValue(req *chunk.Chunk, col int, data arrow.Array, row int) error {
@@ -215,11 +301,16 @@ func (e *icebergScanExec) appendTime(req *chunk.Chunk, col int, input time.Time,
 type icebergRuntimeStats struct {
 	firstIO                            time.Duration
 	files, opens, bytesRead, peakArrow int64
+	runtimeRanges                      string
 }
 
 func (s *icebergRuntimeStats) String() string {
-	return fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d}",
+	info := fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d",
 		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow)
+	if s.runtimeRanges != "" {
+		info += ", runtime_ranges: " + s.runtimeRanges
+	}
+	return info + "}"
 }
 
 func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
@@ -231,6 +322,9 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.opens += n.opens
 	s.bytesRead += n.bytesRead
 	s.peakArrow = max(s.peakArrow, n.peakArrow)
+	if n.runtimeRanges != "" {
+		s.runtimeRanges = n.runtimeRanges
+	}
 }
 
 func (s *icebergRuntimeStats) Clone() execdetails.RuntimeStats {

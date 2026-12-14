@@ -112,10 +112,11 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	require.Regexp(t, `digraph "TableFullScan_[0-9]+ \[iceberg\]" \{`, dotPlan)
 	joinPlan := tk.MustQuery("explain format='brief' select /*+ HASH_JOIN(o,n) */ o.title, n.name from lake.orders o join native_ids n on o.id = n.id").String()
 	require.Contains(t, joinPlan, "HashJoin")
-	require.Contains(t, joinPlan, "TableFullScan [iceberg]")
+	require.Contains(t, joinPlan, "[iceberg]")
 	tk.MustQuery("select o.title, n.name from lake.orders as o join native_ids as n on o.id = n.id order by n.id").
 		Check(testkit.Rows("red first", "<nil> second"))
 	require.Len(t, tk.MustQuery("select id from lake.orders limit 1").Rows(), 1)
+	checkIcebergHashJoinFilter(t, tk)
 
 	loads.Store(0)
 	publishOnLoad.Store(true)
@@ -150,6 +151,47 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	tk.MustContainErrMsg("execute iceberg_stmt using @min_id", "require an autocommit SELECT")
 	tk.MustExec("rollback")
 	tk.MustExec("deallocate prepare iceberg_stmt")
+}
+
+func checkIcebergHashJoinFilter(t *testing.T, tk *testkit.TestKit) {
+	t.Helper()
+	tk.MustExec("create table join_keys (id bigint, grp int)")
+	tk.MustExec("insert into join_keys values (2,1), (2,1), (null,1), (99,1), (1,2)")
+	var manyKeys []string
+	for i := 1; i <= 160; i++ {
+		manyKeys = append(manyKeys, fmt.Sprintf("(%d,3)", i))
+	}
+	tk.MustExec("insert into join_keys values " + strings.Join(manyKeys, ","))
+	defer tk.MustExec("set tidb_hash_join_version=default")
+
+	const query = "select /*+ HASH_JOIN_BUILD(n) */ o.id from lake.orders o join join_keys n on o.id=n.id where n.grp=%d order by o.id"
+	for _, version := range []string{"legacy", "optimized"} {
+		tk.MustExec("set tidb_hash_join_version='" + version + "'")
+		sparse := fmt.Sprintf(query, 1)
+		tk.MustQuery(sparse).Check(testkit.Rows("2", "2"))
+		plan := tk.MustQuery("explain " + sparse).String()
+		require.Regexp(t, `TableRangeScan_[0-9]+ \[iceberg\]`, plan, version)
+		require.Contains(t, plan, "runtime ranges for id from HashJoin(Build)", version)
+		stats := tk.MustQuery("explain analyze " + sparse).String()
+		require.Contains(t, stats, "files: 1", version)
+		require.Contains(t, stats, "runtime_ranges: [2,2], [99,99]", version)
+
+		empty := fmt.Sprintf(query, 99)
+		tk.MustQuery(empty).Check(testkit.Rows())
+		stats = tk.MustQuery("explain analyze " + empty).String()
+		require.Contains(t, stats, "files: 0, opens: 0, read_bytes: 0", version)
+		require.Contains(t, stats, "runtime_ranges: empty", version)
+
+		fallback := fmt.Sprintf(query, 3)
+		tk.MustQuery(fallback).Check(testkit.Rows("1", "2"))
+		stats = tk.MustQuery("explain analyze " + fallback).String()
+		require.Contains(t, stats, "files: 2", version)
+		require.Contains(t, stats, "runtime_ranges: skipped (too many build keys)", version)
+	}
+
+	outer := "select /*+ HASH_JOIN_BUILD(n) */ o.id from lake.orders o left join join_keys n on o.id=n.id and n.grp=1 order by o.id"
+	tk.MustQuery(outer).Check(testkit.Rows("1", "2", "2"))
+	require.NotContains(t, tk.MustQuery("explain analyze "+outer).String(), "runtime_ranges")
 }
 
 func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *table.Table) {

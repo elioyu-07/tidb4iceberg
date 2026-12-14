@@ -20,9 +20,12 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/types"
 )
 
@@ -84,6 +87,9 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 	if e.filter != nil {
 		info += ", file filter:" + e.filter.String()
 	}
+	if filter := scan.IcebergJoinFilter; filter != nil {
+		info += ", runtime ranges for " + filter.Column.Name.O + " from HashJoin(Build)"
+	}
 	return info
 }
 
@@ -93,4 +99,84 @@ func (p *PhysicalMemTable) IcebergFilter() iceberg.BooleanExpression {
 		return extractor.filter
 	}
 	return nil
+}
+
+// IcebergJoinFilter describes the build side and the Iceberg partition key it filters.
+type IcebergJoinFilter struct {
+	JoinID int
+	Column *model.ColumnInfo
+}
+
+func (p *PhysicalHashJoin) setIcebergJoinFilter() {
+	if p.JoinType != logicalop.InnerJoin || p.storeTp == kv.TiFlash ||
+		len(p.EqualConditions) != 1 || p.EqualConditions[0].FuncName.L != ast.EQ ||
+		len(p.LeftJoinKeys) != 1 || len(p.RightJoinKeys) != 1 {
+		return
+	}
+	buildSide := p.InnerChildIdx
+	if p.UseOuterToBuild {
+		buildSide = 1 - buildSide
+	}
+	buildKey, probeKey := p.LeftJoinKeys[0], p.RightJoinKeys[0]
+	if buildSide == 1 {
+		buildKey, probeKey = probeKey, buildKey
+	}
+	buildType := buildKey.RetType
+	if !mysql.IsIntegerType(buildType.GetType()) || mysql.HasUnsignedFlag(buildType.GetFlag()) ||
+		!isTiKVJoinFilterBuild(p.Children()[buildSide]) {
+		return
+	}
+
+	scan, column := icebergJoinFilterTarget(p.Children()[1-buildSide], probeKey)
+	if scan == nil || !scan.IcebergScan.IdentityPartitionedBy(column.ID) {
+		return
+	}
+	scan.IcebergJoinFilter = &IcebergJoinFilter{JoinID: p.ID(), Column: column}
+}
+
+func isTiKVJoinFilterBuild(plan base.PhysicalPlan) bool {
+	switch p := plan.(type) {
+	case *PhysicalTableReader:
+		return p.StoreType == kv.TiKV
+	case *PhysicalIndexReader, *PhysicalIndexLookUpReader, *PhysicalIndexMergeReader, *PointGetPlan, *BatchPointGetPlan:
+		return true
+	case *PhysicalSelection, *PhysicalProjection:
+		return isTiKVJoinFilterBuild(plan.Children()[0])
+	default:
+		return false
+	}
+}
+
+func icebergJoinFilterTarget(plan base.PhysicalPlan, key *expression.Column) (*PhysicalMemTable, *model.ColumnInfo) {
+	switch p := plan.(type) {
+	case *PhysicalMemTable:
+		if p.IcebergScan != nil {
+			idx := p.Schema().ColumnIndex(key)
+			if idx >= 0 {
+				column := p.Columns[idx]
+				switch column.GetType() {
+				case mysql.TypeLong, mysql.TypeLonglong:
+					return p, column
+				}
+			}
+		}
+	case *PhysicalSelection:
+		for _, condition := range p.Conditions {
+			if expression.IsMutableEffectsExpr(condition) {
+				return nil, nil
+			}
+		}
+		return icebergJoinFilterTarget(p.Children()[0], key)
+	case *PhysicalProjection:
+		idx := p.Schema().ColumnIndex(key)
+		if idx >= 0 {
+			for _, expr := range p.Exprs {
+				if _, ok := expr.(*expression.Column); !ok {
+					return nil, nil
+				}
+			}
+			return icebergJoinFilterTarget(p.Children()[0], p.Exprs[idx].(*expression.Column))
+		}
+	}
+	return nil, nil
 }

@@ -52,14 +52,45 @@ type hashJoinCtxBase struct {
 	Concurrency  uint
 	joinResultCh chan *hashjoinWorkerResult
 	// closeCh add a lock for closing executor.
-	closeCh       chan struct{}
-	finished      atomic.Bool
-	IsNullEQ      []bool
-	buildFinished chan error
-	JoinType      logicalop.JoinType
-	IsNullAware   bool
-	memTracker    *memory.Tracker // track memory usage.
-	diskTracker   *disk.Tracker   // track disk usage.
+	closeCh        chan struct{}
+	finished       atomic.Bool
+	IsNullEQ       []bool
+	buildFinished  chan error
+	JoinType       logicalop.JoinType
+	IsNullAware    bool
+	memTracker     *memory.Tracker // track memory usage.
+	diskTracker    *disk.Tracker   // track disk usage.
+	buildKeyFilter *hashJoinBuildKeyFilter
+}
+
+const maxHashJoinFilterKeys = 128
+
+type hashJoinBuildKeyFilter struct {
+	index int
+	keys  map[int64]struct{}
+	apply func(map[int64]struct{})
+}
+
+// SetBuildKeyFilter passes the distinct signed integer build keys to the probe
+// scan before it reads, or nil when the key count exceeds the filter limit.
+func (ctx *hashJoinCtxBase) SetBuildKeyFilter(index int, apply func(map[int64]struct{})) {
+	ctx.buildKeyFilter = &hashJoinBuildKeyFilter{index: index, apply: apply}
+}
+
+func (f *hashJoinBuildKeyFilter) collect(chk *chunk.Chunk) {
+	if f.keys == nil {
+		return
+	}
+	for i := 0; i < chk.NumRows(); i++ {
+		row := chk.GetRow(i)
+		if !row.IsNull(f.index) {
+			f.keys[row.GetInt64(f.index)] = struct{}{}
+			if len(f.keys) > maxHashJoinFilterKeys {
+				f.keys = nil
+				return
+			}
+		}
+	}
 }
 
 type probeSideTupleFetcherBase struct {
@@ -118,6 +149,13 @@ func wait4BuildSide(isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, 
 			buildFinishes = true
 		}
 	}
+	if filter := hashJoinCtx.buildKeyFilter; buildFinishes && filter != nil {
+		if hashJoinCtx.finished.Load() {
+			return true
+		}
+		filter.apply(filter.keys)
+		filter.keys = nil
+	}
 	// only check build empty if build finishes
 	if buildFinishes && isBuildEmpty() && !checkSpill() && canSkipIfBuildEmpty {
 		// if build side is empty, can skip probe if canSkipIfBuildEmpty is true(e.g. inner join)
@@ -163,6 +201,12 @@ func (fetcher *probeSideTupleFetcherBase) getProbeSideResource(shouldLimitProbeF
 // and sends the chunks to multiple channels which will be read by multiple join workers.
 func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Context, maxChunkSize int, isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone, shouldLimitProbeFetchSize bool, hashJoinCtx *hashJoinCtxBase) {
 	hasWaitedForBuild := false
+	if hashJoinCtx.buildKeyFilter != nil {
+		if wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx) {
+			return
+		}
+		hasWaitedForBuild = true
+	}
 	for {
 		probeSideResource := fetcher.getProbeSideResource(shouldLimitProbeFetchSize, maxChunkSize, hashJoinCtx)
 		if probeSideResource == nil {
@@ -258,6 +302,10 @@ func checkAndSpillRowTableIfNeeded(fetcherAndWorkerSyncer *sync.WaitGroup, spill
 // to e.buildSideResult.
 func (w *buildWorkerBase) fetchBuildSideRows(ctx context.Context, hashJoinCtx *hashJoinCtxBase, fetcherAndWorkerSyncer *sync.WaitGroup, spillHelper *hashJoinSpillHelper, chkCh chan<- *chunk.Chunk, errCh chan<- error, doneCh <-chan struct{}) {
 	hasError := false
+	filter := hashJoinCtx.buildKeyFilter
+	if filter != nil {
+		filter.keys = make(map[int64]struct{})
+	}
 
 	// We must put the close of chkCh after the place of spilling remaining rows or there will be data race
 	defer close(chkCh)
@@ -357,6 +405,9 @@ func (w *buildWorkerBase) fetchBuildSideRows(ctx context.Context, hashJoinCtx *h
 		rows := chk.NumRows()
 		if rows == 0 {
 			return
+		}
+		if filter != nil {
+			filter.collect(chk)
 		}
 
 		if rows >= chkCap && nextChunkCap < maxChunkSize {
