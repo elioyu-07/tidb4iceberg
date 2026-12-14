@@ -880,32 +880,44 @@ func icebergGrantLevel(ctx context.Context, sctx sessionctx.Context, level *ast.
 		db = sctx.GetSessionVars().CurrentDB
 	}
 	is := sctx.GetDomainInfoSchema().(infoschema.InfoSchema)
-	cfg, mapped := icebergcatalog.Mapping(is, model.NewCIStr(db))
+	dbName := model.NewCIStr(db)
+	cfg, mapped := icebergcatalog.Mapping(is, dbName)
+	var key string
 	if !mapped {
-		return nil, nil
+		tbl, err := is.TableByName(ctx, dbName, model.NewCIStr(level.TableName))
+		if err != nil || tbl.Meta().Iceberg == nil {
+			return nil, nil
+		}
+		db = getTargetSchemaName(sctx, db, is)
+		key = icebergcatalog.RegisteredPrivilegeKey(tbl.Meta().ID)
+	} else {
+		db = cfg.Schema
 	}
 	if withGrant || len(privs) != 1 || privs[0].Priv != mysql.SelectPriv || len(privs[0].Cols) != 0 {
 		return nil, errors.New("Iceberg table grants support table-level SELECT only")
 	}
 	vars := sctx.GetSessionVars()
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil &&
-		(!pm.RequestVerification(vars.ActiveRoles, cfg.Schema, "", "", mysql.GrantPriv) ||
-			!pm.RequestIcebergSelect(vars.ActiveRoles, cfg.Schema, level.TableName, "")) {
+		(!pm.RequestVerification(vars.ActiveRoles, db, "", "", mysql.GrantPriv) ||
+			!pm.RequestIcebergSelect(vars.ActiveRoles, db, level.TableName, "")) {
 		user, host := auth.GetUserAndHostName(vars.User)
-		return nil, exeerrors.ErrDBaccessDenied.GenWithStackByArgs(user, host, cfg.Schema)
+		return nil, exeerrors.ErrDBaccessDenied.GenWithStackByArgs(user, host, db)
 	}
-	ctx, catalog, closeCatalog, err := icebergcatalog.Open(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	defer closeCatalog()
-	tbl, err := catalog.Resolve(ctx, model.NewCIStr(level.TableName))
-	if err != nil {
-		return nil, err
+	if mapped {
+		ctx, catalog, closeCatalog, err := icebergcatalog.Open(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		defer closeCatalog()
+		tbl, err := catalog.Resolve(ctx, model.NewCIStr(level.TableName))
+		if err != nil {
+			return nil, err
+		}
+		key = catalog.PrivilegeKey(tbl)
 	}
 	resolved := *level
-	resolved.DBName = cfg.Schema
-	resolved.TableName = catalog.PrivilegeKey(tbl)
+	resolved.DBName = db
+	resolved.TableName = key
 	return &resolved, nil
 }
 

@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -32,6 +33,8 @@ import (
 	"github.com/apache/iceberg-go/catalog/hadoop"
 	"github.com/apache/iceberg-go/table"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
@@ -140,4 +143,95 @@ func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *tabl
 	before := appendRows(created, []int64{1, 2}, []string{"red", ""}, []bool{true, false})
 	after := appendRows(before, []int64{3}, []string{"blue"}, nil)
 	return before, after
+}
+
+func TestIcebergRegistrationSQL(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) { c.Iceberg = config.IcebergCatalog{} })
+	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "startup-catalog-only")
+	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
+	before, after := makeIcebergScanFixture(t, warehouse)
+	var current atomic.Pointer[table.Table]
+	current.Store(before)
+	var loads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
+			t.Error("registration must use read-only REST requests without the startup Catalog credential")
+			http.Error(w, "unexpected request", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/analytics/tables/orders":
+			loads.Add(1)
+			writeCreatedTable(w, current.Load(), nil)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":{"type":"NoSuchTableException","message":"table does not exist","code":404}}`)
+		}
+	}))
+	defer server.Close()
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	admin.MustExec("create database sales")
+	admin.MustExec("create table test.orders_ext (id bigint primary key)")
+	admin.MustExec("insert into test.orders_ext values (2),(9)")
+	admin.MustExec("create user 'reader'@'%'")
+	admin.MustExec("grant create on sales.* to 'reader'@'%'")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
+
+	ddl := fmt.Sprintf("create external table sales.orders_ext using iceberg options (catalog_uri = '%s', namespace = 'analytics', table_name = 'orders', data_root = '%s')", server.URL, warehouse)
+	reader.MustGetErrCode(ddl, mysql.ErrSpecificAccessDenied)
+	require.Zero(t, loads.Load())
+	admin.MustExec("revoke create on sales.* from 'reader'@'%'")
+	admin.MustContainErrMsg(strings.Replace(ddl, "table_name = 'orders'", "table_name = 'missing'", 1), "doesn't exist")
+	admin.MustContainErrMsg(strings.Replace(ddl, "table_name = 'orders'", "table_name = 'orders', TABLE_NAME = 'orders'", 1), "duplicate Iceberg table option")
+	admin.MustContainErrMsg(strings.Replace(ddl, warehouse, warehouse+"/wrong-prefix", 1), "outside the configured data-root")
+	admin.MustExec(ddl)
+	admin.MustGetErrCode(ddl, mysql.ErrTableExists)
+	admin.MustExec(strings.Replace(ddl, "external table", "external table if not exists", 1))
+	admin.MustQuery("show full tables from sales").Check(testkit.Rows("orders_ext EXTERNAL TABLE"))
+	admin.MustQuery("desc sales.orders_ext").Check(testkit.Rows("id bigint(20) NO  <nil> ", "title longtext YES  <nil> "))
+	admin.MustQuery("select * from sales.orders_ext order by id").Check(testkit.Rows("1 red", "2 <nil>"))
+	plan := admin.MustQuery("explain analyze select title from sales.orders_ext where id = 1")
+	plan.MultiCheckContain([]string{"IcebergScan", "files: 1"})
+	require.Regexp(t, `read_bytes: [1-9][0-9]*`, plan.String())
+	admin.MustQuery("select n.id from test.orders_ext n join sales.orders_ext e on e.id = n.id").Check(testkit.Rows("2"))
+	admin.MustQuery("select id from test.orders_ext order by id").Check(testkit.Rows("2", "9"))
+
+	current.Store(after)
+	admin.MustQuery("select id from sales.orders_ext order by id").Check(testkit.Rows("1", "2", "3"))
+	admin.MustContainErrMsg("insert into sales.orders_ext values (9,'foreign')", "read-only")
+	admin.MustContainErrMsg("alter table sales.orders_ext add column extra int", "read-only")
+	admin.MustContainErrMsg("rename table sales.orders_ext to sales.renamed", "read-only")
+	admin.MustContainErrMsg("truncate table sales.orders_ext", "read-only")
+	admin.MustContainErrMsg("create table sales.copy like sales.orders_ext", "read-only")
+
+	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
+	admin.MustExec("grant select on sales.orders_ext to 'reader'@'%'")
+	reader.MustQuery("select count(*) from sales.orders_ext").Check(testkit.Rows("3"))
+	reader.MustQuery("show tables from sales").Check(testkit.Rows("orders_ext"))
+	reader.MustQuery("select table_type, engine from information_schema.tables where table_schema = 'sales' and table_name = 'orders_ext'").
+		Check(testkit.Rows("EXTERNAL TABLE Iceberg"))
+	showCreate := reader.MustQuery("show create table sales.orders_ext").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "USING ICEBERG OPTIONS")
+	require.Contains(t, showCreate, server.URL)
+
+	admin.MustExec("revoke select on sales.orders_ext from 'reader'@'%'")
+	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
+	admin.MustExec("grant select on sales.orders_ext to 'reader'@'%'")
+
+	replacement, _ := makeIcebergScanFixture(t, warehouse+"/replacement")
+	current.Store(replacement)
+	admin.MustContainErrMsg("select * from sales.orders_ext", "UUID changed")
+	count := loads.Load()
+	admin.MustExec("drop table sales.orders_ext")
+	require.Equal(t, count, loads.Load())
+	admin.MustExec(showCreate)
+	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
+	admin.MustQuery("select count(*) from sales.orders_ext").Check(testkit.Rows("2"))
 }

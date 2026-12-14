@@ -39,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/executor/internal/pdhelper"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/keyspace"
@@ -686,8 +687,15 @@ func (e *memtableRetriever) setDataFromOneTable(
 
 	createOptions := ""
 
-	if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.AllPrivMask) {
-		return rows, nil
+	if checker != nil {
+		roles := sctx.GetSessionVars().ActiveRoles
+		if table.Iceberg != nil {
+			if !checker.RequestIcebergSelect(roles, schema.O, table.Name.O, icebergcatalog.RegisteredPrivilegeKey(table.ID)) {
+				return rows, nil
+			}
+		} else if !checker.RequestVerification(roles, schema.L, table.Name.L, "", mysql.AllPrivMask) {
+			return rows, nil
+		}
 	}
 	pkType := "NONCLUSTERED"
 	if !table.IsView() {
@@ -701,7 +709,10 @@ func (e *memtableRetriever) setDataFromOneTable(
 		if hasAutoIncID {
 			autoIncID = getAutoIncrementID(e.is, sctx, table)
 		}
-		tableType := "BASE TABLE"
+		tableType, engine := "BASE TABLE", "InnoDB"
+		if table.Iceberg != nil {
+			tableType, engine = "EXTERNAL TABLE", "Iceberg"
+		}
 		if util.IsSystemView(schema.L) {
 			tableType = "SYSTEM VIEW"
 		}
@@ -729,7 +740,7 @@ func (e *memtableRetriever) setDataFromOneTable(
 			schema.O,              // TABLE_SCHEMA
 			table.Name.O,          // TABLE_NAME
 			tableType,             // TABLE_TYPE
-			"InnoDB",              // ENGINE
+			engine,                // ENGINE
 			uint64(10),            // VERSION
 			"Compact",             // ROW_FORMAT
 			rowCount,              // TABLE_ROWS

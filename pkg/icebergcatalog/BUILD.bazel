@@ -6,6 +6,7 @@ go_library(
         "catalog.go",
         "columns.go",
         "create_table.go",
+        "registration.go",
         "scan.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/icebergcatalog",

@@ -271,6 +271,9 @@ func (e *DDLExec) executeAlterDatabase(s *ast.AlterDatabaseStmt) error {
 }
 
 func (e *DDLExec) executeCreateTable(ctx context.Context, s *ast.CreateTableStmt) error {
+	if len(s.IcebergOptions) > 0 {
+		return e.registerIcebergTable(ctx, s)
+	}
 	cfg, mapped := icebergcatalog.Mapping(domain.GetDomain(e.Ctx()).InfoSchema(), s.Table.Schema)
 	if !mapped {
 		if s.External {
@@ -296,6 +299,35 @@ func (e *DDLExec) executeCreateTable(ctx context.Context, s *ast.CreateTableStmt
 		return nil
 	}
 	return err
+}
+
+func (e *DDLExec) registerIcebergTable(ctx context.Context, stmt *ast.CreateTableStmt) error {
+	vars := e.Ctx().GetSessionVars()
+	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
+		!pm.RequestVerification(vars.ActiveRoles, "", "", "", mysql.SuperPriv) {
+		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER")
+	}
+	is := domain.GetDomain(e.Ctx()).InfoSchema()
+	if !is.SchemaExists(stmt.Table.Schema) {
+		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(stmt.Table.Schema)
+	}
+	onExist := ddl.OnExistError
+	if stmt.IfNotExists {
+		onExist = ddl.OnExistIgnore
+	}
+	if is.TableExists(stmt.Table.Schema, stmt.Table.Name) {
+		err := infoschema.ErrTableExists.FastGenByArgs(ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name})
+		if stmt.IfNotExists {
+			vars.StmtCtx.AppendNote(err)
+			return nil
+		}
+		return err
+	}
+	info, err := icebergcatalog.Register(ctx, stmt)
+	if err != nil {
+		return err
+	}
+	return e.ddlExecutor.CreateTableWithInfo(e.Ctx(), stmt.Table.Schema, info, nil, ddl.WithOnExist(onExist))
 }
 
 func (e *DDLExec) createSessionTemporaryTable(s *ast.CreateTableStmt) error {

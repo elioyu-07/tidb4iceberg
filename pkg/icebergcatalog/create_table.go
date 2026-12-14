@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -45,7 +46,7 @@ func CreateTable(ctx context.Context, cfg config.IcebergCatalog, stmt *ast.Creat
 	if err != nil {
 		return err
 	}
-	ctx, c, closeCatalog, err := openCatalog(ctx, cfg, true)
+	ctx, c, closeCatalog, err := openCatalog(ctx, cfg, true, os.Getenv("TIDB_ICEBERG_CATALOG_TOKEN"))
 	if err != nil {
 		return err
 	}

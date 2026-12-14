@@ -1104,13 +1104,20 @@ const (
 	TemporaryLocal
 )
 
+// IcebergTableOption is a string-valued option for an Iceberg registration.
+type IcebergTableOption struct {
+	Name  string
+	Value string
+}
+
 // CreateTableStmt is a statement to create a table.
 // See https://dev.mysql.com/doc/refman/5.7/en/create-table.html
 type CreateTableStmt struct {
 	ddlNode
 
-	IfNotExists bool
-	External    bool
+	IfNotExists    bool
+	External       bool
+	IcebergOptions []IcebergTableOption
 	TemporaryKeyword
 	// Meanless when TemporaryKeyword is not TemporaryGlobal.
 	// ON COMMIT DELETE ROWS => true
@@ -1146,6 +1153,21 @@ func (n *CreateTableStmt) Restore(ctx *format.RestoreCtx) error {
 
 	if err := n.Table.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while splicing CreateTableStmt Table")
+	}
+
+	if len(n.IcebergOptions) > 0 {
+		ctx.WriteKeyWord(" USING ICEBERG OPTIONS")
+		ctx.WritePlain(" (")
+		for i, option := range n.IcebergOptions {
+			if i > 0 {
+				ctx.WritePlain(", ")
+			}
+			ctx.WriteName(option.Name)
+			ctx.WritePlain(" = ")
+			ctx.WriteString(option.Value)
+		}
+		ctx.WritePlain(")")
+		return nil
 	}
 
 	if n.ReferTable != nil {

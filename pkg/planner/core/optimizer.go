@@ -143,6 +143,13 @@ func CheckPrivilege(activeRoles []*auth.RoleIdentity, pm privilege.Manager, vs [
 				}
 				return v.err
 			}
+		} else if v.icebergKey != "" {
+			if !pm.RequestIcebergSelect(activeRoles, v.db, v.table, v.icebergKey) {
+				if v.err == nil {
+					return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(v.privilege.String())
+				}
+				return v.err
+			}
 		} else if !pm.RequestVerification(activeRoles, v.db, v.table, v.column, v.privilege) {
 			if v.err == nil {
 				return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(v.privilege.String())

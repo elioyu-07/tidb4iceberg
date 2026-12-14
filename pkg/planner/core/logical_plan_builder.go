@@ -5072,6 +5072,10 @@ func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.
 
 func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, asName *pmodel.CIStr) (base.LogicalPlan, error) {
 	if resolved := b.resolveCtx.GetTableName(tn); resolved != nil && resolved.IcebergScan != nil {
+		if b.icebergSelectKeys == nil {
+			b.icebergSelectKeys = make(map[[2]string]string)
+		}
+		b.icebergSelectKeys[[2]string{tn.Schema.L, resolved.TableInfo.Name.L}] = resolved.ExternalPrivilegeKey
 		b.optFlag |= rule.FlagPredicateSimplification
 		return b.buildMemTable(ctx, tn.Schema, resolved.TableInfo, resolved.IcebergScan.(*icebergcatalog.ScanSource))
 	}
@@ -5106,6 +5110,9 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		return nil, err
 	}
 	tableInfo := tbl.Meta()
+	if tableInfo.Iceberg != nil {
+		return nil, icebergcatalog.ErrReadOnly
+	}
 
 	if b.isCreateView && tableInfo.TempTableType == model.TempTableLocal {
 		return nil, plannererrors.ErrViewSelectTemporaryTable.GenWithStackByArgs(tn.Name)

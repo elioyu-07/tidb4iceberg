@@ -55,10 +55,10 @@ type Catalog struct {
 
 // Open connects to the configured Catalog and bounds the metadata operation.
 func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Catalog, func(), error) {
-	return openCatalog(ctx, cfg, false)
+	return openCatalog(ctx, cfg, false, os.Getenv("TIDB_ICEBERG_CATALOG_TOKEN"))
 }
 
-func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool) (context.Context, *Catalog, func(), error) {
+func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool, token string) (context.Context, *Catalog, func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	origin, err := url.Parse(cfg.URI)
 	if err != nil {
@@ -68,7 +68,7 @@ func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool) (c
 	transport := catalogTransport{
 		origin:   origin,
 		basePath: strings.TrimSuffix(origin.EscapedPath(), "/") + "/v1/",
-		token:    os.Getenv("TIDB_ICEBERG_CATALOG_TOKEN"),
+		token:    token,
 	}
 	if create {
 		transport.createPath = "/namespaces/" + strings.Join(cfg.Namespace, "\x1f") + "/tables"

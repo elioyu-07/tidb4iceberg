@@ -508,6 +508,7 @@ func (*ShowExec) fetchShowOpenTables() error {
 // showInfo represents the result of `SHOW TABLES`.
 type showInfo struct {
 	Name pmodel.CIStr
+	ID   int64
 	// only used for show full tables
 	TableType string
 }
@@ -515,6 +516,8 @@ type showInfo struct {
 // getTableType returns the type of the table.
 func (e *ShowExec) getTableType(tb *model.TableInfo) string {
 	switch {
+	case tb.Iceberg != nil:
+		return "EXTERNAL TABLE"
 	case tb.IsView():
 		return "VIEW"
 	case tb.IsSequence():
@@ -539,7 +542,7 @@ func (e *ShowExec) fetchShowInfoByName(ctx context.Context, name string) ([]*sho
 	if tb.Meta().TempTableType == model.TempTableLocal {
 		return nil, nil
 	}
-	return []*showInfo{{Name: tb.Meta().Name, TableType: e.getTableType(tb.Meta())}}, nil
+	return []*showInfo{{Name: tb.Meta().Name, ID: tb.Meta().ID, TableType: e.getTableType(tb.Meta())}}, nil
 }
 
 // fetchShowSimpleTables fetches the table info for `SHOW TABLE`.
@@ -551,7 +554,7 @@ func (e *ShowExec) fetchShowSimpleTables(ctx context.Context) ([]*showInfo, erro
 	showInfos := make([]*showInfo, 0, len(tb))
 	for _, v := range tb {
 		// TODO: consider add type info to TableNameInfo
-		showInfos = append(showInfos, &showInfo{Name: v.Name})
+		showInfos = append(showInfos, &showInfo{Name: v.Name, ID: v.ID})
 	}
 	return showInfos, nil
 }
@@ -564,7 +567,7 @@ func (e *ShowExec) fetchShowFullTables(ctx context.Context) ([]*showInfo, error)
 	}
 	showInfos := make([]*showInfo, 0, len(tb))
 	for _, v := range tb {
-		showInfos = append(showInfos, &showInfo{Name: v.Name, TableType: e.getTableType(v)})
+		showInfos = append(showInfos, &showInfo{Name: v.Name, ID: v.ID, TableType: e.getTableType(v)})
 	}
 	return showInfos, nil
 }
@@ -612,7 +615,9 @@ func (e *ShowExec) fetchShowTables(ctx context.Context) error {
 	for _, v := range showInfos {
 		// Test with mysql.AllPrivMask means any privilege would be OK.
 		// TODO: Should consider column privileges, which also make a table visible.
-		if !external && checker != nil && !checker.RequestVerification(activeRoles, e.DBName.O, v.Name.O, "", mysql.AllPrivMask) {
+		if !external && checker != nil &&
+			!checker.RequestVerification(activeRoles, e.DBName.O, v.Name.O, "", mysql.AllPrivMask) &&
+			!checker.RequestIcebergSelect(activeRoles, e.DBName.O, v.Name.O, icebergcatalog.RegisteredPrivilegeKey(v.ID)) {
 			continue
 		} else if fieldFilter != "" && v.Name.L != fieldFilter {
 			continue
@@ -1134,6 +1139,20 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, tableInfo *model.T
 }
 
 func constructResultOfShowCreateTable(ctx sessionctx.Context, dbName *pmodel.CIStr, tableInfo *model.TableInfo, allocators autoid.Allocators, buf *bytes.Buffer) (err error) {
+	if tableInfo.Iceberg != nil {
+		stmt := &ast.CreateTableStmt{
+			Table: &ast.TableName{Name: tableInfo.Name}, External: true,
+			IcebergOptions: icebergcatalog.RegistrationOptions(tableInfo.Iceberg),
+		}
+		if dbName != nil {
+			stmt.Table.Schema = *dbName
+		}
+		flags := parserformat.DefaultRestoreFlags
+		if !ctx.GetSessionVars().SQLMode.HasNoBackslashEscapesMode() {
+			flags |= parserformat.RestoreStringEscapeBackslash
+		}
+		return stmt.Restore(parserformat.NewRestoreCtx(flags, buf))
+	}
 	if tableInfo.IsView() {
 		fetchShowCreateTable4View(ctx, tableInfo, buf)
 		return nil

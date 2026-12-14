@@ -90,6 +90,7 @@ type visitInfo struct {
 	table string
 	// if column is not "", it means this is a column-level privilege
 	column        string
+	icebergKey    string
 	err           error
 	alterWritable bool
 	// if multiple privileges is provided, user should
@@ -103,6 +104,7 @@ func (v *visitInfo) Equals(other *visitInfo) bool {
 		v.db == other.db &&
 		v.table == other.table &&
 		v.column == other.column &&
+		v.icebergKey == other.icebergKey &&
 		v.err == other.err &&
 		v.alterWritable == other.alterWritable &&
 		reflect.DeepEqual(v.dynamicPrivs, other.dynamicPrivs) &&
@@ -212,11 +214,12 @@ const (
 // PlanBuilder builds Plan from an ast.Node.
 // It just builds the ast node straightforwardly.
 type PlanBuilder struct {
-	ctx          base.PlanContext
-	is           infoschema.InfoSchema
-	outerSchemas []*expression.Schema
-	outerNames   [][]*types.FieldName
-	outerCTEs    []*cteInfo
+	icebergSelectKeys map[[2]string]string
+	ctx               base.PlanContext
+	is                infoschema.InfoSchema
+	outerSchemas      []*expression.Schema
+	outerNames        [][]*types.FieldName
+	outerCTEs         []*cteInfo
 	// outerBlockExpand register current Expand OP for rollup syntax in every select query block.
 	outerBlockExpand   []*logicalop.LogicalExpand
 	currentBlockExpand *logicalop.LogicalExpand
@@ -383,6 +386,12 @@ func (hch *handleColHelper) tailMap() map[int64][]util.HandleCols {
 
 // GetVisitInfo gets the visitInfo of the PlanBuilder.
 func (b *PlanBuilder) GetVisitInfo() []visitInfo {
+	for i := range b.visitInfo {
+		v := &b.visitInfo[i]
+		if v.privilege == mysql.SelectPriv {
+			v.icebergKey = b.icebergSelectKeys[[2]string{v.db, v.table}]
+		}
+	}
 	return b.visitInfo
 }
 
@@ -3700,6 +3709,10 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			buildPattern = false
 		}
 	case ast.ShowCreateTable, ast.ShowCreateSequence, ast.ShowPlacementForTable, ast.ShowPlacementForPartition:
+		if target := b.resolveCtx.GetTableName(show.Table); show.Tp == ast.ShowCreateTable &&
+			target != nil && target.TableInfo != nil && target.TableInfo.Iceberg != nil {
+			break
+		}
 		var err error
 		if table, err := b.is.TableByName(ctx, show.Table.Schema, show.Table.Name); err == nil {
 			isView = table.Meta().IsView()

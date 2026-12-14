@@ -476,7 +476,11 @@ max_connections = 0
 # Run ddl worker on this tidb-server.
 tidb_enable_ddl = true
 
-# Map one Iceberg REST Catalog namespace to a TiDB schema.
+# To register an existing Iceberg table, use CREATE EXTERNAL TABLE ... USING
+# ICEBERG OPTIONS (catalog_uri = '...', namespace = '...', table_name = '...',
+# data_root = '...'). The registration carries its own Catalog settings.
+#
+# The optional mapping below exposes one Iceberg REST Catalog namespace as a TiDB schema.
 # Set these values on all TiDB instances that serve the same cluster.
 # For bearer authentication, set TIDB_ICEBERG_CATALOG_TOKEN in the server
 # environment and use an HTTPS URI. The URI is the base URL before /v1.

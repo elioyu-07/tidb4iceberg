@@ -1227,7 +1227,7 @@ func setColumnFlagWithConstraint(colMap map[string]*table.Column, v *ast.Constra
 // BuildTableInfoWithLike builds a new table info according to CREATE TABLE ... LIKE statement.
 func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *ast.CreateTableStmt) (*model.TableInfo, error) {
 	// Check the referred table is a real table object.
-	if referTblInfo.IsSequence() || referTblInfo.IsView() {
+	if referTblInfo.IsSequence() || referTblInfo.IsView() || referTblInfo.Iceberg != nil {
 		return nil, dbterror.ErrWrongObject.GenWithStackByArgs(ident.Schema, referTblInfo.Name, "BASE TABLE")
 	}
 	tblInfo := *referTblInfo

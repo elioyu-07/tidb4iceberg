@@ -1156,6 +1156,7 @@ import (
 	ConstraintWithVectorIndex              "table constraint with vector index"
 	CreateSequenceOptionListOpt            "create sequence list opt"
 	CreateTableOptionListOpt               "create table option list opt"
+	IcebergTableOptions                    "Iceberg external table options"
 	CreateTableSelectOpt                   "Select/Union statement in CREATE TABLE ... SELECT"
 	DatabaseOption                         "CREATE Database specification"
 	DatabaseOptionList                     "CREATE Database specification list"
@@ -4576,6 +4577,25 @@ CreateExternalTableStmt:
 		stmt.IfNotExists = $4.(bool)
 		stmt.External = true
 		$$ = stmt
+	}
+
+|	"CREATE" "EXTERNAL" "TABLE" IfNotExists TableName "USING" Identifier Identifier '(' IcebergTableOptions ')'
+	{
+		if !strings.EqualFold($7, "ICEBERG") || !strings.EqualFold($8, "OPTIONS") {
+			yylex.AppendError(yylex.Errorf("expected USING ICEBERG OPTIONS"))
+			return 1
+		}
+		$$ = &ast.CreateTableStmt{Table: $5.(*ast.TableName), IfNotExists: $4.(bool), External: true, IcebergOptions: $10.([]ast.IcebergTableOption)}
+	}
+
+IcebergTableOptions:
+	Identifier "=" stringLit
+	{
+		$$ = []ast.IcebergTableOption{{Name: $1, Value: $3}}
+	}
+|	IcebergTableOptions ',' Identifier "=" stringLit
+	{
+		$$ = append($1.([]ast.IcebergTableOption), ast.IcebergTableOption{Name: $3, Value: $5})
 	}
 
 OnCommitOpt:

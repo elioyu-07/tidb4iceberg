@@ -27,7 +27,7 @@ type TableNameW struct {
 	*ast.TableName
 	DBInfo    *model.DBInfo
 	TableInfo *model.TableInfo
-	// ExternalPrivilegeKey identifies an Iceberg table without allocating a TiKV table ID.
+	// ExternalPrivilegeKey identifies an Iceberg table for SELECT checks.
 	ExternalPrivilegeKey string
 	IcebergScan          any
 }
@@ -84,11 +84,11 @@ func (c *Context) AddTableName(tableNameW *TableNameW) {
 	c.tableNames[tableNameW.TableName] = tableNameW
 }
 
-// GetTableName returns the TableNameW of the AST table name.
-// the TableNameW should have been added to the Context in pre-process phase before
-// calling this function, if it doesn't exist, pre-process should have returned error,
-// so we don't check nil-ness in most cases.
+// GetTableName returns the resolved AST table name, if preprocessing recorded it.
 func (c *Context) GetTableName(tableName *ast.TableName) *TableNameW {
+	if c == nil {
+		return nil
+	}
 	return c.tableNames[tableName]
 }
 
