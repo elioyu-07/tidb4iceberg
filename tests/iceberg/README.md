@@ -13,4 +13,14 @@ TILAKE_ICEBERG_FIXTURE_DIR="$fixture_dir" go test -tags=intest -count=1 -v \
   -run '^(TestIceberg|TestCatalogReadOnlyOrigin)' ./pkg/icebergcatalog ./pkg/executor/test/showtest
 ```
 
-Prepared SELECT resolves the current snapshot at each execution and bypasses the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. The configured REST mapping exercises bearer rotation over local HTTPS. Explicitly registered tables in this suite use an anonymous Catalog, and object storage coverage uses a local S3-compatible HTTP fixture.
+Prepared SELECT resolves the current snapshot at each execution and bypasses the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
+
+## End-to-end read-only smoke test
+
+Use the Spark fixture generated above, Python 3, OpenSSL, a MySQL-compatible command-line client, and compatible TiDB, PD, and TiKV binaries. Put `tidb-server` built from this checkout, `pd-server`, and `tikv-server` in one directory.
+
+```sh
+python tests/iceberg/readonly_smoke.py --fixture-dir "$fixture_dir" --bin-dir /path/to/bin
+```
+
+The command starts an isolated loopback cluster and an HTTPS REST Catalog. It registers a Spark-written Iceberg v2 table, compares the rows with Spark, and runs a filter, aggregate, and TiKV JOIN through the MySQL protocol. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The same session executes the same prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.
