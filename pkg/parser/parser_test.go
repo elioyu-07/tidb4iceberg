@@ -3004,6 +3004,9 @@ func TestDDL(t *testing.T) {
 		{"create table ts (t int, v timestamp(3) default CURRENT_TIMESTAMP(3));", true, "CREATE TABLE `ts` (`t` INT,`v` TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3))"}, // TODO: The number yacc in parentheses has not been implemented yet.
 		// Create table with primary key name.
 		{"create table if not exists `t` (`id` int not null auto_increment comment '消息ID', primary key `pk_id` (`id`) );", true, "CREATE TABLE IF NOT EXISTS `t` (`id` INT NOT NULL AUTO_INCREMENT COMMENT '消息ID',PRIMARY KEY `pk_id`(`id`))"},
+		{"create external table if not exists lake.orders (id bigint)", true, "CREATE EXTERNAL TABLE IF NOT EXISTS `lake`.`orders` (`id` BIGINT)"},
+		{"create table external (external bigint)", true, "CREATE TABLE `external` (`external` BIGINT)"},
+		{"create external table lake.orders (id bigint) as select 1", false, ""},
 		// Create table with like.
 		{"create table a like b", true, "CREATE TABLE `a` LIKE `b`"},
 		{"create table a (id int REFERENCES a (id) ON delete NO ACTION )", true, "CREATE TABLE `a` (`id` INT REFERENCES `a`(`id`) ON DELETE NO ACTION)"},

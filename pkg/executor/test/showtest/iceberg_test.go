@@ -97,6 +97,7 @@ func TestIcebergCatalogSQL(t *testing.T) {
 	admin.MustContainErrMsg("create database lake", "Iceberg schema is read-only")
 	admin.MustContainErrMsg("drop database lake", "Iceberg schema is read-only")
 	admin.MustContainErrMsg("create table lake.new_table (a int)", "Iceberg schema is read-only")
+	admin.MustContainErrMsg("create external table lake.new_table (a int)", "Iceberg schema is read-only")
 	admin.MustContainErrMsg("drop table if exists lake.orders", "Iceberg schema is read-only")
 	admin.MustContainErrMsg("insert into lake.orders values (1)", "Iceberg schema is read-only")
 	admin.MustContainErrMsg("grant insert on lake.orders to lake_reader", "table-level SELECT only")

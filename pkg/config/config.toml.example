@@ -480,8 +480,8 @@ tidb_enable_ddl = true
 # Set these values on all TiDB instances that serve the same cluster.
 # For bearer authentication, set TIDB_ICEBERG_CATALOG_TOKEN in the server
 # environment and use an HTTPS URI. The URI is the base URL before /v1.
-# Use a catalog credential scoped to this namespace. Enable creation only
-# if the Catalog may create v2 tables beneath data-root.
+# Use a catalog credential scoped to this namespace. Enable CREATE EXTERNAL
+# TABLE only if the Catalog may create v2 tables beneath data-root.
 # [iceberg]
 # schema = "lake"
 # uri = "https://catalog.example.com"

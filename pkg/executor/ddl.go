@@ -273,7 +273,13 @@ func (e *DDLExec) executeAlterDatabase(s *ast.AlterDatabaseStmt) error {
 func (e *DDLExec) executeCreateTable(ctx context.Context, s *ast.CreateTableStmt) error {
 	cfg, mapped := icebergcatalog.Mapping(domain.GetDomain(e.Ctx()).InfoSchema(), s.Table.Schema)
 	if !mapped {
+		if s.External {
+			return errors.New("CREATE EXTERNAL TABLE requires a schema mapped to an Iceberg catalog")
+		}
 		return e.ddlExecutor.CreateTable(e.Ctx(), s)
+	}
+	if !s.External {
+		return errors.New("use CREATE EXTERNAL TABLE to create tables in an Iceberg schema")
 	}
 	if !cfg.AllowCreateTable {
 		return icebergcatalog.ErrReadOnly

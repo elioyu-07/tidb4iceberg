@@ -432,6 +432,7 @@ import (
 	expansion             "EXPANSION"
 	expire                "EXPIRE"
 	extended              "EXTENDED"
+	external              "EXTERNAL"
 	failedLoginAttempts   "FAILED_LOGIN_ATTEMPTS"
 	faultsSym             "FAULTS"
 	fields                "FIELDS"
@@ -980,6 +981,7 @@ import (
 	CancelDistributionJobStmt  "CANCEL DISTRIBUTION JOB statement"
 	CommitStmt                 "COMMIT statement"
 	CreateTableStmt            "CREATE TABLE statement"
+	CreateExternalTableStmt    "CREATE EXTERNAL TABLE statement"
 	CreateViewStmt             "CREATE VIEW  statement"
 	CreateUserStmt             "CREATE User statement"
 	CreateRoleStmt             "CREATE Role statement"
@@ -4566,6 +4568,16 @@ CreateTableStmt:
 		$$ = tmp
 	}
 
+CreateExternalTableStmt:
+	"CREATE" "EXTERNAL" "TABLE" IfNotExists TableName TableElementListOpt
+	{
+		stmt := $6.(*ast.CreateTableStmt)
+		stmt.Table = $5.(*ast.TableName)
+		stmt.IfNotExists = $4.(bool)
+		stmt.External = true
+		$$ = stmt
+	}
+
 OnCommitOpt:
 	{
 		$$ = nil
@@ -6849,6 +6861,7 @@ UnReservedKeyword:
 |	"EVOLVE"
 |	"EXECUTE"
 |	"EXTENDED"
+|	"EXTERNAL"
 |	"FIELDS"
 |	"FILE"
 |	"FIRST"
@@ -12330,6 +12343,7 @@ Statement:
 |	CreateDatabaseStmt
 |	CreateIndexStmt
 |	CreateTableStmt
+|	CreateExternalTableStmt
 |	CreateViewStmt
 |	CreateUserStmt
 |	CreateRoleStmt

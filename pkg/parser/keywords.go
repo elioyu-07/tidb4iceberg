@@ -378,6 +378,7 @@ var Keywords = []KeywordsType{
 	{"EXPANSION", false, "unreserved"},
 	{"EXPIRE", false, "unreserved"},
 	{"EXTENDED", false, "unreserved"},
+	{"EXTERNAL", false, "unreserved"},
 	{"FAILED_LOGIN_ATTEMPTS", false, "unreserved"},
 	{"FAULTS", false, "unreserved"},
 	{"FIELDS", false, "unreserved"},
