@@ -26,6 +26,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAppendNonNullBatches(t *testing.T) {
+	fixed := newFixedLenColumn(8, 0)
+	fixed.AppendInt64(-1)
+	fixed.AppendNull()
+	values := []int64{42, 43, 44, 45, 46, 47, 48, 49, 50, 51}
+	fixed.AppendInt64Batch(values)
+	values[0] = 0
+	fixed.AppendInt64Batch(nil)
+	require.Equal(t, 12, fixed.length)
+	require.True(t, fixed.IsNull(1))
+	for i := 2; i < 12; i++ {
+		require.False(t, fixed.IsNull(i))
+		require.EqualValues(t, 40+i, fixed.GetInt64(i))
+	}
+	text := newVarLenColumn(0)
+	text.AppendString("prefix")
+	text.AppendNull()
+	bytes := []byte("雪end")
+	AppendStringBatch(text, bytes, []int32{14, 17, 17, 20})
+	bytes[0] = 'x'
+	AppendStringBatch(text, []byte("wide"), []int64{1 << 34, 1<<34 | 4})
+	AppendStringBatch(text, nil, []int64{8})
+	require.Equal(t, 6, text.length)
+	require.True(t, text.IsNull(1))
+	for i, want := range map[int]string{0: "prefix", 2: "雪", 3: "", 4: "end", 5: "wide"} {
+		require.False(t, text.IsNull(i))
+		require.Equal(t, want, text.GetString(i))
+	}
+}
+
 func TestColumnCopy(t *testing.T) {
 	col := newFixedLenColumn(8, 10)
 	for i := range 10 {

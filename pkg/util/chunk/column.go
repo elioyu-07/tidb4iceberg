@@ -19,6 +19,7 @@ import (
 	"math/bits"
 	"math/rand"
 	"reflect"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -331,6 +332,39 @@ func (c *Column) finishAppendFixed() {
 func (c *Column) AppendInt64(i int64) {
 	*(*int64)(unsafe.Pointer(&c.elemBuf[0])) = i
 	c.finishAppendFixed()
+}
+
+// AppendInt64Batch appends non-NULL int64 values and copies them into the column.
+// The destination must be an int64 column.
+func (c *Column) AppendInt64Batch(values []int64) {
+	if len(values) == 0 {
+		return
+	}
+	start := c.length
+	c.data = slices.Grow(c.data, len(values)*sizeInt64)
+	c.data = c.data[:len(c.data)+len(values)*sizeInt64]
+	c.appendMultiSameNullBitmap(true, len(values))
+	c.length += len(values)
+	copy(c.Int64s()[start:], values)
+}
+
+// AppendStringBatch appends non-NULL strings to a variable-length column.
+// offsets contains n+1 nondecreasing offsets; data must contain exactly the
+// bytes in [offsets[0], offsets[n]). The first offset can be nonzero.
+// The destination owns the bytes and offsets after the call.
+func AppendStringBatch[T int32 | int64](c *Column, data []byte, offsets []T) {
+	n := len(offsets) - 1
+	if n <= 0 {
+		return
+	}
+	base := int64(len(c.data)) - int64(offsets[0])
+	c.data = append(c.data, data...)
+	c.offsets = slices.Grow(c.offsets, n)
+	for _, end := range offsets[1:] {
+		c.offsets = append(c.offsets, base+int64(end))
+	}
+	c.appendMultiSameNullBitmap(true, n)
+	c.length += n
 }
 
 // AppendUint64 appends a uint64 value into this Column.

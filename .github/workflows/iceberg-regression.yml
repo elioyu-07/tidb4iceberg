@@ -46,6 +46,10 @@ jobs:
           fixture_dir=$(mktemp -d "$RUNNER_TEMP/iceberg-fixtures.XXXXXXXX")
           python tests/iceberg/fixture.py "$fixture_dir" --jars-dir "$jars"
           echo "TILAKE_ICEBERG_FIXTURE_DIR=$fixture_dir" >> "$GITHUB_ENV"
+      - name: Test Arrow to Chunk batch boundaries
+        run: |
+          go test -tags=intest -count=1 -run '^(TestAppendNonNullBatches|TestIcebergAppendBatch|TestIcebergBatchEarlyClose)$' \
+            ./pkg/util/chunk ./pkg/executor
       - name: Compare SQL rows and exercise failures
         run: |
           go test -tags=intest -count=1 -v -run '^(TestIceberg|TestCatalogReadOnlyOrigin)' \
