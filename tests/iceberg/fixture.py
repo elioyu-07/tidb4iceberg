@@ -245,6 +245,26 @@ def create():
     spark.sql("INSERT INTO fixture.checks.nested_v1 VALUES (map('channel','app'), 2001)")
     record("nested_v1_scalar", "nested_v1", ["order_id"], [[2001]])
 
+    spark.sql("CREATE TABLE fixture.checks.deep_nested (id BIGINT, "
+              "detail STRUCT<city:STRING,amount:DECIMAL(38,35),b:BINARY>, "
+              "items ARRAY<STRUCT<qty:INT>>, attrs MAP<INT,ARRAY<STRING>>) USING iceberg "
+              "TBLPROPERTIES ('format-version'='2')")
+    spark.sql("INSERT INTO fixture.checks.deep_nested VALUES "
+              "(1,named_struct('city','上海','amount',CAST(0.12345678901234567890123456789012345 AS DECIMAL(38,35)), 'b', X'00FF'),array(named_struct('qty',4),NULL),map(10,array('x',NULL),20,NULL)),"
+              "(2,NULL,array(),map()),(3,NULL,NULL,NULL)")
+    record("nested_json_reference", "deep_nested", ["id", "detail.city", "cast(detail.amount as string)",
+           "items[0].qty", "size(items)", "attrs[10][0]"], [[1,"上海","0.12345678901234567890123456789012345",4,2,"x"],
+           [2,None,None,None,0,None],[3,None,None,None,-1,None]])
+    for version in (1,2):
+        raw = f"raw_types_v{version}"
+        write_raw_types(raw,version,False)
+        record(f"{raw}_before",raw,["id","uid","hex(b4)","hex(b8)"],
+               [[1,"550e8400-e29b-41d4-a716-446655440000","0000FF20","0001020304FEFF00"],[2,None,None,None]])
+        write_raw_types(raw,version,True)
+        record(f"{raw}_current",raw,["id","uid","hex(b4)","hex(b8)"],
+               [[1,"550e8400-e29b-41d4-a716-446655440000","0000FF20","0001020304FEFF00"],
+                [2,None,None,None],[3,"00000000-0000-0000-0000-000000000000","FFFFFFFF","0000000000000000"]])
+
     metadata_cases = {"v1_pinned_before_append", "v1_current", "v2_pinned_before_delete",
                       "v2_position_delete", "v2_evolved_schema_and_partition", "v2_equality_delete",
                       "day_and_month_range_after_delete", "v2_types_utc"}
@@ -262,6 +282,50 @@ def create():
         assert case["live_files"], case["name"]
 
     (root / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
+
+
+def write_raw_types(name, version, append):
+    j = spark.sparkContext._jvm
+    iceberg = j.org.apache.iceberg
+    props = j.java.util.HashMap()
+    props.put("uri", f"jdbc:sqlite:{root / 'catalog.db'}")
+    props.put("warehouse", (root / "warehouse").as_uri())
+    props.put("jdbc.schema-version", "V1")
+    catalog = iceberg.jdbc.JdbcCatalog()
+    catalog.setConf(spark.sparkContext._jsc.hadoopConfiguration())
+    catalog.initialize("fixture", props)
+    try:
+        ident = iceberg.catalog.TableIdentifier.parse("checks." + name)
+        t = iceberg.types.Types
+        if append:
+            tbl = catalog.loadTable(ident)
+        else:
+            fields = j.java.util.ArrayList()
+            fields.add(t.NestedField.required(1,"id",t.IntegerType.get()))
+            fields.add(t.NestedField.optional(2,"uid",t.UUIDType.get()))
+            fields.add(t.NestedField.optional(3,"b4",t.FixedType.ofLength(4)))
+            fields.add(t.NestedField.optional(4,"b8",t.FixedType.ofLength(8)))
+            properties = j.java.util.HashMap()
+            properties.put("format-version", str(version))
+            tbl = catalog.createTable(ident,iceberg.Schema(fields),iceberg.PartitionSpec.unpartitioned(),properties)
+        file = tbl.io().newOutputFile(tbl.location() + ("/data/append.parquet" if append else "/data/base.parquet"))
+        writer = iceberg.data.GenericAppenderFactory(tbl.schema(),tbl.spec()).newDataWriter(
+            iceberg.encryption.EncryptedFiles.plainAsEncryptedOutput(file),iceberg.FileFormat.PARQUET,None)
+        values = [(3,"00000000-0000-0000-0000-000000000000","ffffffff","0000000000000000")] if append else [
+            (1,"550e8400-e29b-41d4-a716-446655440000","0000ff20","0001020304feff00"),(2,None,None,None)]
+        try:
+            for id_,uid,b4,b8 in values:
+                row=iceberg.data.GenericRecord.create(tbl.schema())
+                row.setField("id",id_)
+                row.setField("uid",j.java.util.UUID.fromString(uid) if uid else None)
+                row.setField("b4",bytearray.fromhex(b4) if b4 else None)
+                row.setField("b8",bytearray.fromhex(b8) if b8 else None)
+                writer.write(row)
+        finally:
+            writer.close()
+        tbl.newAppend().appendFile(writer.toDataFile()).commit()
+    finally:
+        catalog.close()
 
 
 def write_equality_delete():

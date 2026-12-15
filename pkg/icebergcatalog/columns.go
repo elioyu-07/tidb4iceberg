@@ -21,6 +21,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
@@ -59,26 +60,15 @@ func tableInfo(tbl *table.Table, schema *iceberg.Schema) (*model.TableInfo, erro
 			return nil, fmt.Errorf("invalid or ambiguous Iceberg column name %q", name.O)
 		}
 		seen[name.L] = struct{}{}
-		var tp *types.FieldType
-		var nested string
-		switch field.Type.(type) {
-		case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType:
-			// Keep the column in the schema so explicit references and stars
-			// cannot silently change meaning. Validate reads after name resolution.
-			nested = field.Type.Type()
-			tp = types.NewFieldType(mysql.TypeLongBlob)
-		default:
-			var err error
-			tp, err = fieldType(field.Type)
-			if err != nil {
-				return nil, err
-			}
+		tp, err := fieldType(field.Type)
+		if err != nil {
+			return nil, err
 		}
 		if field.Required {
 			tp.AddFlag(mysql.NotNullFlag)
 		}
 		info.Columns = append(info.Columns, &model.ColumnInfo{
-			ID: int64(field.ID), Name: name, Offset: offset, State: model.StatePublic, FieldType: *tp, Comment: field.Doc, IcebergNestedType: nested,
+			ID: int64(field.ID), Name: name, Offset: offset, State: model.StatePublic, FieldType: *tp, Comment: field.Doc,
 		})
 	}
 	return info, nil
@@ -114,6 +104,24 @@ func fieldType(iceType iceberg.Type) (*types.FieldType, error) {
 		return types.NewFieldTypeWithCollation(mysql.TypeLongBlob, mysql.DefaultCollationName, mysql.MaxLongBlobWidth), nil
 	case iceberg.BinaryType:
 		return types.NewFieldType(mysql.TypeLongBlob), nil
+	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType:
+		return types.NewFieldTypeWithCollation(mysql.TypeJSON, charset.CollationBin, mysql.MaxLongBlobWidth), nil
+	case iceberg.UUIDType:
+		return types.NewFieldTypeWithCollation(mysql.TypeVarchar, mysql.DefaultCollationName, 36), nil
+	case iceberg.FixedType:
+		// Preserve the bytes rather than padding a value with SQL BINARY
+		// semantics. Very wide FIXED fields use the binary BLOB wire type.
+		length := tp.Len()
+		if length <= 0 || uint64(length) > mysql.MaxLongBlobWidth {
+			return nil, fmt.Errorf("unsupported Iceberg fixed length %d", length)
+		}
+		t := byte(mysql.TypeVarchar)
+		if length > mysql.MaxFieldVarCharLength {
+			t = mysql.TypeLongBlob
+		}
+		ft := types.NewFieldTypeWithCollation(t, charset.CollationBin, length)
+		ft.AddFlag(mysql.BinaryFlag)
+		return ft, nil
 	case iceberg.DecimalType:
 		if tp.Scale() > mysql.MaxDecimalScale {
 			return nil, fmt.Errorf("unsupported Iceberg decimal scale %d", tp.Scale())

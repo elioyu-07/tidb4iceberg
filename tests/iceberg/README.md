@@ -15,15 +15,23 @@ TILAKE_ICEBERG_FIXTURE_DIR="$fixture_dir" go test -tags=intest -count=1 -v \
 
 Iceberg prepared statements resolve Catalog metadata at each execution and bypass the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
 
-## Tables with nested columns
+## UUID, fixed bytes, and nested values
 
-Mapped and registered Iceberg v1/v2 tables can contain structs, lists, and
-maps. Queries can read supported scalar columns on those tables, including
-from retained historical snapshots. `SHOW COLUMNS` lists the nested columns
-with their Iceberg type marked unsupported. A query that needs a nested column,
-including `SELECT *`, returns an error rather than silently omitting it or
-returning NULL. This does not add native nested values to TiDB. A table with
-no readable scalar column is outside this feature's scope.
+Iceberg UUID columns are exposed as canonical lower-case `VARCHAR(36)` strings.
+`fixed(L)` columns retain the exact bytes as `VARBINARY` (binary `LONGBLOB` for
+widths beyond the SQL `VARBINARY` limit). Neither adds a new TiDB native type.
+
+Iceberg structs, lists, and maps are exposed as TiDB JSON values. Use
+`JSON_EXTRACT` to access their contents (for example, `JSON_EXTRACT(address,
+'$.city')`, `JSON_EXTRACT(items, '$[0]')`). A struct is an object and a list
+is an ordered array. A map is an array of `{"key": ..., "value": ...}` entries,
+so an integer key is not silently rewritten to a string. Map entry order is not
+part of the SQL contract. Top-level NULL is SQL NULL; nested NULLs are JSON null;
+empty objects and arrays stay empty. Nested decimals and time/date values are
+strings, UUIDs are canonical strings, and binary fields are base64 strings.
+Non-finite nested floats cannot be represented as JSON and produce an error.
+These mappings support reading and JSON operations, not native Spark nested
+SQL semantics or writes. Existing scalar mappings are unchanged.
 
 ## Metadata COUNT(*)
 
