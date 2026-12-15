@@ -32,6 +32,7 @@ type TableNameW struct {
 	// ExternalPrivilegeKey identifies an Iceberg table for SELECT checks.
 	ExternalPrivilegeKey string
 	IcebergScan          any
+	IcebergMetadata      any // Pinned source for SHOW ICEBERG metadata.
 	Snapshots            []Snapshot
 }
 
@@ -114,7 +115,7 @@ func (c *Context) UsesIcebergSnapshots() bool {
 		return false
 	}
 	for _, table := range c.tableNames {
-		if table.IcebergScan != nil || table.Snapshots != nil {
+		if table.IcebergScan != nil || table.IcebergMetadata != nil || table.Snapshots != nil {
 			return true
 		}
 	}

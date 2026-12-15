@@ -59,6 +59,7 @@ func TestIcebergSparkParity(t *testing.T) {
 		SplitCount        bool   `json:"split_count"`
 		TimeZone          string `json:"time_zone"`
 		Rows              [][]*string
+		LiveFiles         []sparkIcebergFile `json:"live_files"`
 	}
 	require.NoError(t, json.Unmarshal(data, &cases))
 	require.NotEmpty(t, cases)
@@ -160,6 +161,24 @@ func TestIcebergSparkParity(t *testing.T) {
 			// Resolve every retained version using the same registration and latest metadata.
 			query = fmt.Sprintf("select %s from test.%s for version as of %d%s", projection, history[tc.Table], tc.Snapshot, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
+			if len(tc.LiveFiles) > 0 {
+				checkIcebergMetadataParity(t, tk, alias, "test."+history[tc.Table], tc.Snapshot, tc.LiveFiles)
+			}
+			if tc.Name == "v2_position_delete" {
+				// A manifest inventory must also work if its listed data and delete
+				// objects cannot be opened. Restore the Spark fixture for other cases.
+				func() {
+					for _, f := range tc.LiveFiles {
+						u, err := url.Parse(f.Path)
+						require.NoError(t, err)
+						require.Equal(t, "file", u.Scheme)
+						missing := u.Path + ".metadata-only-test"
+						require.NoError(t, os.Rename(u.Path, missing))
+						defer func() { require.NoError(t, os.Rename(missing, u.Path)) }()
+					}
+					checkIcebergMetadataParity(t, tk, alias, "test."+history[tc.Table], tc.Snapshot, tc.LiveFiles)
+				}()
+			}
 			if tc.MetadataCount != nil {
 				plan := tk.MustQuery("explain analyze " + query).String()
 				require.Contains(t, plan, fmt.Sprintf("snapshot:%d", tc.Snapshot))
@@ -217,4 +236,84 @@ func TestIcebergSparkParity(t *testing.T) {
 		tk.MustQuery("execute new_column").Check(testkit.Rows("red"))
 		tk.MustExec("deallocate prepare new_column")
 	})
+}
+
+// Spark's per-snapshot files table reports physical file counts, including
+// positional and equality delete files (not deleted manifest entries).
+type sparkIcebergFile struct {
+	Content    int
+	SpecID     int `json:"spec_id"`
+	Path       string
+	FileFormat string `json:"file_format"`
+	Records    int64
+	Size       int64
+}
+
+func checkIcebergMetadataParity(t *testing.T, tk *testkit.TestKit, current, history string, version int64, expected []sparkIcebergFile) {
+	t.Helper()
+	content := []string{"Data", "Positional_Deletes", "Equality_Deletes"}
+	check := func(target string) {
+		files := tk.MustQuery("show iceberg files from " + target).Rows()
+		wantFiles := make([][]any, 0, len(expected))
+		for _, f := range expected {
+			wantFiles = append(wantFiles, []any{
+				strconv.FormatInt(version, 10), strconv.Itoa(f.SpecID), content[f.Content], f.Path,
+				f.FileFormat, strconv.FormatInt(f.Records, 10), strconv.FormatInt(f.Size, 10),
+			})
+		}
+		type counts struct{ data, pos, eq, records, bytes int64 }
+		type key struct{ spec, partition string }
+		groups := make(map[key]counts)
+		var actual [][]any
+		for _, row := range files {
+			actual = append(actual, append(append([]any{}, row[0:2]...), row[3:]...))
+			k := key{row[1].(string), row[2].(string)}
+			var partition map[string]any
+			require.NoError(t, json.Unmarshal([]byte(k.partition), &partition))
+			c := groups[k]
+			switch row[3] {
+			case content[0]:
+				c.data++
+				records, err := strconv.ParseInt(row[6].(string), 10, 64)
+				require.NoError(t, err)
+				size, err := strconv.ParseInt(row[7].(string), 10, 64)
+				require.NoError(t, err)
+				c.records += records
+				c.bytes += size
+			case content[1]:
+				c.pos++
+			case content[2]:
+				c.eq++
+			}
+			groups[k] = c
+		}
+		require.ElementsMatch(t, wantFiles, actual)
+		if strings.Contains(current, "day_and_month") {
+			distinct := make(map[string]bool)
+			for k := range groups {
+				distinct[k.spec] = true
+			}
+			require.Greater(t, len(distinct), 1, "partition evolution keeps old and new specs distinct")
+			var hasDay, hasMonth, hasNull bool
+			for k := range groups {
+				hasDay = hasDay || strings.Contains(k.partition, `:"2026-12-08"`)
+				hasMonth = hasMonth || strings.Contains(k.partition, `:"2026-12"`)
+				hasNull = hasNull || strings.Contains(k.partition, `:null`)
+			}
+			require.True(t, hasDay && hasMonth && hasNull, "human-readable transformed dates and NULL partitions: %v", groups)
+		}
+		if strings.Contains(current, "v2_position_delete") {
+			require.Contains(t, groups, key{"0", `{"category":"red"}`})
+			require.Positive(t, groups[key{"0", `{"category":"red"}`}].pos)
+		}
+		wantPartitions := make([][]any, 0, len(groups))
+		for k, c := range groups {
+			wantPartitions = append(wantPartitions, []any{strconv.FormatInt(version, 10), k.spec, k.partition,
+				strconv.FormatInt(c.data, 10), strconv.FormatInt(c.pos, 10), strconv.FormatInt(c.eq, 10),
+				strconv.FormatInt(c.records, 10), strconv.FormatInt(c.bytes, 10)})
+		}
+		require.ElementsMatch(t, wantPartitions, tk.MustQuery("show iceberg partitions from "+target).Rows())
+	}
+	check(current)
+	check(fmt.Sprintf("%s for version as of %d", history, version))
 }

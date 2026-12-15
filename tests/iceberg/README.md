@@ -162,6 +162,35 @@ SELECT * FROM sales.orders_ext FOR VERSION AS OF 2772380552246127692;
 
 Both statements require SELECT on the external table. The list contains retained versions ordered by commit time, newest first. The columns are `version`, `committed_at` (UTC with millisecond precision), `operation`, and `is_current` (1 for the current snapshot). Copy the positive decimal `version` into the query with or without quotes. Historical reads use the snapshot's rows and its recorded schema. Older snapshots without a schema ID use the current table schema. An unknown or expired version returns an error. The clause applies to one table reference, and the usual Iceberg autocommit SELECT requirements still apply.
 
+## Inspect a snapshot's partitions and files
+
+Use the snapshot ID shown in `EXPLAIN` to check which files were present in
+that table version, without opening any data or row-delete file:
+
+```sql
+SHOW ICEBERG PARTITIONS FROM sales.orders_ext FOR VERSION AS OF 2772380552246127692;
+SHOW ICEBERG FILES FROM sales.orders_ext FOR VERSION AS OF 2772380552246127692;
+```
+
+Omit `FOR VERSION AS OF` to inspect the current committed snapshot. Both
+commands require the same SELECT access as reading the table and use the
+configured data root. An unavailable snapshot ID returns an error, not the
+latest version. An empty table returns no rows.
+
+- `PARTITIONS` groups live entries by partition spec ID and partition values.
+  It reports data, position-delete, and equality-delete file counts, plus data
+  file records and bytes. `partition` is a JSON object of human-readable
+  transform values, with `null` for null partition values and `{}` for an
+  unpartitioned file. Old and new partition specs stay separate.
+- `FILES` lists the live data and delete entries with content type, path,
+  file format, physical record count and bytes. File counts and record counts are
+  physical metadata: a delete entry isn't a proof that a particular row was
+  deleted, and `data_records` is not a post-delete SQL row count.
+
+Only Iceberg v1/v2 metadata is supported. Each request has a 30-second manifest
+read deadline and limits of 10,000 manifests and 100,000 live files. When a
+limit is exceeded it returns an error rather than a partial inventory.
+
 ## End-to-end read-only smoke test
 
 Use the Spark fixture generated above, Python 3, OpenSSL, a MySQL-compatible command-line client, and compatible TiDB, PD, and TiKV binaries. Put `tidb-server` built from this checkout, `pd-server`, and `tikv-server` in one directory.

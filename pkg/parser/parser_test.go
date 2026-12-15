@@ -7315,6 +7315,10 @@ func TestAsOfClause(t *testing.T) {
 
 func TestExternalTableVersions(t *testing.T) {
 	RunTest(t, []testCase{
+		{"show iceberg partitions from sales.orders_ext", true, "SHOW ICEBERG PARTITIONS FROM `sales`.`orders_ext`"},
+		{"show /* metadata */ iceberg files from sales.orders_ext for version as of '123'", true, "SHOW ICEBERG FILES FROM `sales`.`orders_ext` FOR VERSION AS OF '123'"},
+		{"show iceberg files from sales.orders_ext for version as of null", false, ""},
+		{"select files, iceberg from partitions", true, "SELECT `files`,`iceberg` FROM `partitions`"},
 		{"show snapshots from sales.orders_ext", true, "SHOW SNAPSHOTS FROM `sales`.`orders_ext`"},
 		{"select * from sales.orders_ext for version as of 2772380552246127692", true, "SELECT * FROM `sales`.`orders_ext` FOR VERSION AS OF 2772380552246127692"},
 		{"select v.id from orders for /* version */ version as of '20261214012301' v", true, "SELECT `v`.`id` FROM `orders` FOR VERSION AS OF '20261214012301' AS `v`"},
