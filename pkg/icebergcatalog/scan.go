@@ -85,17 +85,34 @@ type ScanSource struct {
 	snapshotID   int64
 }
 
-// AtVersion selects a snapshot from the same Catalog response as the live scan.
-func (s ScanSource) AtVersion(version string) (*ScanSource, error) {
+// AtVersion pins a snapshot ID or a quoted tag from the statement's Catalog response.
+func (s ScanSource) AtVersion(version string, quoted bool) (*ScanSource, error) {
 	id, err := strconv.ParseInt(version, 10, 64)
-	if err != nil || id <= 0 {
-		return nil, errors.New("Iceberg version must be a positive 64-bit snapshot ID")
+	// Preserve numeric strings as IDs, including the error for overflow.
+	if err == nil || !quoted || errors.Is(err, strconv.ErrRange) {
+		if err != nil || id <= 0 {
+			return nil, errors.New("Iceberg version must be a positive 64-bit snapshot ID")
+		}
+		if s.Table.SnapshotByID(id) == nil {
+			return nil, fmt.Errorf("Iceberg snapshot %d does not exist", id)
+		}
+		s.snapshotID = id
+		return &s, nil
 	}
-	if s.Table.SnapshotByID(id) == nil {
-		return nil, fmt.Errorf("Iceberg snapshot %d does not exist", id)
+	for name, ref := range s.Table.Metadata().Refs() {
+		if name != version {
+			continue
+		}
+		if ref.SnapshotRefType != table.TagRef {
+			return nil, fmt.Errorf("Iceberg reference %q is not a tag", version)
+		}
+		if s.Table.SnapshotByID(ref.SnapshotID) == nil {
+			return nil, fmt.Errorf("Iceberg tag %q refers to an unavailable snapshot", version)
+		}
+		s.snapshotID = ref.SnapshotID
+		return &s, nil
 	}
-	s.snapshotID = id
-	return &s, nil
+	return nil, fmt.Errorf("Iceberg tag %q does not exist", version)
 }
 
 // Snapshot returns the version pinned for this scan, or nil for an empty table.

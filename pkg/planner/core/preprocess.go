@@ -1849,7 +1849,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	}
 	if tn.Version != nil {
 		var err error
-		source, err = source.AtVersion(tn.Version.Value)
+		source, err = source.AtVersion(tn.Version.Value, tn.Version.Quoted)
 		if err != nil {
 			return err
 		}

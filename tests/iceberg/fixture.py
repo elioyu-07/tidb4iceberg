@@ -122,6 +122,7 @@ def create():
     spark.sql("INSERT INTO fixture.checks.v2_pos VALUES (1, 'red'), (2, 'red'), (3, 'blue'), (4, 'blue')")
     record("v2_pinned_before_delete", "v2_pos", ["id", "category"],
            [[1, "red"], [2, "red"], [3, "blue"], [4, "blue"]])
+    spark.sql("ALTER TABLE fixture.checks.v2_pos CREATE TAG nov_close")
     spark.sql("DELETE FROM fixture.checks.v2_pos WHERE id = 2")
     assert [r.content for r in spark.sql("SELECT DISTINCT content FROM fixture.checks.v2_pos.delete_files").collect()] == [1]
     record("v2_position_delete", "v2_pos", ["id", "category"], [[1, "red"], [3, "blue"], [4, "blue"]])
@@ -264,6 +265,11 @@ def create():
         record(f"{raw}_current",raw,["id","uid","hex(b4)","hex(b8)"],
                [[1,"550e8400-e29b-41d4-a716-446655440000","0000FF20","0001020304FEFF00"],
                 [2,None,None,None],[3,"00000000-0000-0000-0000-000000000000","FFFFFFFF","0000000000000000"]])
+
+    pinned = next(c for c in cases if c["name"] == "v2_pinned_before_delete")
+    tag_rows = spark.sql("SELECT id, category FROM fixture.checks.v2_pos VERSION AS OF 'nov_close'")
+    assert sorted(([str(r.id), r.category] for r in tag_rows.collect()), key=json.dumps) == pinned["rows"]
+    pinned["tag"] = "nov_close"
 
     metadata_cases = {"v1_pinned_before_append", "v1_current", "v2_pinned_before_delete",
                       "v2_position_delete", "v2_evolved_schema_and_partition", "v2_equality_delete",
