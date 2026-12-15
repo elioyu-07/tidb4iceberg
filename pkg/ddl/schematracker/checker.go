@@ -478,6 +478,11 @@ func (*Checker) AlterResourceGroup(_ sessionctx.Context, _ *ast.AlterResourceGro
 	return nil
 }
 
+// ChangeIcebergCatalog applies the catalog-only change to the real executor.
+func (d *Checker) ChangeIcebergCatalog(ctx context.Context, sctx sessionctx.Context, stmt *ast.IcebergCatalogStmt) error {
+	return d.realExecutor.ChangeIcebergCatalog(ctx, sctx, stmt)
+}
+
 // CreateSchemaWithInfo implements the DDL interface.
 func (d *Checker) CreateSchemaWithInfo(ctx sessionctx.Context, info *model.DBInfo, onExist ddl.OnExist) error {
 	err := d.realExecutor.CreateSchemaWithInfo(ctx, info, onExist)

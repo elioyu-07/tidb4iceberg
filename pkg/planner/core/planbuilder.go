@@ -3682,6 +3682,7 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			Column:                show.Column,
 			IndexName:             show.IndexName,
 			ResourceGroupName:     show.ResourceGroupName,
+			CatalogName:           show.CatalogName,
 			Flag:                  show.Flag,
 			User:                  show.User,
 			Roles:                 show.Roles,
@@ -3700,6 +3701,9 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 	buildPattern := true
 
 	switch show.Tp {
+	case ast.ShowCatalogs, ast.ShowCreateCatalog:
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or " + privilege.IcebergCatalogAdmin)
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{privilege.IcebergCatalogAdmin}, false, err)
 	case ast.ShowDatabases, ast.ShowVariables, ast.ShowTables, ast.ShowColumns, ast.ShowTableStatus, ast.ShowCollation, ast.ShowAffinity:
 		if (show.Tp == ast.ShowTables || show.Tp == ast.ShowTableStatus) && p.DBName == "" {
 			return nil, plannererrors.ErrNoDB
@@ -5767,6 +5771,9 @@ func (b *PlanBuilder) buildDDL(ctx context.Context, node ast.DDLNode) (base.Plan
 	case *ast.CreateResourceGroupStmt, *ast.DropResourceGroupStmt, *ast.AlterResourceGroupStmt:
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or RESOURCE_GROUP_ADMIN")
 		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESOURCE_GROUP_ADMIN"}, false, err)
+	case *ast.IcebergCatalogStmt:
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or " + privilege.IcebergCatalogAdmin)
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{privilege.IcebergCatalogAdmin}, false, err)
 	case *ast.OptimizeTableStmt:
 		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("OPTIMIZE TABLE is not supported")
 	}
@@ -6098,6 +6105,10 @@ func buildShowSchema(s *ast.ShowStmt, isView bool, isSequence bool) (schema *exp
 		names = []string{"Policy", "Create Policy"}
 	case ast.ShowCreateResourceGroup:
 		names = []string{"Resource_Group", "Create Resource Group"}
+	case ast.ShowCatalogs:
+		names = []string{"Catalog"}
+	case ast.ShowCreateCatalog:
+		names = []string{"Catalog", "Create Catalog"}
 	case ast.ShowCreateUser:
 		if s.User != nil {
 			names = []string{fmt.Sprintf("CREATE USER for %s", s.User)}

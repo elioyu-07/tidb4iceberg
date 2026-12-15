@@ -117,6 +117,7 @@ const (
 	ActionAlterTableAffinity                    ActionType = 78
 	ActionAlterTableSoftDeleteInfo              ActionType = 79 // reserve for soft-delete feature
 	ActionModifySchemaSoftDeleteAndActiveActive ActionType = 80 // reserve for soft-delete and active-active feature
+	ActionIcebergCatalog                        ActionType = 81
 )
 
 // ActionMap is the map of DDL ActionType to string.
@@ -186,6 +187,7 @@ var ActionMap = map[ActionType]string{
 	ActionCreateResourceGroup:                   "create resource group",
 	ActionAlterResourceGroup:                    "alter resource group",
 	ActionDropResourceGroup:                     "drop resource group",
+	ActionIcebergCatalog:                        "iceberg catalog",
 	ActionAlterTablePartitioning:                "alter table partition by",
 	ActionRemovePartitioning:                    "alter table remove partitioning",
 	ActionAddVectorIndex:                        "add vector index",

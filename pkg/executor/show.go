@@ -104,6 +104,7 @@ type ShowExec struct {
 	Column            *ast.ColumnName      // Used for `desc table column`.
 	IndexName         pmodel.CIStr         // Used for show table regions.
 	ResourceGroupName pmodel.CIStr         // Used for showing resource group
+	CatalogName       pmodel.CIStr         // Used for SHOW CREATE CATALOG
 	Flag              int                  // Some flag parsed from sql, such as FULL.
 	Roles             []*auth.RoleIdentity // Used for show grants.
 	User              *auth.UserIdentity   // Used by show grants, show create user.
@@ -192,6 +193,8 @@ func (e *ShowExec) fetchAll(ctx context.Context) error {
 		return e.fetchShowClusterConfigs()
 	case ast.ShowSnapshots:
 		return e.fetchShowSnapshots()
+	case ast.ShowCatalogs, ast.ShowCreateCatalog:
+		return e.fetchShowIcebergCatalogs()
 	case ast.ShowCreateTable:
 		return e.fetchShowCreateTable()
 	case ast.ShowCreateSequence:
@@ -443,7 +446,7 @@ func moveInfoSchemaToFront(dbs []string) {
 
 func (e *ShowExec) fetchShowDatabases() error {
 	dbs := infoschema.AllSchemaNames(e.is)
-	for _, alias := range config.GetGlobalConfig().Iceberg.SchemaAliases() {
+	for _, alias := range icebergcatalog.SchemaAliases(e.is) {
 		if !e.is.SchemaExists(pmodel.NewCIStr(alias)) {
 			dbs = append(dbs, alias)
 		}
@@ -462,18 +465,69 @@ func (e *ShowExec) fetchShowDatabases() error {
 	// let information_schema be the first database
 	moveInfoSchemaToFront(dbs)
 	for _, d := range dbs {
-		if checker != nil && !checker.DBIsVisible(e.Ctx().GetSessionVars().ActiveRoles, d) {
-			continue
-		} else if fieldFilter != "" && strings.ToLower(d) != fieldFilter {
+		if fieldFilter != "" && strings.ToLower(d) != fieldFilter {
 			continue
 		} else if fieldPatternsLike != nil && !fieldPatternsLike.DoMatch(strings.ToLower(d)) {
 			continue
+		}
+		if checker != nil {
+			cfg, _ := icebergcatalog.Mapping(e.is, pmodel.NewCIStr(d))
+			if !icebergcatalog.DBIsVisible(checker, e.Ctx().GetSessionVars().ActiveRoles, cfg, d) {
+				continue
+			}
 		}
 		e.appendRow([]any{
 			d,
 		})
 	}
 	return nil
+}
+
+func (e *ShowExec) fetchShowIcebergCatalogs() error {
+	catalogs := e.is.IcebergCatalogs()
+	if e.Tp == ast.ShowCatalogs {
+		var names []string
+		for _, catalog := range catalogs {
+			names = append(names, catalog.Name.O)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			e.appendRow([]any{name})
+		}
+		return nil
+	}
+	for _, catalog := range catalogs {
+		if catalog.Name.L != e.CatalogName.L {
+			continue
+		}
+		options := []ast.IcebergTableOption{
+			{Name: "URI", Value: catalog.URI},
+			{Name: "DATA_ROOT", Value: catalog.DataRoot},
+		}
+		if catalog.Warehouse != "" {
+			options = append(options, ast.IcebergTableOption{Name: "WAREHOUSE", Value: catalog.Warehouse})
+		}
+		if catalog.AuthProfile != "" {
+			options = append(options, ast.IcebergTableOption{Name: "AUTH_PROFILE", Value: catalog.AuthProfile})
+		}
+		var sql strings.Builder
+		restore := parserformat.NewRestoreCtx(parserformat.DefaultRestoreFlags, &sql)
+		create := &ast.IcebergCatalogStmt{Action: ast.CreateIcebergCatalog, Name: catalog.Name, Options: options}
+		if err := create.Restore(restore); err != nil {
+			return err
+		}
+		for _, mapping := range catalog.Mappings {
+			sql.WriteString(";\n")
+			add := &ast.IcebergCatalogStmt{Action: ast.AddIcebergMapping, Name: catalog.Name,
+				Alias: mapping.Schema, Namespace: mapping.Namespace}
+			if err := add.Restore(restore); err != nil {
+				return err
+			}
+		}
+		e.appendRow([]any{catalog.Name.O, sql.String()})
+		return nil
+	}
+	return fmt.Errorf("Iceberg Catalog %q does not exist", e.CatalogName.O)
 }
 
 func (e *ShowExec) fetchShowProcessList() error {

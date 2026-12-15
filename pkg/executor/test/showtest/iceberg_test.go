@@ -197,6 +197,68 @@ func TestIcebergNamedCatalogSQL(t *testing.T) {
 	reader.MustGetErrCode("describe orders", mysql.ErrTableaccessDenied)
 }
 
+func TestIcebergSQLManagedCatalog(t *testing.T) {
+	defer config.RestoreFunc()()
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_REGION", "us-east-1")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/sales":
+			fmt.Fprint(w, `{"namespace":["sales"],"properties":{}}`)
+		case "/v1/namespaces/sales/tables":
+			fmt.Fprint(w, `{"identifiers":[{"namespace":["sales"],"name":"Orders"}]}`)
+		case "/v1/namespaces/sales/tables/Orders":
+			writeIcebergMetadata(w, "6bf87366-c6e5-4bb8-aeb4-f72bb004a6f9")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	originalTransport := http.DefaultTransport
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	http.DefaultTransport = transport
+	defer func() {
+		http.DefaultTransport = originalTransport
+		transport.CloseIdleConnections()
+	}()
+
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	admin.MustExec("create user catalog_admin, catalog_reader")
+	admin.MustExec("grant ICEBERG_CATALOG_ADMIN on *.* to catalog_admin")
+	operator := testkit.NewTestKit(t, store)
+	require.NoError(t, operator.Session().Auth(&auth.UserIdentity{Username: "catalog_admin", Hostname: "%"}, nil, nil, nil))
+	operator.MustExec(fmt.Sprintf("create catalog sql_lake using iceberg options (uri='%s', data_root='s3://test')", server.URL))
+	operator.MustQuery("show catalogs").Check(testkit.Rows("sql_lake"))
+	operator.MustContainErrMsg("alter catalog sql_lake add mapping bad_lake to namespace ('missing')", "check namespace failed")
+	operator.MustExec("alter catalog sql_lake add mapping lake_sales to namespace ('sales')")
+	require.Contains(t, operator.MustQuery("show create catalog sql_lake").String(), "ADD MAPPING `lake_sales`")
+	admin.MustContainErrMsg("create database lake_sales", "read-only")
+	admin.MustContainErrMsg("drop database lake_sales", "read-only")
+	admin.MustExec("grant select on lake_sales.orders to catalog_reader")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "catalog_reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustQuery("show databases where `Database` = 'lake_sales'").Check(testkit.Rows("lake_sales"))
+	reader.MustExec("use lake_sales")
+	reader.MustQuery("show tables").Check(testkit.Rows("Orders"))
+	reader.MustQuery("select * from orders").Check(testkit.Rows())
+	reader.MustContainErrMsg("show catalogs", "ICEBERG_CATALOG_ADMIN")
+	reader.MustContainErrMsg("drop catalog sql_lake", "ICEBERG_CATALOG_ADMIN")
+
+	operator.MustExec("alter catalog sql_lake drop mapping lake_sales")
+	operator.MustExec("alter catalog sql_lake add mapping lake_sales to namespace ('sales')")
+	reader.MustQuery("show databases where `Database` = 'lake_sales'").Check(testkit.Rows())
+	reader.MustGetErrCode("use lake_sales", mysql.ErrDBaccessDenied)
+	reader.MustGetErrCode("select * from orders", mysql.ErrTableaccessDenied)
+	operator.MustExec("drop catalog sql_lake")
+	operator.MustQuery("show catalogs").Check(testkit.Rows())
+	admin.MustExec("create database lake_sales")
+}
+
 func writeIcebergMetadata(w http.ResponseWriter, uuid string) {
 	fmt.Fprintf(w, `{"metadata-location":"s3://test/metadata/00000.json","metadata":{
 		"format-version":2,"table-uuid":%q,"location":"s3://test",

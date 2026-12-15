@@ -866,7 +866,7 @@ func (p *preprocessor) checkAlterDatabaseGrammar(stmt *ast.AlterDatabaseStmt) {
 	if stmt.AlterDefaultDatabase {
 		name = pmodel.NewCIStr(p.sctx.GetSessionVars().CurrentDB)
 	}
-	if cfg := config.GetGlobalConfig().Iceberg; cfg.Matches(name.L) && !p.ensureInfoSchema().SchemaExists(name) {
+	if _, mapped := icebergcatalog.Mapping(p.ensureInfoSchema(), name); mapped {
 		p.err = icebergcatalog.ErrReadOnly
 		return
 	}
@@ -877,7 +877,7 @@ func (p *preprocessor) checkAlterDatabaseGrammar(stmt *ast.AlterDatabaseStmt) {
 }
 
 func (p *preprocessor) checkDropDatabaseGrammar(stmt *ast.DropDatabaseStmt) {
-	if cfg := config.GetGlobalConfig().Iceberg; cfg.Matches(stmt.Name.L) && !p.ensureInfoSchema().SchemaExists(stmt.Name) {
+	if _, mapped := icebergcatalog.Mapping(p.ensureInfoSchema(), stmt.Name); mapped {
 		p.err = icebergcatalog.ErrReadOnly
 		return
 	}
@@ -1675,7 +1675,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 	if create, ok := p.root.(*ast.CreateTableStmt); ok && create.Table == tn && len(create.IcebergOptions) > 0 {
 		return
 	}
-	if cfg, mapped := config.GetGlobalConfig().Iceberg.LookupSchema(tn.Schema.L); mapped && !p.ensureInfoSchema().SchemaExists(tn.Schema) {
+	if cfg, mapped := icebergcatalog.Mapping(p.ensureInfoSchema(), tn.Schema); mapped {
 		if create, ok := p.root.(*ast.CreateTableStmt); ok && create.Table == tn &&
 			cfg.AllowCreateTable && create.TemporaryKeyword == ast.TemporaryNone {
 			return

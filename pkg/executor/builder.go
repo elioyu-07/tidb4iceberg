@@ -894,6 +894,7 @@ func (b *executorBuilder) buildShow(v *plannercore.PhysicalShow) exec.Executor {
 		Column:                v.Column,
 		IndexName:             v.IndexName,
 		ResourceGroupName:     pmodel.NewCIStr(v.ResourceGroupName),
+		CatalogName:           pmodel.NewCIStr(v.CatalogName),
 		Flag:                  v.Flag,
 		Roles:                 v.Roles,
 		User:                  v.User,

@@ -34,6 +34,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	metamodel "github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/privilege"
 )
@@ -41,10 +43,83 @@ import (
 // ErrReadOnly is returned for statements that cannot operate on a mapped schema.
 var ErrReadOnly = errors.New("the Iceberg schema is read-only")
 
-// Mapping returns an active mapping only when a native schema does not own the name.
+// Mapping resolves a SQL-managed or configured namespace for the schema snapshot.
 func Mapping(is infoschema.InfoSchema, name model.CIStr) (config.IcebergCatalog, bool) {
+	if is.SchemaExists(name) {
+		return config.IcebergCatalog{}, false
+	}
+	for _, catalog := range is.IcebergCatalogs() {
+		for _, mapping := range catalog.Mappings {
+			if mapping.Schema.L == name.L {
+				return managedConfig(catalog, &mapping), true
+			}
+		}
+	}
 	cfg, mapped := config.GetGlobalConfig().Iceberg.LookupSchema(name.L)
-	return cfg, mapped && !is.SchemaExists(name)
+	return cfg, mapped
+}
+
+// SchemaAliases lists configured and SQL-managed external database names.
+func SchemaAliases(is infoschema.InfoSchema) []string {
+	aliases := config.GetGlobalConfig().Iceberg.SchemaAliases()
+	seen := make(map[string]struct{}, len(aliases))
+	for _, alias := range aliases {
+		seen[strings.ToLower(alias)] = struct{}{}
+	}
+	for _, catalog := range is.IcebergCatalogs() {
+		for _, mapping := range catalog.Mappings {
+			if _, exists := seen[mapping.Schema.L]; !exists {
+				aliases = append(aliases, mapping.Schema.O)
+			}
+		}
+	}
+	return aliases
+}
+
+// DBIsVisible uses a SQL mapping's identity for table grants on its database.
+func DBIsVisible(checker privilege.Manager, roles []*auth.RoleIdentity, cfg config.IcebergCatalog, db string) bool {
+	if cfg.MappingID != 0 {
+		return checker.IcebergDBIsVisible(roles, db, cfg.MappingID)
+	}
+	return checker.DBIsVisible(roles, db)
+}
+
+func managedConfig(catalog *metamodel.IcebergCatalogInfo, mapping *metamodel.IcebergNamespace) config.IcebergCatalog {
+	cfg := config.IcebergCatalog{
+		Schema: catalog.Name.O, CatalogName: catalog.Name.O, URI: catalog.URI, Warehouse: catalog.Warehouse,
+		DataRoot: catalog.DataRoot, AuthProfile: catalog.AuthProfile,
+	}
+	if mapping != nil {
+		cfg.Schema = mapping.Schema.O
+		cfg.Namespace = mapping.Namespace
+		cfg.MappingID = mapping.ID
+	}
+	return cfg
+}
+
+// ValidateManagedCatalog checks a candidate connection and the mapped namespaces
+// before publishing its SQL DDL revision.
+func ValidateManagedCatalog(ctx context.Context, info *metamodel.IcebergCatalogInfo) error {
+	cfg := managedConfig(info, nil)
+	if err := cfg.ValidateManagedCatalog(); err != nil {
+		return err
+	}
+	for i := range info.Mappings {
+		if err := managedConfig(info, &info.Mappings[i]).ValidateManagedCatalog(); err != nil {
+			return err
+		}
+	}
+	ctx, catalog, closeCatalog, err := Open(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer closeCatalog()
+	for _, mapping := range info.Mappings {
+		if _, err := catalog.rest.LoadNamespaceProperties(ctx, mapping.Namespace); err != nil {
+			return catalogError(ctx, "check namespace")
+		}
+	}
+	return nil
 }
 
 // Catalog resolves names within the configured namespace.
@@ -56,6 +131,13 @@ type Catalog struct {
 // Open connects to the configured Catalog and bounds the metadata operation.
 func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Catalog, func(), error) {
 	var token string
+	if cfg.AuthProfile != "" {
+		file, err := config.GetGlobalConfig().Iceberg.ManagedCatalogTokenFile(cfg.AuthProfile, cfg.URI)
+		if err != nil {
+			return ctx, nil, nil, err
+		}
+		cfg.TokenFile = file
+	}
 	if cfg.CatalogName == "" {
 		token = os.Getenv("TIDB_ICEBERG_CATALOG_TOKEN")
 	} else if cfg.TokenFile != "" {
@@ -209,6 +291,11 @@ func (c *Catalog) PrivilegeKey(tbl *table.Table) string {
 	identity = append(identity, tbl.Metadata().TableUUID().String())
 	encoded, _ := json.Marshal(identity)
 	digest := sha256.Sum256(encoded)
+	encoding := base32.StdEncoding.WithPadding(base32.NoPadding)
+	if c.cfg.MappingID != 0 {
+		// Leave room for the binding prefix in mysql.tables_priv.Table_name.
+		return privilege.IcebergMappingGrantPrefix(c.cfg.MappingID) + encoding.EncodeToString(digest[:20])
+	}
 	// Native table checks reject keys in this reserved privilege namespace.
-	return privilege.IcebergTableGrantPrefix + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(digest[:])
+	return privilege.IcebergTableGrantPrefix + encoding.EncodeToString(digest[:])
 }

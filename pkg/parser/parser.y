@@ -355,6 +355,8 @@ import (
 	calibrate             "CALIBRATE"
 	capture               "CAPTURE"
 	cascaded              "CASCADED"
+	catalogKwd            "CATALOG"
+	catalogs              "CATALOGS"
 	causal                "CAUSAL"
 	chain                 "CHAIN"
 	charsetKwd            "CHARSET"
@@ -489,6 +491,7 @@ import (
 	location              "LOCATION"
 	locked                "LOCKED"
 	logs                  "LOGS"
+	mapping               "MAPPING"
 	master                "MASTER"
 	maxConnectionsPerHour "MAX_CONNECTIONS_PER_HOUR"
 	max_idxnum            "MAX_IDXNUM"
@@ -509,6 +512,7 @@ import (
 	modify                "MODIFY"
 	month                 "MONTH"
 	names                 "NAMES"
+	namespace             "NAMESPACE"
 	national              "NATIONAL"
 	ncharType             "NCHAR"
 	never                 "NEVER"
@@ -985,6 +989,7 @@ import (
 	CommitStmt                 "COMMIT statement"
 	CreateTableStmt            "CREATE TABLE statement"
 	CreateExternalTableStmt    "CREATE EXTERNAL TABLE statement"
+	IcebergCatalogStmt         "Iceberg Catalog DDL statement"
 	CreateViewStmt             "CREATE VIEW  statement"
 	CreateUserStmt             "CREATE User statement"
 	CreateRoleStmt             "CREATE Role statement"
@@ -4582,7 +4587,6 @@ CreateExternalTableStmt:
 		stmt.External = true
 		$$ = stmt
 	}
-
 |	"CREATE" "EXTERNAL" "TABLE" IfNotExists TableName "USING" Identifier Identifier '(' IcebergTableOptions ')'
 	{
 		if !strings.EqualFold($7, "ICEBERG") || !strings.EqualFold($8, "OPTIONS") {
@@ -4590,6 +4594,36 @@ CreateExternalTableStmt:
 			return 1
 		}
 		$$ = &ast.CreateTableStmt{Table: $5.(*ast.TableName), IfNotExists: $4.(bool), External: true, IcebergOptions: $10.([]ast.IcebergTableOption)}
+	}
+
+IcebergCatalogStmt:
+	"CREATE" "CATALOG" Identifier "USING" Identifier Identifier '(' IcebergTableOptions ')'
+	{
+		if !strings.EqualFold($5, "ICEBERG") || !strings.EqualFold($6, "OPTIONS") {
+			yylex.AppendError(yylex.Errorf("expected USING ICEBERG OPTIONS"))
+			return 1
+		}
+		$$ = &ast.IcebergCatalogStmt{Action: ast.CreateIcebergCatalog, Name: model.NewCIStr($3), Options: $8.([]ast.IcebergTableOption)}
+	}
+|	"ALTER" "CATALOG" Identifier "SET" Identifier '(' IcebergTableOptions ')'
+	{
+		if !strings.EqualFold($5, "OPTIONS") {
+			yylex.AppendError(yylex.Errorf("expected SET OPTIONS"))
+			return 1
+		}
+		$$ = &ast.IcebergCatalogStmt{Action: ast.AlterIcebergCatalog, Name: model.NewCIStr($3), Options: $7.([]ast.IcebergTableOption)}
+	}
+|	"ALTER" "CATALOG" Identifier "ADD" "MAPPING" Identifier "TO" "NAMESPACE" '(' StringList ')'
+	{
+		$$ = &ast.IcebergCatalogStmt{Action: ast.AddIcebergMapping, Name: model.NewCIStr($3), Alias: model.NewCIStr($6), Namespace: $10.([]string)}
+	}
+|	"ALTER" "CATALOG" Identifier "DROP" "MAPPING" Identifier
+	{
+		$$ = &ast.IcebergCatalogStmt{Action: ast.DropIcebergMapping, Name: model.NewCIStr($3), Alias: model.NewCIStr($6)}
+	}
+|	"DROP" "CATALOG" Identifier
+	{
+		$$ = &ast.IcebergCatalogStmt{Action: ast.DropIcebergCatalog, Name: model.NewCIStr($3)}
 	}
 
 IcebergTableOptions:
@@ -6851,6 +6885,10 @@ UnReservedKeyword:
 |	"BTREE"
 |	"BYTE"
 |	"CAPTURE"
+|	"CATALOG"
+|	"CATALOGS"
+|	"MAPPING"
+|	"NAMESPACE"
 |	"CAUSAL"
 |	"CLEANUP"
 |	"CLOSE"
@@ -11603,6 +11641,14 @@ ShowStmt:
 	{
 		$$ = &ast.ShowStmt{Tp: ast.ShowSnapshots, Table: $3.(*ast.TableName)}
 	}
+|	"SHOW" "CATALOGS"
+	{
+		$$ = &ast.ShowStmt{Tp: ast.ShowCatalogs}
+	}
+|	"SHOW" "CREATE" "CATALOG" Identifier
+	{
+		$$ = &ast.ShowStmt{Tp: ast.ShowCreateCatalog, CatalogName: $4}
+	}
 |	"SHOW" "CREATE" "TABLE" TableName
 	{
 		$$ = &ast.ShowStmt{
@@ -12388,6 +12434,7 @@ Statement:
 |	CreateIndexStmt
 |	CreateTableStmt
 |	CreateExternalTableStmt
+|	IcebergCatalogStmt
 |	CreateViewStmt
 |	CreateUserStmt
 |	CreateRoleStmt
@@ -13914,7 +13961,7 @@ ConnectionOptions:
 		for _, option := range $2.([]*ast.ResourceOption) {
 			switch option.Type {
 			case ast.MaxUserConnections:
-				// do nothing.
+			// do nothing.
 			default:
 				needWarning = true
 			}

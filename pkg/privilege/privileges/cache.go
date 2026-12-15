@@ -1674,6 +1674,10 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 
 // DBIsVisible checks whether the user can see the db.
 func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
+	return p.dbIsVisible(user, host, db, "")
+}
+
+func (p *MySQLPrivilege) dbIsVisible(user, host, db, grantPrefix string) bool {
 	if record := p.matchUser(user, host); record != nil {
 		if record.Privileges&globalDBVisible > 0 {
 			return true
@@ -1699,6 +1703,12 @@ func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
 		for _, record := range item.data {
 			if record.baseRecord.match(user, host) &&
 				strings.EqualFold(record.DB, db) {
+				if grantPrefix != "" {
+					if strings.HasPrefix(record.TableName, grantPrefix) && record.TablePriv&mysql.SelectPriv != 0 {
+						return true
+					}
+					continue
+				}
 				if record.TablePriv != 0 || record.ColumnPriv != 0 {
 					return true
 				}
@@ -1706,6 +1716,9 @@ func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
 		}
 	}
 
+	if grantPrefix != "" {
+		return false // SQL-managed Iceberg bindings only support table-level grants.
+	}
 	if item, exists := p.columnsPriv.Get(itemColumnsPriv{username: user}); exists {
 		for _, record := range item.data {
 			if record.baseRecord.match(user, host) &&

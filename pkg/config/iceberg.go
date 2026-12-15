@@ -36,11 +36,52 @@ type IcebergCatalog struct {
 	RegisteredCatalogURI       string `toml:"registered-catalog-uri" json:"registered-catalog-uri"`
 	RegisteredCatalogTokenFile string `toml:"registered-catalog-token-file" json:"registered-catalog-token-file"`
 
-	Catalogs map[string]IcebergNamedCatalog `toml:"catalogs" json:"catalogs"`
+	Catalogs     map[string]IcebergNamedCatalog       `toml:"catalogs" json:"catalogs"`
+	AuthProfiles map[string]IcebergCatalogAuthProfile `toml:"auth-profiles" json:"auth-profiles"`
 
 	// CatalogName and TokenFile are populated when resolving a named Catalog's namespace.
 	CatalogName string `toml:"-" json:"-"`
 	TokenFile   string `toml:"-" json:"-"`
+	AuthProfile string `toml:"-" json:"-"`
+	MappingID   int64  `toml:"-" json:"-"`
+}
+
+// IcebergCatalogAuthProfile binds a deployment-managed credential to one REST URL.
+type IcebergCatalogAuthProfile struct {
+	URI       string `toml:"uri" json:"uri"`
+	TokenFile string `toml:"token-file" json:"token-file"`
+}
+
+// ManagedCatalogTokenFile resolves a SQL catalog's authorized credential reference.
+func (c IcebergCatalog) ManagedCatalogTokenFile(name, uri string) (string, error) {
+	profile, ok := c.AuthProfiles[name]
+	if !ok {
+		return "", fmt.Errorf("unknown Iceberg Catalog auth profile %q", name)
+	}
+	configured, configErr := parseIcebergCatalogURI(profile.URI)
+	requested, requestErr := parseIcebergCatalogURI(uri)
+	if configErr != nil || requestErr != nil || configured.Scheme != "https" || requested.Scheme != "https" ||
+		!strings.EqualFold(configured.Host, requested.Host) ||
+		strings.TrimSuffix(configured.EscapedPath(), "/") != strings.TrimSuffix(requested.EscapedPath(), "/") {
+		return "", fmt.Errorf("Iceberg Catalog URI does not match its auth profile")
+	}
+	return profile.TokenFile, nil
+}
+
+// ValidateManagedCatalog checks the options accepted by SQL Catalog DDL.
+func (c IcebergCatalog) ValidateManagedCatalog() error {
+	u, err := parseIcebergCatalogURI(c.URI)
+	if err != nil || u.Scheme != "https" {
+		return fmt.Errorf("SQL Iceberg Catalogs require a valid HTTPS REST URI")
+	}
+	root, err := c.DataRootURL()
+	if err != nil || root.Scheme != "s3" {
+		return fmt.Errorf("SQL Iceberg Catalogs require a valid s3:// data-root")
+	}
+	if len(c.Namespace) != 0 {
+		return c.validMapping()
+	}
+	return nil
 }
 
 // IcebergNamedCatalog configures one connection shared by mapped namespaces.
@@ -115,6 +156,12 @@ func (c IcebergCatalog) Valid() error {
 		}
 	} else if c.RegisteredCatalogTokenFile != "" {
 		return fmt.Errorf("iceberg registered-catalog-token-file requires registered-catalog-uri")
+	}
+	for name, profile := range c.AuthProfiles {
+		u, err := parseIcebergCatalogURI(profile.URI)
+		if !ValidIcebergIdentifier(name) || err != nil || u.Scheme != "https" || profile.TokenFile == "" {
+			return fmt.Errorf("Iceberg Catalog auth profile %q requires an HTTPS REST URI and token file", name)
+		}
 	}
 	aliases := make(map[string]struct{})
 	if c.Schema != "" || c.URI != "" || len(c.Namespace) != 0 || c.Warehouse != "" || c.DataRoot != "" || c.AllowCreateTable {

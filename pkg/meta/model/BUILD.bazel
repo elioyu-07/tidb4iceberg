@@ -7,6 +7,7 @@ go_library(
         "column.go",
         "db.go",
         "flags.go",
+        "iceberg.go",
         "index.go",
         "job.go",
         "job_args.go",

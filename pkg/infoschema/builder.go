@@ -87,6 +87,8 @@ func (b *Builder) ApplyDiff(m meta.Reader, diff *model.SchemaDiff) ([]int64, err
 		return nil, applyCreateOrAlterResourceGroup(b, m, diff)
 	case model.ActionDropResourceGroup:
 		return applyDropResourceGroup(b, m, diff), nil
+	case model.ActionIcebergCatalog:
+		return nil, b.LoadIcebergCatalogs(m)
 	case model.ActionTruncateTablePartition, model.ActionTruncateTable:
 		return applyTruncateTableOrPartition(b, m, diff)
 	case model.ActionDropTable, model.ActionDropTablePartition:
@@ -983,6 +985,7 @@ func (b *Builder) InitWithOldInfoSchema(oldSchema InfoSchema) error {
 	b.infoSchema.ruleBundleMap = maps.Clone(oldIS.ruleBundleMap)
 	b.infoSchema.policyMap = oldIS.ClonePlacementPolicies()
 	b.infoSchema.resourceGroupMap = oldIS.CloneResourceGroups()
+	b.infoSchema.icebergCatalogs = oldIS.icebergCatalogs
 	b.infoSchema.temporaryTableIDs = maps.Clone(oldIS.temporaryTableIDs)
 	b.infoSchema.referredForeignKeyMap = maps.Clone(oldIS.referredForeignKeyMap)
 
@@ -1026,6 +1029,16 @@ func (b *Builder) sortAllTablesByID() {
 			return cmp.Compare(a.Meta().ID, b.Meta().ID)
 		})
 	}
+}
+
+// LoadIcebergCatalogs loads external catalog registrations in this schema snapshot.
+func (b *Builder) LoadIcebergCatalogs(reader meta.Reader) error {
+	catalogs, err := reader.ListIcebergCatalogs()
+	if err != nil {
+		return err
+	}
+	b.infoSchema.icebergCatalogs = catalogs
+	return nil
 }
 
 // InitWithDBInfos initializes an empty new InfoSchema with a slice of DBInfo, all placement rules, and schema version.

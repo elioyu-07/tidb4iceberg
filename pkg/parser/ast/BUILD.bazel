@@ -10,6 +10,7 @@ go_library(
         "expressions.go",
         "flag.go",
         "functions.go",
+        "iceberg.go",
         "misc.go",
         "procedure.go",
         "stats.go",

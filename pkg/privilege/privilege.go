@@ -16,6 +16,7 @@ package privilege
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -28,6 +29,14 @@ import (
 
 // IcebergTableGrantPrefix marks UUID-bound entries in mysql.tables_priv.
 const IcebergTableGrantPrefix = "\x00#:"
+
+// IcebergCatalogAdmin authorizes SQL-managed catalog configuration.
+const IcebergCatalogAdmin = "ICEBERG_CATALOG_ADMIN"
+
+// IcebergMappingGrantPrefix identifies the grants for one SQL namespace binding.
+func IcebergMappingGrantPrefix(mappingID int64) string {
+	return IcebergTableGrantPrefix + "m" + strconv.FormatInt(mappingID, 36) + ":"
+}
 
 type keyType int
 
@@ -108,6 +117,9 @@ type Manager interface {
 
 	// DBIsVisible returns true is the database is visible to current user.
 	DBIsVisible(activeRole []*auth.RoleIdentity, db string) bool
+
+	// IcebergDBIsVisible checks visibility using grants for the current binding.
+	IcebergDBIsVisible(activeRole []*auth.RoleIdentity, db string, mappingID int64) bool
 
 	// UserPrivilegesTable provide data for INFORMATION_SCHEMA.USER_PRIVILEGES table.
 	UserPrivilegesTable(activeRoles []*auth.RoleIdentity, user, host string) [][]types.Datum

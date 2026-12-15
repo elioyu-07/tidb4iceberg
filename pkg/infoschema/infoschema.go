@@ -87,6 +87,7 @@ type infoSchemaMisc struct {
 	// resourceGroupMap stores all resource groups.
 	resourceGroupMutex sync.RWMutex
 	resourceGroupMap   map[string]*model.ResourceGroupInfo
+	icebergCatalogs    []*model.IcebergCatalogInfo
 
 	// temporaryTables stores the temporary table ids
 	temporaryTableIDs map[int64]struct{}
@@ -96,6 +97,11 @@ type infoSchemaMisc struct {
 type SchemaAndTableName struct {
 	schema string
 	table  string
+}
+
+// IcebergCatalogs returns the SQL-managed catalogs in this schema revision.
+func (is *infoSchemaMisc) IcebergCatalogs() []*model.IcebergCatalogInfo {
+	return slices.Clone(is.icebergCatalogs)
 }
 
 // MockInfoSchema only serves for test.

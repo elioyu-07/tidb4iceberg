@@ -69,6 +69,7 @@ var dynamicPrivs = []string{
 	"RESTRICTED_REPLICA_WRITER_ADMIN", // Can write to the sever even when tidb_restriced_read_only is turned on.
 	"RESOURCE_GROUP_ADMIN",            // Create/Drop/Alter RESOURCE GROUP
 	"RESOURCE_GROUP_USER",             // Can change the resource group of current session.
+	privilege.IcebergCatalogAdmin,
 }
 var dynamicPrivLock sync.Mutex
 var defaultTokenLife = 15 * time.Minute
@@ -918,6 +919,15 @@ func checkCertSAN(priv *globalPrivRecord, cert *x509.Certificate, sans map[util.
 
 // DBIsVisible implements the Manager interface.
 func (p *UserPrivileges) DBIsVisible(activeRoles []*auth.RoleIdentity, db string) bool {
+	return p.dbIsVisible(activeRoles, db, "")
+}
+
+// IcebergDBIsVisible checks visibility using the current SQL binding's grants.
+func (p *UserPrivileges) IcebergDBIsVisible(activeRoles []*auth.RoleIdentity, db string, mappingID int64) bool {
+	return p.dbIsVisible(activeRoles, db, privilege.IcebergMappingGrantPrefix(mappingID))
+}
+
+func (p *UserPrivileges) dbIsVisible(activeRoles []*auth.RoleIdentity, db, grantPrefix string) bool {
 	if SkipWithGrant {
 		return true
 	}
@@ -929,12 +939,12 @@ func (p *UserPrivileges) DBIsVisible(activeRoles []*auth.RoleIdentity, db string
 		}
 	}
 	mysqlPriv := p.Handle.Get()
-	if mysqlPriv.DBIsVisible(p.user, p.host, db) {
+	if mysqlPriv.dbIsVisible(p.user, p.host, db, grantPrefix) {
 		return true
 	}
 	allRoles := mysqlPriv.FindAllUserEffectiveRoles(p.user, p.host, activeRoles)
 	for _, role := range allRoles {
-		if mysqlPriv.DBIsVisible(role.Username, role.Hostname, db) {
+		if mysqlPriv.dbIsVisible(role.Username, role.Hostname, db, grantPrefix) {
 			return true
 		}
 	}

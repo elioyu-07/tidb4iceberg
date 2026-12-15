@@ -1034,6 +1034,8 @@ func (w *worker) runOneJobStep(
 		ver, err = onAlterResourceGroup(jobCtx, job)
 	case model.ActionDropResourceGroup:
 		ver, err = onDropResourceGroup(jobCtx, job)
+	case model.ActionIcebergCatalog:
+		ver, err = onIcebergCatalog(jobCtx, job)
 	case model.ActionAlterCacheTable:
 		ver, err = onAlterCacheTable(jobCtx, job)
 	case model.ActionAlterNoCacheTable:

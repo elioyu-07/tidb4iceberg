@@ -41,6 +41,7 @@ go_library(
         "executor.go",
         "foreign_key.go",
         "generated_column.go",
+        "iceberg_catalog.go",
         "index.go",
         "index_cop.go",
         "index_merge_tmp.go",

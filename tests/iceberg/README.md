@@ -47,6 +47,54 @@ Set `[iceberg].read-concurrency` on TiDB to choose at most 1–8 file readers pe
 Per-process limits bound extra readers and concurrent S3 read operations. TiDB accounts
 for Arrow scan allocations against the statement's memory tracker at batch handoff.
 
+## Manage a REST Catalog with SQL
+
+An administrator with `ICEBERG_CATALOG_ADMIN` (or `SUPER`) can register an
+HTTPS REST connection and map its namespaces to database names on the cluster.
+Use an S3 `DATA_ROOT` covering the table locations. S3 authentication uses the
+TiDB process's AWS environment or IAM role. For a REST Catalog that accepts
+Bearer authentication, configure the same named profile on the serving TiDB
+nodes. The profile binds the token file to the HTTPS Catalog URI.
+
+```toml
+[iceberg.auth-profiles.sales_catalog]
+uri = "https://catalog.example.com"
+token-file = "/run/secrets/sales-catalog-token"
+```
+
+```sql
+CREATE CATALOG sales_lake USING ICEBERG OPTIONS (
+  URI = 'https://catalog.example.com',
+  DATA_ROOT = 's3://example-warehouse/sales/',
+  AUTH_PROFILE = 'sales_catalog'
+);
+ALTER CATALOG sales_lake ADD MAPPING lake_sales TO NAMESPACE ('sales');
+SHOW CATALOGS;
+SHOW CREATE CATALOG sales_lake;
+GRANT SELECT ON lake_sales.orders TO 'report_reader'@'%';
+```
+
+`WAREHOUSE` can be supplied when the REST service requires it. An anonymous
+connection omits `AUTH_PROFILE`. `SHOW CREATE CATALOG` includes the mapping
+statements and the profile name. After granting table access, the reader can
+use the mapped database from any TiDB node in the cluster.
+
+```sql
+SHOW DATABASES;
+USE lake_sales;
+SHOW TABLES;
+SELECT * FROM orders LIMIT 10;
+```
+
+Use `ALTER CATALOG … SET OPTIONS (…)` to update connection options. The server
+checks the connection and mapped namespaces before publishing a revision.
+Changing the source URI, warehouse or data root creates new bindings that need
+new table grants. Rotate a token by replacing the profile's token file.
+
+`ALTER CATALOG … DROP MAPPING lake_sales` removes one database mapping.
+`DROP CATALOG sales_lake` removes the registration and its mappings from
+TiDB. The original REST Catalog continues to manage the Iceberg data and files.
+
 ## Connect a named REST Catalog
 
 Configure the Catalog once in the TiDB configuration file and choose which remote namespaces to expose as MySQL schemas.

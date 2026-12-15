@@ -590,16 +590,17 @@ func (e *SimpleExec) dbAccessDenied(dbname string) error {
 
 func (e *SimpleExec) executeUse(s *ast.UseStmt) error {
 	dbname := model.NewCIStr(s.DBName)
+	cfg, external := icebergcatalog.Mapping(e.is, dbname)
 
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	if checker != nil && e.Ctx().GetSessionVars().User != nil {
-		if !checker.DBIsVisible(e.Ctx().GetSessionVars().ActiveRoles, dbname.String()) {
+		if !icebergcatalog.DBIsVisible(checker, e.Ctx().GetSessionVars().ActiveRoles, cfg, dbname.String()) {
 			return e.dbAccessDenied(dbname.O)
 		}
 	}
 
 	dbinfo, exists := e.is.SchemaByName(dbname)
-	if cfg, external := icebergcatalog.Mapping(e.is, dbname); external {
+	if external {
 		dbname = model.NewCIStr(cfg.Schema)
 		dbinfo = &metamodel.DBInfo{Charset: mysql.DefaultCharset, Collate: mysql.DefaultCollationName}
 		exists = true

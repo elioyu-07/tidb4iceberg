@@ -28,6 +28,7 @@ import (
 // InfoSchema is read-only, and the returned value is a copy.
 type InfoSchema interface {
 	context.MetaOnlyInfoSchema
+	IcebergCatalogs() []*model.IcebergCatalogInfo
 	TableByName(ctx stdctx.Context, schema, table pmodel.CIStr) (table.Table, error)
 	TableByID(ctx stdctx.Context, id int64) (table.Table, bool)
 	// TableItemByID returns a lightweight table meta specified by the given ID,

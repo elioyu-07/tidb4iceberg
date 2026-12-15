@@ -1179,6 +1179,11 @@ func (*SchemaTracker) AlterResourceGroup(_ sessionctx.Context, _ *ast.AlterResou
 	return nil
 }
 
+// ChangeIcebergCatalog has no schema-tracking effect on replicated native tables.
+func (*SchemaTracker) ChangeIcebergCatalog(_ context.Context, _ sessionctx.Context, _ *ast.IcebergCatalogStmt) error {
+	return nil
+}
+
 // BatchCreateTableWithInfo implements the DDL interface, it will call CreateTableWithInfo for each table.
 func (d *SchemaTracker) BatchCreateTableWithInfo(ctx sessionctx.Context, schema pmodel.CIStr, info []*model.TableInfo, cs ...ddl.CreateTableOption) error {
 	for _, tableInfo := range info {

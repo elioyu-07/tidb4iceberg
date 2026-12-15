@@ -3138,6 +3138,8 @@ const (
 	ShowDistributions
 	ShowAffinity
 	ShowSnapshots
+	ShowCatalogs
+	ShowCreateCatalog
 )
 
 const (
@@ -3167,6 +3169,7 @@ type ShowStmt struct {
 	Column            *ColumnName // Used for `desc table column`.
 	IndexName         model.CIStr
 	ResourceGroupName string // used for showing resource group
+	CatalogName       string // Used for SHOW CREATE CATALOG.
 	Flag              int    // Some flag parsed from sql, such as FULL.
 	Full              bool
 	User              *auth.UserIdentity   // Used for show grants/create user.
@@ -3236,6 +3239,11 @@ func (n *ShowStmt) Restore(ctx *format.RestoreCtx) error {
 		if err := n.Table.Restore(ctx); err != nil {
 			return errors.Annotate(err, "An error occurred while restore ShowStmt.Table")
 		}
+	case ShowCatalogs:
+		ctx.WriteKeyWord("CATALOGS")
+	case ShowCreateCatalog:
+		ctx.WriteKeyWord("CREATE CATALOG ")
+		ctx.WriteName(n.CatalogName)
 	case ShowCreateTable:
 		ctx.WriteKeyWord("CREATE TABLE ")
 		if err := n.Table.Restore(ctx); err != nil {

@@ -409,6 +409,9 @@ func (do *Domain) loadInfoSchema(startTS uint64, isSnapshot bool) (infoschema.In
 	if err != nil {
 		return nil, false, currentSchemaVersion, nil, err
 	}
+	if err = builder.LoadIcebergCatalogs(m); err != nil {
+		return nil, false, currentSchemaVersion, nil, err
+	}
 	is := builder.Build(startTS)
 	isV2, _ := infoschema.IsV2(is)
 	logutil.BgLogger().Info("full load InfoSchema success",

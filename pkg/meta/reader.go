@@ -53,6 +53,7 @@ type Reader interface {
 	GetRUStats() (*RUStats, error)
 	GetResourceGroup(groupID int64) (*model.ResourceGroupInfo, error)
 	ListResourceGroups() ([]*model.ResourceGroupInfo, error)
+	ListIcebergCatalogs() ([]*model.IcebergCatalogInfo, error)
 
 	GetMetasByDBID(dbID int64) ([]structure.HashPair, error)
 	GetGlobalID() (int64, error)
