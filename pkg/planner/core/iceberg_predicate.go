@@ -37,8 +37,9 @@ import (
 )
 
 type icebergPredicateExtractor struct {
-	ctx    context.Context
-	filter iceberg.BooleanExpression
+	ctx       context.Context
+	filter    iceberg.BooleanExpression
+	joinInput bool
 }
 
 func (e *icebergPredicateExtractor) Extract(_ base.PlanContext, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) []expression.Expression {
@@ -56,8 +57,15 @@ func (e *icebergPredicateExtractor) Extract(_ base.PlanContext, schema *expressi
 	return predicates
 }
 
-func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.ScanSource) *icebergcatalog.ScanEstimate {
-	return source.Estimate(e.ctx, e.filter)
+func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.ScanSource, columns []*model.ColumnInfo) *icebergcatalog.ScanEstimate {
+	var joinColumns map[int64]struct{}
+	if e.joinInput {
+		joinColumns = make(map[int64]struct{}, len(columns))
+		for _, col := range columns {
+			joinColumns[col.ID] = struct{}{}
+		}
+	}
+	return source.Estimate(e.ctx, e.filter, joinColumns)
 }
 
 // icebergFilePredicate translates a SQL comparison. The second result reports
@@ -174,6 +182,11 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 		}
 		if estimate.Bytes >= 0 {
 			info += fmt.Sprintf(", est_data_bytes:%d", estimate.Bytes)
+		}
+		for _, col := range scan.Columns {
+			if ndv, ok := estimate.PartitionNDV[col.ID]; ok {
+				info += fmt.Sprintf(", est_partition_ndv(%s):%d", col.Name.O, ndv)
+			}
 		}
 	}
 	return info

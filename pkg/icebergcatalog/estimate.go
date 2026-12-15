@@ -38,12 +38,14 @@ var errEstimateBudget = errors.New("Iceberg scan estimate exceeded its metadata 
 type ScanEstimate struct {
 	Rows, Bytes, Files int64
 	FromFiles          bool
+	// PartitionNDV is the distinct non-null identity-partition value count by Iceberg field ID.
+	PartitionNDV map[int64]int64
 }
 
 // Estimate uses the selected snapshot summary, refining it with bounded manifest
-// planning for eligible filters. It never reads Parquet files or blocks query
-// execution on a failed estimate.
-func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpression) *ScanEstimate {
+// planning for eligible filters or integer identity partition columns in joins.
+// It never reads Parquet files or blocks query execution on a failed estimate.
+func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpression, joinColumns map[int64]struct{}) *ScanEstimate {
 	snapshot := s.Snapshot()
 	if snapshot == nil {
 		return &ScanEstimate{}
@@ -58,9 +60,15 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 		Files: props.GetInt64("total-data-files", -1),
 	}
 	deleteFiles := props.GetInt64("total-delete-files", 0)
-	if filter != nil && summary.Files >= 0 && deleteFiles >= 0 && summary.Files <= maxEstimateFiles-deleteFiles {
-		if selected := s.estimateFiles(ctx, filter); selected != nil {
-			return selected
+	if summary.Files >= 0 && deleteFiles >= 0 && summary.Files <= maxEstimateFiles-deleteFiles {
+		var partitionFields map[int64]map[int32]int
+		if len(joinColumns) != 0 {
+			partitionFields = s.integerIdentityPartitions(joinColumns)
+		}
+		if filter != nil || len(partitionFields) != 0 {
+			if selected := s.estimateFiles(ctx, filter, partitionFields); selected != nil {
+				return selected
+			}
 		}
 	}
 	if summary.Rows < 0 {
@@ -69,7 +77,7 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 	return summary
 }
 
-func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanExpression) *ScanEstimate {
+func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanExpression, partitionFields map[int64]map[int32]int) *ScanEstimate {
 	ctx, cancel := context.WithTimeout(ctx, estimateTimeout)
 	defer cancel()
 	fsys, closer, err := openDataRoot(ctx, s.Config)
@@ -91,5 +99,75 @@ func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanEx
 		estimate.Rows += task.File.Count()
 		estimate.Bytes += task.File.FileSizeBytes()
 	}
+	if len(partitionFields) != 0 {
+		estimate.PartitionNDV = countIdentityPartitionValues(tasks, partitionFields)
+	}
 	return estimate
+}
+
+// integerIdentityPartitions associates the source field with its partition
+// field in each spec. Evolved specs can use different partition field IDs.
+func (s *ScanSource) integerIdentityPartitions(columns map[int64]struct{}) map[int64]map[int32]int {
+	schema, err := s.Table.Scan(table.WithSnapshotID(s.snapshotID)).Projection()
+	if err != nil {
+		return nil
+	}
+	fields := make(map[int64]map[int32]int)
+	for _, spec := range s.Table.Metadata().PartitionSpecs() {
+		for _, field := range spec.Fields() {
+			if _, ok := field.Transform.(iceberg.IdentityTransform); !ok || len(field.SourceIDs) != 1 {
+				continue
+			}
+			sourceID := int64(field.SourceIDs[0])
+			if _, used := columns[sourceID]; !used {
+				continue
+			}
+			typ, _ := schema.FindTypeByID(int(sourceID))
+			switch typ.(type) {
+			case iceberg.Int32Type, iceberg.Int64Type:
+				if fields[sourceID] == nil {
+					fields[sourceID] = make(map[int32]int)
+				}
+				fields[sourceID][int32(spec.ID())] = field.FieldID
+			}
+		}
+	}
+	return fields
+}
+
+func countIdentityPartitionValues(tasks []table.FileScanTask, fields map[int64]map[int32]int) map[int64]int64 {
+	values := make(map[int64]map[int64]struct{}, len(fields))
+	for id := range fields {
+		values[id] = make(map[int64]struct{})
+	}
+	for _, task := range tasks {
+		if len(values) == 0 {
+			break
+		}
+		partition := task.File.Partition()
+		for id, distinct := range values {
+			partitionID, mapped := fields[id][task.File.SpecID()]
+			value, present := partition[partitionID]
+			if !mapped || !present {
+				// An older spec or incomplete partition metadata cannot bound this field.
+				delete(values, id)
+				continue
+			}
+			switch value := value.(type) {
+			case int32:
+				distinct[int64(value)] = struct{}{}
+			case int64:
+				distinct[value] = struct{}{}
+			case nil:
+				// Null keys do not match an equality join.
+			default:
+				delete(values, id)
+			}
+		}
+	}
+	counts := make(map[int64]int64, len(values))
+	for id, distinct := range values {
+		counts[id] = int64(len(distinct))
+	}
+	return counts
 }

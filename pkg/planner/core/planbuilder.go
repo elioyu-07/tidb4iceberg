@@ -215,6 +215,7 @@ const (
 // It just builds the ast node straightforwardly.
 type PlanBuilder struct {
 	icebergSelectKeys map[[2]string]string
+	icebergJoinDepth  int
 	ctx               base.PlanContext
 	is                infoschema.InfoSchema
 	outerSchemas      []*expression.Schema

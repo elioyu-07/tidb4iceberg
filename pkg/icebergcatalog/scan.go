@@ -25,9 +25,11 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,12 +47,35 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-const maxPrefetchDataBytes = 64 << 20
+const (
+	maxPrefetchDataBytes      = 64 << 20
+	maxIcebergReaderAllowance = 8
+)
 
 var (
-	extraIcebergReaders = semaphore.NewWeighted(8)
+	icebergFileReaders  scanReaderBudget
 	icebergS3Operations = semaphore.NewWeighted(32)
 )
+
+type scanReaderBudget struct {
+	mu     sync.Mutex
+	active int
+}
+
+// reserve gives a scan at least one reader so an already opened sibling cannot
+// prevent it from progressing. All readers count against the allowance for
+// additional prefetch on this node.
+func (b *scanReaderBudget) reserve(requested, allowance int) (int, func()) {
+	b.mu.Lock()
+	workers := max(1, min(requested, allowance-b.active))
+	b.active += workers
+	b.mu.Unlock()
+	return workers, sync.OnceFunc(func() {
+		b.mu.Lock()
+		b.active -= workers
+		b.mu.Unlock()
+	})
+}
 
 // ScanSource holds one immutable Catalog response for a table in a statement.
 type ScanSource struct {
@@ -142,10 +167,13 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 		table.WithArrowBatchSize(batchSize), table.WithSnapshotID(s.snapshotID)}
 	scan := pinned.Scan(append(scanOptions, table.WithMaxConcurrency(2))...)
 	workers := 1
-	closeScan := func() error {
-		extraIcebergReaders.Release(int64(workers - 1))
+	var releaseReaders func()
+	closeScan := sync.OnceValue(func() error {
+		if releaseReaders != nil {
+			defer releaseReaders()
+		}
 		return errors.Join(scan.Close(), closer.Close())
-	}
+	})
 	planningStart := time.Now()
 	tasks, err := scan.PlanFiles(ctx)
 	if err != nil {
@@ -183,8 +211,8 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 	// in order. Limit prefetch using the largest data file and its delete files.
 	concurrency := min(config.GetGlobalConfig().Iceberg.IcebergReadConcurrency(), len(tasks),
 		int(maxPrefetchDataBytes/max(largestFile, 1)))
-	for workers < concurrency && extraIcebergReaders.TryAcquire(1) {
-		workers++
+	if len(tasks) != 0 {
+		workers, releaseReaders = icebergFileReaders.reserve(concurrency, min(maxIcebergReaderAllowance, runtime.GOMAXPROCS(0)))
 	}
 	if workers != 2 {
 		_ = scan.Close()
@@ -202,6 +230,9 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 		return nil, scanError(ctx, "open", err)
 	}
 	return &OpenedScan{Schema: schema, Close: closeScan, Records: func(yield func(arrow.RecordBatch, error) bool) {
+		if releaseReaders != nil {
+			defer releaseReaders()
+		}
 		for record, err := range records {
 			if err != nil {
 				yield(nil, scanError(ctx, "read", err))
