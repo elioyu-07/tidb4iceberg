@@ -216,6 +216,7 @@ const (
 type PlanBuilder struct {
 	icebergSelectKeys    map[[2]string]string
 	icebergNestedColumns map[int64]string
+	icebergJoinDepth     int
 	ctx                  base.PlanContext
 	is                   infoschema.InfoSchema
 	outerSchemas         []*expression.Schema

@@ -1,0 +1,70 @@
+# TiLake Iceberg and TiKV mixed workload
+
+The workload uses Spark 3.5.6 and Iceberg 1.10.0 to write a versioned orders
+table, partitioned by day and store ID. Spark computes the reference results
+from that snapshot and deterministic customer and store dimensions. The runner
+loads the dimensions into TiKV and the Iceberg table into an isolated RustFS
+bucket behind an authenticated TLS REST Catalog. Each TiLake report pins the
+same Iceberg snapshot and its result is checked against Spark on every run.
+
+## Reproduce
+
+Build TiDB with the Go version in `go.mod` and supply compatible PD and TiKV
+binaries and RustFS 1.0.7. The fixture requires Java 17, `pyspark==3.5.6`, the
+Iceberg Spark 3.5 Scala 2.12 runtime 1.10.0, and the SQLite JDBC 3.46.1.3 jar.
+The runner requires OpenSSL, boto3, and PyMySQL 1.1.2. Run from the repository
+root with an empty destination for each script.
+
+```sh
+bench_tmp=$(mktemp -d)
+SPARK_LOCAL_IP=127.0.0.1 python tests/iceberg/mixed_join/make_fixture.py \
+  --jars-dir /path/to/jars --output "$bench_tmp/fixture"
+
+python tests/iceberg/mixed_join/run_bench.py \
+  --fixture "$bench_tmp/fixture" --out "$bench_tmp/baseline" \
+  --tidb /path/to/tidb-server --pd /path/to/pd-server \
+  --tikv /path/to/tikv-server --rustfs /path/to/rustfs
+```
+
+Keep the generated fixture in place, since Spark's copy plan refers to local
+files by absolute path. Reuse it for comparisons with a different binary or
+reader count. Set `--phase plans` or `--phase mixed` to rerun either part.
+For an optimizer change, use `--default-plan-only` to compare unhinted plans.
+The default fixture has one million orders in 64 files, 100,000 customers,
+and four stores.
+
+## What the runner measures
+
+- Seven reports cover two and three tables, one day and the whole snapshot,
+  and selective filters on the customer and store dimensions. The same SQL
+  builder feeds the Spark reference and TiLake. For each TiLake query, compare
+  the default plan with two candidate plans using JOIN hints. Inspect the
+  saved EXPLAIN ANALYZE and warnings to see which hints took effect.
+- Per variant, the runner rotates execution order after warming up and saves
+  all client-side latencies, p50 and p95, scan tasks selected, total storage
+  opens, reader count, and actual bytes read, including metadata. The generated
+  Parquet files are small enough for one task per file. Full plans show
+  estimated and actual rows.
+- The mixed run holds the target TiKV point-read rate constant across zero,
+  one, and four concurrent three-table reports. It records achievable point
+  throughput, request p95, and p95 including scheduling delay. Lake throughput
+  uses completions inside the timed window. In-flight reports finish and their
+  latencies are also retained. Keep the host otherwise idle when comparing
+  versions.
+- Results and service logs go in the output directory. The services bind
+  loopback on dynamically selected ports and stop when the runner exits.
+  This is a single-host S3-protocol baseline. Run with the target storage and
+  deployment before setting production latency objectives.
+
+## Initial baseline
+
+At TiLake commit `ce15331`, all seven reports matched Spark. The default
+three-table plan picked an index join on customers after underestimating
+the result of the orders–stores join. For the one-day query this was
+4 estimated rows versus 62,500 actual. The customers-first alternative
+used hash joins and reduced p50 from 488 to 121 ms with the same four
+files. For the full snapshot the corresponding p50 was 5,467 versus
+1,141 ms, with the same 64 files.
+
+At a target 100 point reads/s, the point p95 with zero, one, and four
+concurrent lake reports was 3.3, 18.1, and 114.0 ms respectively.

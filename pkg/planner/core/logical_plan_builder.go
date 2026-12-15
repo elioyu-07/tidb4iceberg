@@ -732,6 +732,8 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 	if joinNode.Right == nil {
 		return b.buildResultSetNode(ctx, joinNode.Left, false)
 	}
+	b.icebergJoinDepth++
+	defer func() { b.icebergJoinDepth-- }()
 
 	// Detect whether the right subtree contains any LATERAL table source.
 	// This is used only to decide whether to push outerSchemas before building
@@ -5560,7 +5562,7 @@ func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, ta
 	copy(p.Columns, tableInfo.Columns)
 
 	if external != nil {
-		p.Extractor = &icebergPredicateExtractor{ctx: ctx}
+		p.Extractor = &icebergPredicateExtractor{ctx: ctx, joinInput: b.icebergJoinDepth > 0}
 		return p, nil
 	}
 
