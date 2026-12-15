@@ -62,8 +62,11 @@ concurrency and bytes delivered by the storage reads, including metadata and del
 
 Set `[iceberg].read-concurrency` on TiDB to choose at most 1–8 file readers per scan
 (default 2). Large files and concurrent scans can reduce the effective concurrency.
-Per-process limits bound extra readers and concurrent S3 read operations. TiDB accounts
-for Arrow scan allocations against the statement's memory tracker at batch handoff.
+TiDB counts all active file readers against a per-process allowance based on its
+Go CPU limit, up to eight readers. Each scan can still start with one reader when
+the allowance is occupied. A finished or closed scan returns its share. S3 I/O
+has a separate concurrent request limit. TiDB accounts for Arrow scan allocations
+against the statement's memory tracker at batch handoff.
 
 ## Manage a REST Catalog with SQL
 
