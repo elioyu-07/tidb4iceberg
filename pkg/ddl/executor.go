@@ -1168,6 +1168,13 @@ func getSharedInvolvingSchemaInfo(info *model.TableInfo) []model.InvolvingSchema
 			Mode:   model.SharedInvolving,
 		})
 	}
+	if source := info.Iceberg; source != nil {
+		ret = append(ret, model.InvolvingSchemaInfo{
+			Database: icebergCatalogDDLKey(source.CatalogName),
+			Table:    model.InvolvingAll,
+			Mode:     model.SharedInvolving,
+		})
+	}
 	return ret
 }
 

@@ -96,12 +96,11 @@ var ExtraPhysTblIDName = model.NewCIStr("_tidb_tid")
 
 // IcebergTableInfo identifies the source of a read-only external table.
 type IcebergTableInfo struct {
-	CatalogURI string `json:"catalog_uri"`
-	Namespace  string `json:"namespace"`
-	TableName  string `json:"table_name"`
-	DataRoot   string `json:"data_root"`
-	Warehouse  string `json:"warehouse,omitempty"`
-	UUID       string `json:"uuid"`
+	CatalogName string `json:"catalog_name"`
+	CatalogID   int64  `json:"catalog_id"`
+	Namespace   string `json:"namespace"`
+	TableName   string `json:"table_name"`
+	UUID        string `json:"uuid"`
 }
 
 // TableInfo provides meta data describing a DB table.

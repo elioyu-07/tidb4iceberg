@@ -3007,7 +3007,7 @@ func TestDDL(t *testing.T) {
 		{"create external table if not exists lake.orders (id bigint)", true, "CREATE EXTERNAL TABLE IF NOT EXISTS `lake`.`orders` (`id` BIGINT)"},
 		{"create table external (external bigint)", true, "CREATE TABLE `external` (`external` BIGINT)"},
 		{"create external table lake.orders (id bigint) as select 1", false, ""},
-		{"create external table sales.orders_ext using iceberg options (catalog_uri = 'https://catalog.example.com', table_name = 'orders')", true, "CREATE EXTERNAL TABLE `sales`.`orders_ext` USING ICEBERG OPTIONS (`catalog_uri` = 'https://catalog.example.com', `table_name` = 'orders')"},
+		{"create external table sales.orders_ext using iceberg options (catalog_name = 'sales_lake', namespace = 'sales', table_name = 'orders')", true, "CREATE EXTERNAL TABLE `sales`.`orders_ext` USING ICEBERG OPTIONS (`catalog_name` = 'sales_lake', `namespace` = 'sales', `table_name` = 'orders')"},
 		{"create external table sales.orders_ext using parquet options (table_name = 'orders')", false, ""},
 		// Create table with like.
 		{"create table a like b", true, "CREATE TABLE `a` LIKE `b`"},

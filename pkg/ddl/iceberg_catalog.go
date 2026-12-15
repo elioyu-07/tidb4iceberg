@@ -136,7 +136,7 @@ func (e *executor) ChangeIcebergCatalog(ctx context.Context, sctx sessionctx.Con
 	// Use a key outside the SQL database name space for the connection itself.
 	// Mapped names also conflict with ordinary schema DDL on the same name.
 	involving := []model.InvolvingSchemaInfo{{
-		Database: "\x00iceberg-catalog:" + info.Name.L, Table: model.InvolvingAll,
+		Database: icebergCatalogDDLKey(info.Name.L), Table: model.InvolvingAll,
 	}}
 	aliases := make(map[string]struct{})
 	if current != nil {
@@ -160,6 +160,10 @@ func (e *executor) ChangeIcebergCatalog(ctx context.Context, sctx sessionctx.Con
 	return e.doDDLJob2(sctx, job, &model.IcebergCatalogArgs{
 		Catalog: info, PreviousVersion: info.Version, Drop: stmt.Action == ast.DropIcebergCatalog,
 	})
+}
+
+func icebergCatalogDDLKey(name string) string {
+	return "\x00iceberg-catalog:" + name
 }
 
 func findIcebergCatalog(catalogs []*model.IcebergCatalogInfo, name string) *model.IcebergCatalogInfo {
@@ -230,6 +234,10 @@ func onIcebergCatalog(jobCtx *jobContext, job *model.Job) (int64, error) {
 		err = jobCtx.metaMut.DropIcebergCatalog(info.Name.L)
 	} else {
 		info.Version = version
+		info.SourceID = version
+		if current != nil && current.URI == info.URI && current.Warehouse == info.Warehouse && current.DataRoot == info.DataRoot {
+			info.SourceID = current.SourceIdentity()
+		}
 		for i := range info.Mappings {
 			if info.Mappings[i].ID == 0 {
 				info.Mappings[i].ID = version

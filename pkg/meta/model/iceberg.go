@@ -25,7 +25,16 @@ type IcebergCatalogInfo struct {
 	DataRoot    string             `json:"data_root"`
 	AuthProfile string             `json:"auth_profile,omitempty"`
 	Version     int64              `json:"version"`
+	SourceID    int64              `json:"source_id,omitempty"`
 	Mappings    []IcebergNamespace `json:"mappings,omitempty"`
+}
+
+// SourceIdentity identifies the source across changes to credentials and mappings.
+func (c *IcebergCatalogInfo) SourceIdentity() int64 {
+	if c.SourceID != 0 {
+		return c.SourceID
+	}
+	return c.Version
 }
 
 // IcebergNamespace exposes one remote namespace under a MySQL database name.

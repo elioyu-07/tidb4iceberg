@@ -325,7 +325,7 @@ func (e *DDLExec) registerIcebergTable(ctx context.Context, stmt *ast.CreateTabl
 		}
 		return err
 	}
-	info, err := icebergcatalog.Register(ctx, stmt)
+	info, err := icebergcatalog.Register(ctx, is, stmt)
 	if err != nil {
 		return err
 	}

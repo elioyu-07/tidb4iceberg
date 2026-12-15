@@ -33,9 +33,6 @@ type IcebergCatalog struct {
 	DataRoot         string   `toml:"data-root" json:"data-root"`
 	AllowCreateTable bool     `toml:"allow-create-table" json:"allow-create-table"`
 
-	RegisteredCatalogURI       string `toml:"registered-catalog-uri" json:"registered-catalog-uri"`
-	RegisteredCatalogTokenFile string `toml:"registered-catalog-token-file" json:"registered-catalog-token-file"`
-
 	Catalogs     map[string]IcebergNamedCatalog       `toml:"catalogs" json:"catalogs"`
 	AuthProfiles map[string]IcebergCatalogAuthProfile `toml:"auth-profiles" json:"auth-profiles"`
 
@@ -148,14 +145,6 @@ func (c IcebergCatalog) IcebergReadConcurrency() int {
 func (c IcebergCatalog) Valid() error {
 	if c.ReadConcurrency < 0 || c.ReadConcurrency > 8 {
 		return fmt.Errorf("iceberg read-concurrency must be between 1 and 8, or 0 for the default")
-	}
-	if c.RegisteredCatalogURI != "" {
-		u, err := parseIcebergCatalogURI(c.RegisteredCatalogURI)
-		if err != nil || u.Scheme != "https" {
-			return fmt.Errorf("iceberg registered-catalog-uri requires a valid HTTPS Catalog URI")
-		}
-	} else if c.RegisteredCatalogTokenFile != "" {
-		return fmt.Errorf("iceberg registered-catalog-token-file requires registered-catalog-uri")
 	}
 	for name, profile := range c.AuthProfiles {
 		u, err := parseIcebergCatalogURI(profile.URI)

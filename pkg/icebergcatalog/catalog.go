@@ -150,6 +150,19 @@ func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Cat
 	return openCatalog(ctx, cfg, false, token)
 }
 
+func readCatalogTokenFile(file, scope string) (string, error) {
+	// Read the file for each Catalog connection so atomic replacement rotates the token.
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", fmt.Errorf("%s token file could not be read", scope)
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", fmt.Errorf("%s token file is empty", scope)
+	}
+	return token, nil
+}
+
 func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool, token string) (context.Context, *Catalog, func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	origin, err := url.Parse(cfg.URI)

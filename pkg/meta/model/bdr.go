@@ -107,6 +107,7 @@ var BDRActionMap = map[DDLBDRType][]ActionType{
 		ActionRefreshMeta,
 		ActionModifySchemaSoftDeleteAndActiveActive,
 		ActionAlterTableSoftDeleteInfo,
+		ActionIcebergCatalog,
 	},
 	UnmanagementDDL: {
 		ActionCreatePlacementPolicy,

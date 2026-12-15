@@ -70,6 +70,16 @@ func createTable(jobCtx *jobContext, job *model.Job, r autoid.Requirement, args 
 	}
 
 	metaMut := jobCtx.metaMut
+	if source := tbInfo.Iceberg; source != nil {
+		catalog, err := metaMut.GetIcebergCatalog(source.CatalogName)
+		if err != nil {
+			return tbInfo, err
+		}
+		if catalog == nil || source.CatalogID == 0 || catalog.SourceIdentity() != source.CatalogID {
+			job.State = model.JobStateCancelled
+			return tbInfo, errors.Errorf("Iceberg Catalog %q changed while registering the table; retry the operation", source.CatalogName)
+		}
+	}
 	err = checkConstraintNamesNotExists(metaMut, schemaID, tbInfo.Constraints)
 	if err != nil {
 		if infoschema.ErrCheckConstraintDupName.Equal(err) {

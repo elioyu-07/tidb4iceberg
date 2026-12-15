@@ -28,7 +28,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
@@ -112,11 +114,13 @@ func TestIcebergSparkParity(t *testing.T) {
 	defer server.Close()
 
 	warehouse := (&url.URL{Scheme: "file", Path: filepath.Join(dir, "warehouse")}).String()
-	store := testkit.CreateMockStore(t)
+	store := createStoreWithIcebergCatalogs(t,
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("spark_lake"), URI: server.URL, DataRoot: warehouse},
+	)
 	register := func(tk *testkit.TestKit, alias, source string) {
 		tk.MustExec(fmt.Sprintf("create external table %s using iceberg options "+
-			"(catalog_uri = '%s', namespace = 'checks', table_name = '%s', data_root = '%s')",
-			alias, server.URL, source, warehouse))
+			"(catalog_name = 'spark_lake', namespace = 'checks', table_name = '%s')",
+			alias, source))
 	}
 	admin := testkit.NewTestKit(t, store)
 	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))

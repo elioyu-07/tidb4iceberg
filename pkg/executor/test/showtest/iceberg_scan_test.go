@@ -37,7 +37,11 @@ import (
 	"github.com/apache/iceberg-go/catalog/hadoop"
 	"github.com/apache/iceberg-go/table"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
@@ -241,13 +245,39 @@ func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *tabl
 	return before, after
 }
 
+// The file-backed scan fixtures use the published catalog metadata directly.
+// The HTTPS/S3 Catalog DDL is covered separately by TestIcebergSQLManagedCatalog.
+func createStoreWithIcebergCatalogs(t *testing.T, catalogs ...model.IcebergCatalogInfo) kv.Storage {
+	t.Helper()
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
+	require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+		m := meta.NewMutator(txn)
+		for _, catalog := range catalogs {
+			version, err := m.GenSchemaVersion()
+			if err != nil {
+				return err
+			}
+			catalog.Version, catalog.SourceID = version, version
+			if err := m.PutIcebergCatalog(&catalog); err != nil {
+				return err
+			}
+			if err := m.SetSchemaDiff(&model.SchemaDiff{Version: version, Type: model.ActionIcebergCatalog}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, dom.Reload())
+	return store
+}
+
 func TestIcebergRegistrationSQL(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(c *config.Config) {
-		c.Iceberg = config.IcebergCatalog{RegisteredCatalogURI: "https://catalog.example.com"}
+		c.Iceberg = config.IcebergCatalog{}
 	})
 	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "startup-catalog-only")
-	t.Setenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN", "registered-catalog-only")
 	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
 	before, after := makeIcebergScanFixture(t, warehouse)
 	var current atomic.Pointer[table.Table]
@@ -272,7 +302,10 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	store := testkit.CreateMockStore(t)
+	store := createStoreWithIcebergCatalogs(t,
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("lake"), URI: server.URL, DataRoot: warehouse},
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("wrong_root"), URI: server.URL, DataRoot: warehouse + "/wrong-prefix"},
+	)
 	admin := testkit.NewTestKit(t, store)
 	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	admin.MustExec("create database sales")
@@ -283,13 +316,15 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	reader := testkit.NewTestKit(t, store)
 	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "reader", Hostname: "%"}, nil, nil, nil))
 
-	ddl := fmt.Sprintf("create external table sales.orders_ext using iceberg options (catalog_uri = '%s', namespace = 'analytics', table_name = 'orders', data_root = '%s')", server.URL, warehouse)
+	const ddl = "create external table sales.orders_ext using iceberg options (catalog_name = 'lake', namespace = 'analytics', table_name = 'orders')"
+	admin.MustContainErrMsg(strings.Replace(ddl, "catalog_name = 'lake'", "catalog_uri = 'https://example.com'", 1), "unknown Iceberg table option")
+	admin.MustContainErrMsg(strings.Replace(ddl, "catalog_name = 'lake'", "catalog_name = 'absent'", 1), "does not exist")
 	reader.MustGetErrCode(ddl, mysql.ErrSpecificAccessDenied)
 	require.Zero(t, loads.Load())
 	admin.MustExec("revoke create on sales.* from 'reader'@'%'")
 	admin.MustContainErrMsg(strings.Replace(ddl, "table_name = 'orders'", "table_name = 'missing'", 1), "doesn't exist")
 	admin.MustContainErrMsg(strings.Replace(ddl, "table_name = 'orders'", "table_name = 'orders', TABLE_NAME = 'orders'", 1), "duplicate Iceberg table option")
-	admin.MustContainErrMsg(strings.Replace(ddl, warehouse, warehouse+"/wrong-prefix", 1), "outside the configured data-root")
+	admin.MustContainErrMsg(strings.Replace(ddl, "catalog_name = 'lake'", "catalog_name = 'wrong_root'", 1), "outside the configured data-root")
 	admin.MustExec(ddl)
 	admin.MustGetErrCode(ddl, mysql.ErrTableExists)
 	admin.MustExec(strings.Replace(ddl, "external table", "external table if not exists", 1))
@@ -365,7 +400,8 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 		Check(testkit.Rows("EXTERNAL TABLE Iceberg"))
 	showCreate := reader.MustQuery("show create table sales.orders_ext").Rows()[0][1].(string)
 	require.Contains(t, showCreate, "USING ICEBERG OPTIONS")
-	require.Contains(t, showCreate, server.URL)
+	require.Contains(t, showCreate, "`catalog_name` = 'lake'")
+	require.NotContains(t, showCreate, server.URL)
 
 	admin.MustExec("revoke select on sales.orders_ext from 'reader'@'%'")
 	count = loads.Load()
@@ -406,11 +442,13 @@ func TestIcebergQueryFailures(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	store := testkit.CreateMockStore(t)
+	store := createStoreWithIcebergCatalogs(t,
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("lake"), URI: server.URL, DataRoot: warehouse},
+	)
 	tk := testkit.NewTestKit(t, store)
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
-	tk.MustExec(fmt.Sprintf("create external table test.orders using iceberg options "+
-		"(catalog_uri = '%s', namespace = 'analytics', table_name = 'orders', data_root = '%s')", server.URL, warehouse))
+	tk.MustExec("create external table test.orders using iceberg options " +
+		"(catalog_name = 'lake', namespace = 'analytics', table_name = 'orders')")
 	const query = "select id from test.orders"
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -473,7 +511,6 @@ func TestIcebergAuthenticatedRegistrationSQL(t *testing.T) {
 	const originalToken = "original-fixture-token"
 	const rotatedToken = "rotated-fixture-token"
 	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "startup-catalog-only")
-	t.Setenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN", "")
 	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
 	source, _ := makeIcebergScanFixture(t, warehouse)
 	var expectedToken atomic.Value
@@ -519,59 +556,53 @@ func TestIcebergAuthenticatedRegistrationSQL(t *testing.T) {
 		transport.CloseIdleConnections()
 	}()
 	catalogURI := server.URL + "/secured"
+	tokenPath := filepath.Join(t.TempDir(), "catalog-token")
 	config.UpdateGlobal(func(c *config.Config) {
-		c.Iceberg = config.IcebergCatalog{RegisteredCatalogURI: catalogURI + "/"}
+		c.Iceberg = config.IcebergCatalog{AuthProfiles: map[string]config.IcebergCatalogAuthProfile{
+			"secured": {URI: catalogURI + "/", TokenFile: tokenPath},
+		}}
 	})
 	require.NoError(t, config.GetGlobalConfig().Iceberg.Valid())
 
-	store := testkit.CreateMockStore(t)
+	store := createStoreWithIcebergCatalogs(t,
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("secured_lake"), URI: catalogURI, DataRoot: warehouse, AuthProfile: "secured"},
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("public_lake"), URI: server.URL + "/secured-public", DataRoot: warehouse},
+	)
 	admin := testkit.NewTestKit(t, store)
 	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 	const registration = "create external table test.%s using iceberg options " +
-		"(catalog_uri = '%s', namespace = 'analytics', table_name = 'orders', data_root = '%s')"
-	ddl := fmt.Sprintf(registration, "secured_orders", catalogURI, warehouse)
-	admin.MustContainErrMsg(ddl, "Iceberg registered Catalog requires")
-	require.Zero(t, requests.Load())
-	t.Setenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN", originalToken)
-	admin.MustExec(ddl)
-	const query = "select id from test.secured_orders order by id"
-	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
-
-	expectedToken.Store(rotatedToken)
-	err := admin.ExecToErr(query)
-	require.ErrorContains(t, err, "Iceberg REST Catalog connect failed")
-	require.NotContains(t, err.Error(), "fixture-private-message")
-	require.NotContains(t, err.Error(), originalToken)
-	t.Setenv("TIDB_ICEBERG_REGISTERED_CATALOG_TOKEN", rotatedToken)
-	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
-	showCreate := admin.MustQuery("show create table test.secured_orders").Rows()[0][1].(string)
-	require.Contains(t, showCreate, catalogURI)
-	require.NotContains(t, showCreate, rotatedToken)
-
-	tokenPath := filepath.Join(t.TempDir(), "catalog-token")
-	config.UpdateGlobal(func(c *config.Config) {
-		c.Iceberg.RegisteredCatalogTokenFile = tokenPath
-	})
-	count := requests.Load()
-	err = admin.ExecToErr(query)
-	require.ErrorContains(t, err, "Iceberg registered Catalog token file could not be read")
+		"(catalog_name = '%s', namespace = 'analytics', table_name = 'orders')"
+	ddl := fmt.Sprintf(registration, "secured_orders", "secured_lake")
+	err := admin.ExecToErr(ddl)
+	require.ErrorContains(t, err, "token file could not be read")
 	require.NotContains(t, err.Error(), tokenPath)
 	require.NoError(t, os.WriteFile(tokenPath, []byte(" \n"), 0600))
-	admin.MustContainErrMsg(query, "Iceberg registered Catalog token file is empty")
-	require.Equal(t, count, requests.Load())
+	admin.MustContainErrMsg(ddl, "token file is empty")
+	require.Zero(t, requests.Load())
 
 	replaceTokenFile := func(token string) {
 		replacement := tokenPath + ".next"
 		require.NoError(t, os.WriteFile(replacement, []byte(token+"\n"), 0600))
 		require.NoError(t, os.Rename(replacement, tokenPath))
-		expectedToken.Store(token)
 	}
-	replaceTokenFile("first-file-token")
-	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
-	replaceTokenFile("second-file-token")
+	replaceTokenFile(originalToken)
+	admin.MustExec(ddl)
+	const query = "select id from test.secured_orders order by id"
 	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
 
+	expectedToken.Store(rotatedToken)
+	err = admin.ExecToErr(query)
+	require.ErrorContains(t, err, "Iceberg REST Catalog connect failed")
+	require.NotContains(t, err.Error(), "fixture-private-message")
+	require.NotContains(t, err.Error(), originalToken)
+	replaceTokenFile(rotatedToken)
+	admin.MustQuery(query).Check(testkit.Rows("1", "2"))
+	showCreate := admin.MustQuery("show create table test.secured_orders").Rows()[0][1].(string)
+	require.Contains(t, showCreate, "`catalog_name` = 'secured_lake'")
+	require.NotContains(t, showCreate, catalogURI)
+	require.NotContains(t, showCreate, rotatedToken)
+
 	require.NoError(t, os.Remove(tokenPath))
-	admin.MustExec(fmt.Sprintf(registration, "anonymous_orders", server.URL+"/secured-public", warehouse))
+	admin.MustExec(fmt.Sprintf(registration, "anonymous_orders", "public_lake"))
 	admin.MustQuery("select id from test.anonymous_orders order by id").Check(testkit.Rows("1", "2"))
 }

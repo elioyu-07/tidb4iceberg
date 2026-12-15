@@ -81,10 +81,6 @@ def replace_token(path, token):
     replacement.replace(path)
 
 
-def sql_literal(value):
-    return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
-
-
 def read_query_results(client, output, statement):
     marker = "__iceberg_smoke_query_end__"
     client.stdin.write(f"{statement};\nSELECT '{marker}';\n")
@@ -127,7 +123,7 @@ def snapshot_rows(metadata):
     return rows
 
 
-def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, responses, publish):
+def exercise_mysql(stack, command, logs, cases, responses, publish):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -144,12 +140,6 @@ def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, response
     reader.start()
     stack.callback(reader.join)
     stack.callback(stop, client)
-    registration = (
-        "CREATE EXTERNAL TABLE test.iceberg_orders USING ICEBERG OPTIONS ("
-        f"catalog_uri = {sql_literal(catalog_url)}, namespace = 'checks', table_name = 'v2_pos', "
-        f"data_root = {sql_literal(warehouse)})"
-    )
-    check_results(client, output, registration, [])
     check_results(client, output, "CREATE TABLE test.native_orders (id BIGINT PRIMARY KEY)", [])
     check_results(client, output, "INSERT INTO test.native_orders VALUES (2), (3), (99)", [])
     check_results(client, output, "SHOW DATABASES LIKE 'lake_%'", ["lake_checks", "lake_exports"])
@@ -181,18 +171,18 @@ def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, response
 
     check_results(
         client, output,
-        "SELECT id, category FROM test.iceberg_orders ORDER BY id",
+        "SELECT id, category FROM lake_checks.v2_pos ORDER BY id",
         ["\t".join(row) for row in cases[0]["rows"]],
     )
     check_results(
         client, output,
-        "SELECT o.id FROM test.iceberg_orders o JOIN test.native_orders n ON o.id = n.id ORDER BY o.id",
+        "SELECT o.id FROM lake_checks.v2_pos o JOIN test.native_orders n ON o.id = n.id ORDER BY o.id",
         ["2", "3"],
     )
-    check_results(client, output, "SELECT COUNT(*) FROM test.iceberg_orders WHERE category = 'blue'", ["2"])
+    check_results(client, output, "SELECT COUNT(*) FROM lake_checks.v2_pos WHERE category = 'blue'", ["2"])
     check_results(
         client, output,
-        "PREPARE orders FROM 'SELECT id FROM test.iceberg_orders WHERE id >= ? ORDER BY id'",
+        "PREPARE orders FROM 'SELECT id FROM lake_checks.v2_pos WHERE id >= ? ORDER BY id'",
         [],
     )
     check_results(client, output, "SET @min_id = 2", [])
@@ -200,14 +190,14 @@ def exercise_mysql(stack, command, logs, catalog_url, warehouse, cases, response
         client, output, "EXECUTE orders USING @min_id",
         [row[0] for row in cases[0]["rows"] if int(row[0]) >= 2],
     )
-    show = "SHOW SNAPSHOTS FROM test.iceberg_orders"
+    show = "SHOW SNAPSHOTS FROM lake_checks.v2_pos"
     check_results(client, output, show, snapshot_rows(responses[0]["metadata"]))
     publish()
     check_results(client, output, show, snapshot_rows(responses[1]["metadata"]))
     check_results(client, output, "SELECT id FROM lake_checks.v2_pos ORDER BY id", ["1", "3", "4"])
     for case in cases:
         historical = (
-            "SELECT id, category FROM test.iceberg_orders "
+            "SELECT id, category FROM lake_checks.v2_pos "
             f'FOR VERSION AS OF {case["snapshot"]} ORDER BY id'
         )
         check_results(client, output, historical, ["\t".join(row) for row in case["rows"]])
@@ -283,8 +273,7 @@ def run(args, output_dir):
         stack.callback(catalog.shutdown)
         catalog_url = f"https://127.0.0.1:{catalog.server_port}/catalog"
         (output_dir / "tidb.toml").write_text(
-            f'enable-telemetry = false\n[iceberg]\nregistered-catalog-uri = "{catalog_url}"\n'
-            f"registered-catalog-token-file = {json.dumps(str(token_file))}\n"
+            "enable-telemetry = false\n"
             "[iceberg.catalogs.reporting]\n"
             f"uri = {json.dumps(catalog_url)}\n"
             f"data-root = {json.dumps(warehouse)}\n"
@@ -335,7 +324,7 @@ def run(args, output_dir):
         wait_for(mysql_ready, [pd, kv, tidb])
         logs = stack.enter_context((output_dir / "mysql.log").open("wb"))
         exercise_mysql(
-            stack, mysql, logs, catalog_url, warehouse, cases, responses, publish,
+            stack, mysql, logs, cases, responses, publish,
         )
 
 

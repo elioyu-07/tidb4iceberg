@@ -1198,6 +1198,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, tableInfo *model.T
 
 func constructResultOfShowCreateTable(ctx sessionctx.Context, dbName *pmodel.CIStr, tableInfo *model.TableInfo, allocators autoid.Allocators, buf *bytes.Buffer) (err error) {
 	if tableInfo.Iceberg != nil {
+		if tableInfo.Iceberg.CatalogName == "" {
+			return errors.New("Iceberg table must be registered again using catalog_name")
+		}
 		stmt := &ast.CreateTableStmt{
 			Table: &ast.TableName{Name: tableInfo.Name}, External: true,
 			IcebergOptions: icebergcatalog.RegistrationOptions(tableInfo.Iceberg),

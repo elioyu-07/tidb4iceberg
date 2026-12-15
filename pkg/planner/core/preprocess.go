@@ -1872,7 +1872,7 @@ func (p *preprocessor) loadIcebergTable(tn *ast.TableName, cfg config.IcebergCat
 			return nil, err
 		}
 		var err error
-		source.Table, source.Config, err = icebergcatalog.LoadRegistered(p.ctx, tn.Schema.O, registration.Iceberg)
+		source.Table, source.Config, err = icebergcatalog.LoadRegistered(p.ctx, p.ensureInfoSchema(), tn.Schema.O, registration.Iceberg)
 		if err != nil {
 			return nil, err
 		}

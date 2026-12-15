@@ -95,6 +95,33 @@ new table grants. Rotate a token by replacing the profile's token file.
 `DROP CATALOG sales_lake` removes the registration and its mappings from
 TiDB. The original REST Catalog continues to manage the Iceberg data and files.
 
+## Register one table from a SQL Catalog
+
+After creating a SQL Catalog, a user with `SUPER` can register a single existing
+Iceberg table in a native TiDB database. The destination database can also
+contain TiKV tables. The registration resolves its connection and credentials
+through the named Catalog, even when the remote namespace has no database mapping.
+
+```sql
+CREATE EXTERNAL TABLE app.orders_ext USING ICEBERG OPTIONS (
+  catalog_name = 'sales_lake',
+  namespace = 'sales',
+  table_name = 'orders'
+);
+GRANT SELECT ON app.orders_ext TO 'report_reader'@'%';
+SELECT * FROM app.orders_ext;
+```
+
+Re-register an older per-table definition by dropping its TiDB alias, creating
+it with `catalog_name`, and granting access to the new alias. The remote table
+and its files stay in place. Remove the former `iceberg.registered-catalog-uri`
+and `iceberg.registered-catalog-token-file` settings from the TiDB configuration
+before starting the new binary.
+
+Dropping and recreating the Catalog, changing its URI, warehouse or data root,
+or replacing the remote table with a different UUID requires re-registration.
+Mapping changes and token-file rotation do not invalidate registrations.
+
 ## Connect a named REST Catalog
 
 Configure the Catalog once in the TiDB configuration file and choose which remote namespaces to expose as MySQL schemas.
@@ -124,7 +151,7 @@ JOIN app.customers AS c ON c.id = o.customer_id
 GROUP BY c.region;
 ```
 
-`SHOW TABLES` discovers the current tables and filters the output by the caller's privileges. The mapping is read-only and table grants are bound to the remote table's identity. A remote drop and recreation requires a new grant. The original single-namespace configuration and per-table registrations are also supported.
+`SHOW TABLES` discovers the current tables and filters the output by the caller's privileges. The mapping is read-only and table grants are bound to the remote table's identity. A remote drop and recreation requires a new grant. The original single-namespace configuration is also supported.
 
 ## Historical reads
 
@@ -143,4 +170,4 @@ Use the Spark fixture generated above, Python 3, OpenSSL, a MySQL-compatible com
 python tests/iceberg/readonly_smoke.py --fixture-dir "$fixture_dir" --bin-dir /path/to/bin
 ```
 
-The command starts an isolated loopback cluster and an HTTPS REST Catalog. It connects one named Catalog with two namespaces and discovers and queries Spark-written tables through the MySQL protocol. It exercises per-table grants and revocation, multi-table Iceberg and TiKV JOIN, and the existing per-table registration workflow. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The test checks the snapshot list before and after publication and compares both explicit versions with Spark. The same session executes the prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.
+The command starts an isolated loopback cluster and an HTTPS REST Catalog. It connects one named Catalog with two namespaces and discovers and queries Spark-written tables through the MySQL protocol. It exercises per-table grants and revocation and multi-table Iceberg and TiKV JOIN. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The test checks the snapshot list before and after publication and compares both explicit versions with Spark. The same session executes the prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.

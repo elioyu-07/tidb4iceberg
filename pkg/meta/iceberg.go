@@ -39,6 +39,19 @@ func (m *Mutator) ListIcebergCatalogs() ([]*model.IcebergCatalogInfo, error) {
 	return catalogs, nil
 }
 
+// GetIcebergCatalog loads a named catalog in the current metadata transaction.
+func (m *Mutator) GetIcebergCatalog(name string) (*model.IcebergCatalogInfo, error) {
+	data, err := m.txn.HGet(icebergCatalogKey, []byte(name))
+	if err != nil || len(data) == 0 {
+		return nil, err
+	}
+	catalog := &model.IcebergCatalogInfo{}
+	if err := json.Unmarshal(data, catalog); err != nil {
+		return nil, err
+	}
+	return catalog, nil
+}
+
 // PutIcebergCatalog writes a validated catalog revision.
 func (m *Mutator) PutIcebergCatalog(catalog *model.IcebergCatalogInfo) error {
 	data, err := json.Marshal(catalog)
