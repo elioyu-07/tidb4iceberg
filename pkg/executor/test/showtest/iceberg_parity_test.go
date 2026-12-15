@@ -53,6 +53,8 @@ func TestIcebergSparkParity(t *testing.T) {
 		Where             string
 		PlannedFiles      *int   `json:"planned_files"`
 		CompareRowGroupIO bool   `json:"compare_row_group_io"`
+		MetadataCount     *bool  `json:"metadata_count"`
+		SplitCount        bool   `json:"split_count"`
 		TimeZone          string `json:"time_zone"`
 		Rows              [][]*string
 	}
@@ -154,6 +156,20 @@ func TestIcebergSparkParity(t *testing.T) {
 			// Resolve every retained version using the same registration and latest metadata.
 			query = fmt.Sprintf("select %s from test.%s for version as of %d%s", projection, history[tc.Table], tc.Snapshot, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
+			if tc.MetadataCount != nil {
+				plan := tk.MustQuery("explain analyze " + query).String()
+				require.Contains(t, plan, fmt.Sprintf("snapshot:%d", tc.Snapshot))
+				if *tc.MetadataCount {
+					require.Contains(t, plan, "metadata_count: true")
+					require.Contains(t, plan, "data_files_opened: 0")
+				} else {
+					require.NotContains(t, plan, "metadata_count: true")
+				}
+				if tc.SplitCount {
+					require.Regexp(t, `files: (?:[2-9]|[1-9][0-9]+),`, plan)
+				}
+			}
+
 			if tc.PlannedFiles != nil {
 				plan := tk.MustQuery("explain analyze " + query).String()
 				require.Contains(t, plan, fmt.Sprintf("snapshot:%d", tc.Snapshot))

@@ -85,7 +85,8 @@ def create():
     cases = []
 
     def record(name, table, columns, expected, predicate=None, time_zone="+00:00",
-               *, where="", planned_files=None, compare_row_group_io=False):
+               *, where="", planned_files=None, compare_row_group_io=False,
+               metadata_count=None, split_count=False):
         snapshot = latest(table)
         expected = [[None if value is None else str(value) for value in row] for row in expected]
         rows = select(table, columns, snapshot, predicate, time_zone, where)
@@ -100,6 +101,8 @@ def create():
             where=where,
             planned_files=planned_files,
             compare_row_group_io=compare_row_group_io,
+            metadata_count=metadata_count,
+            split_count=split_count,
             time_zone=time_zone,
             rows=rows,
         ))
@@ -108,8 +111,11 @@ def create():
               "TBLPROPERTIES ('format-version'='1')")
     spark.sql("INSERT INTO fixture.checks.v1 VALUES (1, 'red'), (2, NULL)")
     record("v1_pinned_before_append", "v1", ["id", "category"], [[1, "red"], [2, None]])
+    record("count_v1_pinned", "v1", ["COUNT(*)"], [[2]], metadata_count=True)
     spark.sql("INSERT INTO fixture.checks.v1 VALUES (3, 'blue')")
     record("v1_current", "v1", ["id", "category"], [[1, "red"], [2, None], [3, "blue"]])
+    record("count_v1_current", "v1", ["COUNT(*)"], [[3]], metadata_count=True)
+    record("count_nullable_column", "v1", ["COUNT(category)"], [[2]], metadata_count=False)
 
     spark.sql("CREATE TABLE fixture.checks.v2_pos (id BIGINT, category STRING) USING iceberg "
               "PARTITIONED BY (category) TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')")
@@ -119,6 +125,7 @@ def create():
     spark.sql("DELETE FROM fixture.checks.v2_pos WHERE id = 2")
     assert [r.content for r in spark.sql("SELECT DISTINCT content FROM fixture.checks.v2_pos.delete_files").collect()] == [1]
     record("v2_position_delete", "v2_pos", ["id", "category"], [[1, "red"], [3, "blue"], [4, "blue"]])
+    record("count_with_position_delete", "v2_pos", ["COUNT(*)"], [[3]], metadata_count=False)
 
     spark.sql("ALTER TABLE fixture.checks.v2_pos REPLACE PARTITION FIELD category WITH truncate(1, category)")
     spark.sql("ALTER TABLE fixture.checks.v2_pos RENAME COLUMN category TO label")
@@ -138,6 +145,7 @@ def create():
     write_equality_delete()
     assert [r.content for r in spark.sql("SELECT DISTINCT content FROM fixture.checks.v2_eq.delete_files").collect()] == [2]
     record("v2_equality_delete", "v2_eq", ["id", "category"], [[11, "keep"], [13, None]])
+    record("count_with_equality_delete", "v2_eq", ["COUNT(*)"], [[2]], metadata_count=False)
     record("v2_equality_projection_without_key", "v2_eq", ["category"], [["keep"], [None]])
 
     spark.sql("""
@@ -166,6 +174,11 @@ def create():
     spark.sql("INSERT INTO fixture.checks.date_parts VALUES "
               "(1, DATE '2026-12-08'), (2, DATE '2026-12-08'), (3, DATE '2026-12-01'), (4, NULL)")
     record("day_range_before_delete", "date_parts", ["id"], [[1], [2]], where=window, planned_files=1)
+    record("count_entire_day", "date_parts", ["COUNT(*)"], [[2]], where=window, metadata_count=True)
+    record("count_with_row_predicate", "date_parts", ["COUNT(*)"], [[1]],
+           where=window + " AND id < 2", metadata_count=False)
+    record("count_empty_partition_range", "date_parts", ["COUNT(*)"], [[0]],
+           where="order_date >= DATE '2027-01-01'", metadata_count=True)
     spark.sql("DELETE FROM fixture.checks.date_parts WHERE id = 2")
     spark.sql("ALTER TABLE fixture.checks.date_parts REPLACE PARTITION FIELD days(order_date) "
               "WITH months(order_date)")
@@ -173,6 +186,12 @@ def create():
               "(5, DATE '2026-12-14'), (6, DATE '2026-12-15'), (7, DATE '2026-11-30')")
     record("day_and_month_range_after_delete", "date_parts", ["id"], [[1], [5]],
            where=window, planned_files=2)
+    record("count_month_partially_matches", "date_parts", ["COUNT(*)"], [[1]],
+           where="order_date >= DATE '2026-12-14' AND order_date < DATE '2026-12-15'",
+           metadata_count=False)
+    record("count_partition_evolution", "date_parts", ["COUNT(*)"], [[2]],
+           where="order_date >= DATE '2026-11-01' AND order_date < DATE '2026-12-05'",
+           planned_files=2, metadata_count=True)
 
     spark.sql("CREATE TABLE fixture.checks.date_bounds (id BIGINT, order_date DATE) USING iceberg "
               "TBLPROPERTIES ('format-version'='2')")
@@ -186,6 +205,8 @@ def create():
     assert spark.sql("SELECT COUNT(*) FROM fixture.checks.date_bounds.files").first()[0] == 3
     record("date_bounds_with_missing_metrics", "date_bounds", ["id"], [[1], [3]],
            where=window, planned_files=2)
+    record("count_unpartitioned_date_filter", "date_bounds", ["COUNT(*)"], [[2]],
+           where=window, metadata_count=False)
 
     spark.sql("CREATE TABLE fixture.checks.date_row_groups (order_date DATE, payload STRING) "
               "USING iceberg TBLPROPERTIES ('format-version'='2', "
@@ -196,6 +217,15 @@ def create():
     assert spark.sql("SELECT COUNT(*) FROM fixture.checks.date_row_groups.files").first()[0] == 1
     record("date_parquet_row_groups", "date_row_groups", ["SUM(LENGTH(payload))"], [[64000]],
            where=window, planned_files=1, compare_row_group_io=True)
+
+    spark.sql("CREATE TABLE fixture.checks.count_splits (order_date DATE, payload STRING) "
+              "USING iceberg TBLPROPERTIES ('format-version'='2', "
+              "'write.parquet.row-group-size-bytes'='16384', "
+              "'write.parquet.compression-codec'='uncompressed', 'read.split.target-size'='65536')")
+    spark.table("fixture.checks.date_row_groups").coalesce(1).writeTo("fixture.checks.count_splits").append()
+    assert spark.sql("SELECT COUNT(*) FROM fixture.checks.count_splits.files").first()[0] == 1
+    record("count_split_data_file", "count_splits", ["COUNT(*)"], [[16000]],
+           metadata_count=True, split_count=True)
 
     (root / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
 

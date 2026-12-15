@@ -131,6 +131,8 @@ func TestIcebergCreateTableSQL(t *testing.T) {
 	tk.MustQuery("show tables").Check(testkit.Rows("orders"))
 	tk.MustQuery("desc orders").Check(testkit.Rows("id bigint(20) NO  <nil> ", "title longtext YES  <nil> "))
 	tk.MustQuery("select count(*) from orders").Check(testkit.Rows("0"))
+	require.Contains(t, tk.MustQuery("explain analyze select count(*) from orders").String(),
+		"metadata_count: true, data_files_opened: 0")
 	tk.MustQuery("show snapshots from orders").Check(testkit.Rows())
 	tk.MustExec("create external table if not exists LAKE.ORDERS (id bigint)")
 	tk.MustGetErrCode("create external table orders (id bigint)", mysql.ErrTableExists)

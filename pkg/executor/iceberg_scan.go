@@ -43,20 +43,22 @@ import (
 
 type icebergScanExec struct {
 	exec.BaseExecutor
-	plan          *plannercore.PhysicalMemTable
-	scanCtx       context.Context
-	cancel        context.CancelFunc
-	closeScan     func() error
-	next          func() (arrow.RecordBatch, error, bool)
-	stop          func()
-	record        arrow.RecordBatch
-	row           int
-	ordinals      []int
-	stats         *icebergcatalog.ScanStats
-	memTracker    *memory.Tracker
-	filter        iceberg.BooleanExpression
-	runtimeRanges string
-	skipScan      bool
+	plan             *plannercore.PhysicalMemTable
+	scanCtx          context.Context
+	cancel           context.CancelFunc
+	closeScan        func() error
+	next             func() (arrow.RecordBatch, error, bool)
+	stop             func()
+	record           arrow.RecordBatch
+	row              int
+	ordinals         []int
+	stats            *icebergcatalog.ScanStats
+	memTracker       *memory.Tracker
+	filter           iceberg.BooleanExpression
+	runtimeRanges    string
+	tryMetadataCount bool
+	metadataCount    *int64
+	skipScan         bool
 }
 
 func findIcebergJoinFilterScan(probe exec.Executor, joinID int) *icebergScanExec {
@@ -85,6 +87,7 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 	e.scanCtx, e.cancel = context.WithCancel(ctx)
 	e.filter = e.plan.IcebergFilter()
 	e.runtimeRanges = ""
+	e.metadataCount = nil
 	e.skipScan = false
 	e.stats = &icebergcatalog.ScanStats{}
 	if vars.StmtCtx.MemTracker != nil {
@@ -139,23 +142,29 @@ func (e *icebergScanExec) openScan() error {
 	for i, col := range e.plan.Columns {
 		fields[i] = col.Name.O
 	}
-	schema, records, closeScan, err := e.plan.IcebergScan.Open(e.scanCtx, fields, e.filter, e.MaxChunkSize(), e.stats)
+	opened, err := e.plan.IcebergScan.Open(e.scanCtx, fields, e.filter, e.MaxChunkSize(), e.stats, e.tryMetadataCount)
 	if err != nil {
 		e.cancel()
 		return err
 	}
+	e.closeScan = opened.Close
+	e.metadataCount = opened.MetadataCount
+	if e.metadataCount != nil {
+		e.skipScan = true
+		return nil
+	}
 	e.ordinals = make([]int, len(fields))
 	for i, field := range fields {
-		index := schema.FieldIndices(field)
+		index := opened.Schema.FieldIndices(field)
 		if len(index) != 1 {
 			e.cancel()
-			_ = closeScan()
+			_ = e.closeScan()
+			e.closeScan = nil
 			return fmt.Errorf("Iceberg scan schema does not contain exactly one field named %q", field)
 		}
 		e.ordinals[i] = index[0]
 	}
-	e.closeScan = closeScan
-	e.next, e.stop = iter.Pull2(records)
+	e.next, e.stop = iter.Pull2(opened.Records)
 	e.row = 0
 	return nil
 }
@@ -240,10 +249,11 @@ func (e *icebergScanExec) Close() error {
 		coll.RegisterStats(e.ID(), &icebergRuntimeStats{
 			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
 			runtimeRanges: e.runtimeRanges, planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes,
-			readConcurrency: e.stats.ReadConcurrency,
+			readConcurrency: e.stats.ReadConcurrency, metadataCount: e.metadataCount != nil,
 		})
 	}
 	e.stats = nil
+	e.metadataCount = nil
 	return err
 }
 
@@ -312,10 +322,55 @@ func (e *icebergScanExec) appendTime(req *chunk.Chunk, col int, input time.Time,
 	return nil
 }
 
+// icebergMetadataCountExec can return a count obtained by the Iceberg scan
+// during Open. Delegate the ordinary path and resource ownership to the same
+// aggregate, including its source Selection and Iceberg scan.
+type icebergMetadataCountExec struct {
+	exec.Executor
+	scan    *icebergScanExec
+	emitted bool
+}
+
+func (e *icebergMetadataCountExec) Open(ctx context.Context) error {
+	e.emitted = false
+	return e.Executor.Open(ctx)
+}
+
+func (e *icebergMetadataCountExec) Next(ctx context.Context, req *chunk.Chunk) error {
+	if e.scan.metadataCount == nil {
+		return e.Executor.Next(ctx, req)
+	}
+	req.Reset()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !e.emitted {
+		req.AppendInt64(0, *e.scan.metadataCount)
+		e.emitted = true
+	}
+	return nil
+}
+
+func withIcebergMetadataCount(agg, child exec.Executor, plan *plannercore.PhysicalMemTable) exec.Executor {
+	if plan == nil {
+		return agg
+	}
+	if selection, ok := child.(*SelectionExec); ok {
+		child = selection.AllChildren()[0]
+	}
+	scan, ok := child.(*icebergScanExec)
+	if !ok || scan.plan != plan {
+		return agg
+	}
+	scan.tryMetadataCount = true
+	return &icebergMetadataCountExec{Executor: agg, scan: scan}
+}
+
 type icebergRuntimeStats struct {
 	firstIO, planTime                  time.Duration
 	plannedDataBytes                   int64
 	readConcurrency                    int
+	metadataCount                      bool
 	files, opens, bytesRead, peakArrow int64
 	runtimeRanges                      string
 }
@@ -323,6 +378,9 @@ type icebergRuntimeStats struct {
 func (s *icebergRuntimeStats) String() string {
 	info := fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d, plan_time: %s, planned_data_bytes: %d, readers: %d",
 		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow, execdetails.FormatDuration(s.planTime), s.plannedDataBytes, s.readConcurrency)
+	if s.metadataCount {
+		info += ", metadata_count: true, data_files_opened: 0"
+	}
 	if s.runtimeRanges != "" {
 		info += ", runtime_ranges: " + s.runtimeRanges
 	}
@@ -337,6 +395,7 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.planTime += n.planTime
 	s.plannedDataBytes += n.plannedDataBytes
 	s.readConcurrency = max(s.readConcurrency, n.readConcurrency)
+	s.metadataCount = s.metadataCount && n.metadataCount
 	s.files += n.files
 	s.opens += n.opens
 	s.bytesRead += n.bytesRead

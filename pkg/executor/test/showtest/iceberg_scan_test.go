@@ -92,6 +92,11 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	tk.MustExec("set tidb_enable_non_prepared_plan_cache = on, tidb_enable_prepared_plan_cache = on")
 	tk.MustQuery("select id, title from lake.orders order by id").Check(testkit.Rows("1 red", "2 <nil>"))
 	tk.MustQuery("select count(*) from lake.orders").Check(testkit.Rows("2"))
+	streamCount := "select /*+ STREAM_AGG() */ count(*) from lake.orders"
+	tk.MustQuery(streamCount).Check(testkit.Rows("2"))
+	streamCountPlan := tk.MustQuery("explain analyze " + streamCount).String()
+	require.Contains(t, streamCountPlan, "StreamAgg")
+	require.Contains(t, streamCountPlan, "metadata_count: true, data_files_opened: 0")
 	tk.MustQuery("select title from lake.orders where id = 2").Check(testkit.Rows("<nil>"))
 	plan := fmt.Sprint(tk.MustQuery("explain select title from lake.orders where id = 2").Rows())
 	require.Regexp(t, `TableRangeScan_[0-9]+ \[iceberg\]`, plan)

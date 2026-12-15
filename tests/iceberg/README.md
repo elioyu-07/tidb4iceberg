@@ -15,6 +15,19 @@ TILAKE_ICEBERG_FIXTURE_DIR="$fixture_dir" go test -tags=intest -count=1 -v \
 
 Iceberg prepared statements resolve Catalog metadata at each execution and bypass the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
 
+## Metadata COUNT(*)
+
+A plain single-table `COUNT(*)` can use the selected Iceberg snapshot's exact
+file-level row counts. This covers full-table counts and supported DATE filters
+that accept all rows of every selected file, such as a range covering complete
+day partitions. TiDB uses normal scans for residual row filters, applicable
+position or equality deletes, and other aggregate shapes. Byte-range splits
+contribute their enclosing file's row count only once.
+
+`EXPLAIN` identifies a metadata count candidate. `EXPLAIN ANALYZE` shows
+`metadata_count: true, data_files_opened: 0` when metadata provides the answer.
+The scan still reads the Iceberg metadata needed to plan the selected snapshot.
+
 ## Date ranges and scan diagnostics
 
 Use ordinary SQL such as `WHERE order_date >= DATE '2026-12-08' AND order_date < DATE '2026-12-15'`.

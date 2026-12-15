@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -111,10 +112,20 @@ func (s *ScanSource) Snapshots() []table.Snapshot {
 	return snapshots
 }
 
-// Open plans a scan of the snapshot in the pinned Catalog response.
-func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.BooleanExpression, batchSize int, stats *ScanStats) (
-	*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], func() error, error,
-) {
+// OpenedScan holds an exact metadata count or a stream of Arrow records.
+type OpenedScan struct {
+	Schema        *arrow.Schema
+	Records       iter.Seq2[arrow.RecordBatch, error]
+	Close         func() error
+	MetadataCount *int64
+}
+
+// Open plans a scan of the snapshot in the pinned Catalog response. A metadata
+// count may be returned if all selected data is covered by the filter and no
+// delete files apply. Otherwise the same planned tasks are read as usual.
+func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.BooleanExpression,
+	batchSize int, stats *ScanStats, tryMetadataCount bool,
+) (*OpenedScan, error) {
 	if stats != nil {
 		stats.started = time.Now()
 		ctx = compute.WithAllocator(ctx, &scanAllocator{stats: stats})
@@ -124,7 +135,7 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 		fsys.stats = stats
 	}
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	pinned := s.pinnedTable(fsys)
 	scanOptions := []table.ScanOption{table.WithSelectedFields(fields...), table.WithRowFilter(filter),
@@ -139,7 +150,7 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 	tasks, err := scan.PlanFiles(ctx)
 	if err != nil {
 		_ = closeScan()
-		return nil, nil, nil, scanError(ctx, "plan", err)
+		return nil, scanError(ctx, "plan", err)
 	}
 	if stats != nil {
 		stats.PlanTime = time.Since(planningStart)
@@ -148,11 +159,16 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 			stats.PlannedDataBytes += task.File.FileSizeBytes()
 		}
 	}
+	if tryMetadataCount {
+		if count, exact := countIcebergTasks(tasks, filter != nil); exact {
+			return &OpenedScan{MetadataCount: &count, Close: closeScan}, nil
+		}
+	}
 	var largestFile int64
 	for _, task := range tasks {
 		if err := validateTask(task); err != nil {
 			_ = closeScan()
-			return nil, nil, nil, err
+			return nil, err
 		}
 		workingBytes := task.File.FileSizeBytes()
 		for _, file := range task.DeleteFiles {
@@ -183,9 +199,9 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 	schema, records, err := scan.ReadTasks(ctx, tasks)
 	if err != nil {
 		_ = closeScan()
-		return nil, nil, nil, scanError(ctx, "open", err)
+		return nil, scanError(ctx, "open", err)
 	}
-	return schema, func(yield func(arrow.RecordBatch, error) bool) {
+	return &OpenedScan{Schema: schema, Close: closeScan, Records: func(yield func(arrow.RecordBatch, error) bool) {
 		for record, err := range records {
 			if err != nil {
 				yield(nil, scanError(ctx, "read", err))
@@ -195,7 +211,33 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 				return
 			}
 		}
-	}, closeScan, nil
+	}}, nil
+}
+
+// countIcebergTasks only trusts whole-file record counts. The local planner
+// may split a Parquet file into byte ranges; its first range always starts at
+// zero. Each range carries the same file-level row count and residual.
+func countIcebergTasks(tasks []table.FileScanTask, hasFilter bool) (int64, bool) {
+	var count int64
+	for _, task := range tasks {
+		if task.File.FileFormat() != iceberg.ParquetFile ||
+			len(task.DeleteFiles)+len(task.EqualityDeleteFiles)+len(task.DeletionVectorFiles) != 0 {
+			return 0, false
+		}
+		if hasFilter {
+			if _, coversFile := task.Residual.(iceberg.AlwaysTrue); !coversFile {
+				return 0, false
+			}
+		}
+		if task.Start == 0 {
+			rows := task.File.Count()
+			if rows < 0 || rows > math.MaxInt64-count {
+				return 0, false
+			}
+			count += rows
+		}
+	}
+	return count, true
 }
 
 // Use only operator-configured I/O. REST table properties can carry credentials or endpoint overrides.

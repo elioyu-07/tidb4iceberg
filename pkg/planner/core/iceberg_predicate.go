@@ -22,6 +22,7 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -43,7 +44,7 @@ type icebergPredicateExtractor struct {
 func (e *icebergPredicateExtractor) Extract(_ base.PlanContext, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) []expression.Expression {
 	e.filter = nil
 	for _, pred := range predicates {
-		if filter := icebergFilePredicate(schema, names, pred); filter != nil {
+		if filter, _ := icebergFilePredicate(schema, pred, func(idx int) string { return names[idx].OrigColName.O }); filter != nil {
 			if e.filter == nil {
 				e.filter = filter
 			} else {
@@ -59,10 +60,12 @@ func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.S
 	return source.Estimate(e.ctx, e.filter)
 }
 
-func icebergFilePredicate(schema *expression.Schema, names []*types.FieldName, pred expression.Expression) iceberg.BooleanExpression {
+// icebergFilePredicate translates a SQL comparison. The second result reports
+// whether it was a DATE comparison eligible for metadata COUNT(*).
+func icebergFilePredicate(schema *expression.Schema, pred expression.Expression, columnName func(int) string) (iceberg.BooleanExpression, bool) {
 	comparison, ok := pred.(*expression.ScalarFunction)
 	if !ok || len(comparison.GetArgs()) != 2 {
-		return nil
+		return nil, false
 	}
 	op := comparison.FuncName.L
 	lhs, rhs := comparison.GetArgs()[0], comparison.GetArgs()[1]
@@ -85,38 +88,38 @@ func icebergFilePredicate(schema *expression.Schema, names []*types.FieldName, p
 		// This preserves its calendar date and appends a zero time of day.
 		cast, castOK := lhs.(*expression.ScalarFunction)
 		if !castOK || cast.FuncName.L != ast.Cast || cast.RetType.GetType() != mysql.TypeDatetime || len(cast.GetArgs()) != 1 {
-			return nil
+			return nil, false
 		}
 		col, ok = cast.GetArgs()[0].(*expression.Column)
 		if !ok || col.RetType.GetType() != mysql.TypeDate {
-			return nil
+			return nil, false
 		}
 	}
 	literal, ok := rhs.(*expression.Constant)
 	if !ok || literal.DeferredExpr != nil || literal.ParamMarker != nil {
-		return nil
+		return nil, false
 	}
 	idx := schema.ColumnIndex(col)
 	if idx < 0 {
-		return nil
+		return nil, false
 	}
-	ref := iceberg.Reference(names[idx].OrigColName.O)
+	ref := iceberg.Reference(columnName(idx))
 	if col.RetType.GetType() == mysql.TypeDate {
-		return icebergDatePredicate(op, ref, literal.Value)
+		return icebergDatePredicate(op, ref, literal.Value), true
 	}
 	if op != ast.EQ || literal.Value.Kind() != types.KindInt64 {
-		return nil
+		return nil, false
 	}
 	value := literal.Value.GetInt64()
 	switch col.RetType.GetType() {
 	case mysql.TypeLong:
 		if value >= math.MinInt32 && value <= math.MaxInt32 {
-			return iceberg.EqualTo(ref, int32(value))
+			return iceberg.EqualTo(ref, int32(value)), false
 		}
 	case mysql.TypeLonglong:
-		return iceberg.EqualTo(ref, value)
+		return iceberg.EqualTo(ref, value), false
 	}
-	return nil
+	return nil, false
 }
 
 func icebergDatePredicate(op string, ref iceberg.UnboundTerm, literal types.Datum) iceberg.BooleanExpression {
@@ -182,6 +185,62 @@ func (p *PhysicalMemTable) IcebergFilter() iceberg.BooleanExpression {
 		return extractor.filter
 	}
 	return nil
+}
+
+// IcebergMetadataCountScan identifies a single Iceberg scan under a complete
+// COUNT(*) aggregation. The scan must know all SQL predicates before it can
+// prove at execution time that every selected file contributes its full count.
+func (p *basePhysicalAgg) IcebergMetadataCountScan() *PhysicalMemTable {
+	if len(p.GroupByItems) != 0 || len(p.AggFuncs) != 1 || len(p.Children()) != 1 {
+		return nil
+	}
+	count := p.AggFuncs[0]
+	if count.Name != ast.AggFuncCount || count.Mode != aggregation.CompleteMode ||
+		count.HasDistinct || len(count.OrderByItems) != 0 || len(count.Args) != 1 {
+		return nil
+	}
+	// The parser represents COUNT(*) using the constant integer 1.
+	arg, ok := count.Args[0].(*expression.Constant)
+	if !ok || arg.DeferredExpr != nil || arg.ParamMarker != nil ||
+		arg.Value.Kind() != types.KindInt64 || arg.Value.GetInt64() != 1 {
+		return nil
+	}
+
+	child := p.Children()[0]
+	var conditions []expression.Expression
+	if selection, ok := child.(*PhysicalSelection); ok {
+		if len(selection.Children()) != 1 {
+			return nil
+		}
+		conditions = selection.Conditions
+		child = selection.Children()[0]
+	}
+	scan, ok := child.(*PhysicalMemTable)
+	if !ok || scan.IcebergScan == nil || scan.IcebergJoinFilter != nil {
+		return nil
+	}
+	pushed := scan.IcebergFilter()
+	if len(conditions) == 0 {
+		if pushed == nil {
+			return scan
+		}
+		return nil
+	}
+
+	var exact iceberg.BooleanExpression = iceberg.AlwaysTrue{}
+	for _, condition := range conditions {
+		filter, isDate := icebergFilePredicate(scan.Schema(), condition, func(idx int) string {
+			return scan.Columns[idx].Name.O
+		})
+		if filter == nil || !isDate {
+			return nil
+		}
+		exact = iceberg.NewAnd(exact, filter)
+	}
+	if pushed == nil || !exact.Equals(pushed) {
+		return nil
+	}
+	return scan
 }
 
 // GetPlanCostVer1 prices Iceberg scans using snapshot statistics when available.
