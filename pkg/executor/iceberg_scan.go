@@ -171,6 +171,9 @@ func (e *icebergScanExec) openScan() error {
 
 func (e *icebergScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 	req.Reset()
+	if req.NumCols() == 0 {
+		req.SetNumVirtualRows(0)
+	}
 	stopCancel := context.AfterFunc(ctx, e.cancel)
 	defer stopCancel()
 	if err := ctx.Err(); err != nil {
@@ -200,21 +203,58 @@ func (e *icebergScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 				e.memTracker.ReplaceBytesUsed(e.stats.ArrowBytes())
 			}
 		}
-		for i, ordinal := range e.ordinals {
-			value := e.record.Column(ordinal)
-			if value.IsNull(e.row) {
-				req.AppendNull(i)
-				continue
-			}
-			if err := e.appendValue(req, i, value, e.row); err != nil {
+		n := int(min(int64(req.RequiredRows()-req.NumRows()), e.record.NumRows()-int64(e.row)))
+		if n != 0 {
+			if err := e.appendBatch(ctx, req, e.row, e.row+n); err != nil {
 				return err
 			}
+			e.row += n
 		}
-		e.row++
 		if int64(e.row) == e.record.NumRows() {
 			e.record.Release()
 			e.record = nil
 			e.row = 0
+		}
+	}
+	return nil
+}
+
+// appendBatch copies a span in the current Arrow record into an output Chunk.
+// The Arrow buffers may be released as soon as the record has been consumed.
+func (e *icebergScanExec) appendBatch(ctx context.Context, req *chunk.Chunk, lo, hi int) error {
+	if len(e.ordinals) == 0 {
+		req.SetNumVirtualRows(req.NumRows() + hi - lo)
+		return nil
+	}
+	for i, ordinal := range e.ordinals {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		value := e.record.Column(ordinal)
+		if value.NullN() == 0 {
+			col := req.Column(i)
+			switch v := value.(type) {
+			case *array.Int64:
+				col.AppendInt64Batch(v.Int64Values()[lo:hi])
+				continue
+			case *array.String:
+				off := v.ValueOffsets()
+				chunk.AppendStringBatch(col, v.ValueBytes()[off[lo]-off[0]:off[hi]-off[0]], off[lo:hi+1])
+				continue
+			case *array.LargeString:
+				off := v.ValueOffsets()
+				chunk.AppendStringBatch(col, v.ValueBytes()[off[lo]-off[0]:off[hi]-off[0]], off[lo:hi+1])
+				continue
+			}
+		}
+		for row := lo; row < hi; row++ {
+			if value.IsNull(row) {
+				req.AppendNull(i)
+				continue
+			}
+			if err := e.appendValue(req, i, value, row); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
