@@ -29,6 +29,7 @@ python tests/iceberg/mixed_join/run_bench.py \
 Keep the generated fixture in place, since Spark's copy plan refers to local
 files by absolute path. Reuse it for comparisons with a different binary or
 reader count. Set `--phase plans` or `--phase mixed` to rerun either part.
+For an optimizer change, use `--default-plan-only` to compare unhinted plans.
 The default fixture has one million orders in 64 files, 100,000 customers,
 and four stores.
 

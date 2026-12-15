@@ -118,6 +118,7 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	joinPlan := tk.MustQuery("explain format='brief' select /*+ HASH_JOIN(o,n) */ o.title, n.name from lake.orders o join native_ids n on o.id = n.id").String()
 	require.Contains(t, joinPlan, "HashJoin")
 	require.Contains(t, joinPlan, "[iceberg]")
+	require.Contains(t, joinPlan, "est_partition_ndv(id):2")
 	tk.MustQuery("select o.title, n.name from lake.orders as o join native_ids as n on o.id = n.id order by n.id").
 		Check(testkit.Rows("red first", "<nil> second"))
 	require.Len(t, tk.MustQuery("select id from lake.orders limit 1").Rows(), 1)

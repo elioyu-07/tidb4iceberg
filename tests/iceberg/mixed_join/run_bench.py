@@ -301,6 +301,8 @@ def main():
     parser.add_argument("--phase", choices=("all", "plans", "mixed"), default="all")
     parser.add_argument("--case", dest="cases", action="append", choices=REPORTS,
                         help="select a report for the plan comparison, repeat to select more")
+    parser.add_argument("--default-plan-only", action="store_true",
+                        help="measure the unhinted plans when rerunning against an optimizer change")
     args = parser.parse_args()
     if min(args.samples, args.seconds, args.points_per_second, args.procs) < 1 or args.warmups < 0:
         parser.error("invalid timing or CPU options")
@@ -312,7 +314,8 @@ def main():
 
     selected = dict.fromkeys(args.cases or REPORTS)
     queries = {name: sql(name) for name in selected}
-    variants = {name: {label: sql(name, hint) for label, hint in plan_hints(name).items()}
+    variants = {name: ({} if args.default_plan_only else
+                       {label: sql(name, hint) for label, hint in plan_hints(name).items()})
                 for name in selected}
     args.out.mkdir(parents=True)
     results = dict(
