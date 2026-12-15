@@ -183,6 +183,20 @@ SELECT * FROM sales.orders_ext FOR VERSION AS OF 2772380552246127692;
 
 Both statements require SELECT on the external table. The list contains retained versions ordered by commit time, newest first. The columns are `version`, `committed_at` (UTC with millisecond precision), `operation`, and `is_current` (1 for the current snapshot). Copy the positive decimal `version` into the query with or without quotes. Historical reads use the snapshot's rows and its recorded schema. Older snapshots without a schema ID use the current table schema. An unknown or expired version returns an error. The clause applies to one table reference, and the usual Iceberg autocommit SELECT requirements still apply.
 
+Use an existing Iceberg tag to select a named historical snapshot:
+
+```sql
+SELECT * FROM sales.orders_ext FOR VERSION AS OF 'nov_close';
+SHOW ICEBERG FILES FROM sales.orders_ext FOR VERSION AS OF 'nov_close';
+```
+
+Tags are case-sensitive and resolved from the same Catalog response as the
+statement's other references to that table. A tag pins the referenced
+snapshot and its historical schema; a missing tag or snapshot is an error.
+Quoted numeric values remain snapshot IDs. Branches (including `main`) are
+not accepted as tags. TiDB does not create tags, select by timestamp, or
+change the snapshot of any native TiKV table in the query.
+
 ## Inspect a snapshot's partitions and files
 
 Use the snapshot ID shown in `EXPLAIN` to check which files were present in

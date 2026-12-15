@@ -61,6 +61,7 @@ func TestIcebergSparkParity(t *testing.T) {
 		TimeZone          string `json:"time_zone"`
 		Rows              [][]*string
 		LiveFiles         []sparkIcebergFile `json:"live_files"`
+		Tag               string
 	}
 	require.NoError(t, json.Unmarshal(data, &cases))
 	require.NotEmpty(t, cases)
@@ -175,6 +176,30 @@ func TestIcebergSparkParity(t *testing.T) {
 			// Resolve every retained version using the same registration and latest metadata.
 			query = fmt.Sprintf("select %s from test.%s for version as of %d%s", projection, history[tc.Table], tc.Snapshot, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
+			if tc.Tag != "" {
+				historyTable := "test." + history[tc.Table]
+				tagged := fmt.Sprintf("%s for version as of '%s'", historyTable, tc.Tag)
+				tagQuery := "select " + projection + " from " + tagged
+				require.ElementsMatch(t, expected, tk.MustQuery(tagQuery).Rows())
+				require.Contains(t, tk.MustQuery("explain "+tagQuery).String(), fmt.Sprintf("snapshot:%d", tc.Snapshot))
+				for _, show := range []string{"show iceberg files from ", "show iceberg partitions from "} {
+					byID := fmt.Sprintf("%s for version as of %d", historyTable, tc.Snapshot)
+					require.NotEmpty(t, tk.MustQuery(show+tagged).Rows())
+					require.ElementsMatch(t, tk.MustQuery(show+byID).Rows(), tk.MustQuery(show+tagged).Rows())
+				}
+				tk.MustContainErrMsg("select id from "+historyTable+" for version as of 'missing_tag'", `Iceberg tag "missing_tag" does not exist`)
+				tk.MustContainErrMsg("select id from "+historyTable+" for version as of 'NOV_CLOSE'", `Iceberg tag "NOV_CLOSE" does not exist`)
+				tk.MustContainErrMsg("select id from "+historyTable+" for version as of 'main'", `Iceberg reference "main" is not a tag`)
+				tk.MustContainErrMsg("select id from "+historyTable+" for version as of '9223372036854775808'", "positive 64-bit snapshot ID")
+				tk.MustExec("create user 'tag_reader'@'%'")
+				reader := testkit.NewTestKit(t, store)
+				require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "tag_reader", Hostname: "localhost"}, nil, nil, nil))
+				reader.MustGetErrCode(tagQuery, mysql.ErrTableaccessDenied)
+				reader.MustGetErrCode("show iceberg files from "+tagged, mysql.ErrTableaccessDenied)
+				tk.MustExec("grant select on " + historyTable + " to 'tag_reader'@'%'")
+				require.ElementsMatch(t, expected, reader.MustQuery(tagQuery).Rows())
+				tk.MustExec("drop user 'tag_reader'@'%'")
+			}
 			if len(tc.LiveFiles) > 0 {
 				checkIcebergMetadataParity(t, tk, alias, "test."+history[tc.Table], tc.Snapshot, tc.LiveFiles)
 			}
