@@ -278,6 +278,27 @@ func (s *Scanner) Lex(v *yySymType) int {
 		s.lastKeyword = memberof
 		return memberof
 	}
+	// Keep ICEBERG and FILES usable as ordinary identifiers.
+	if tok == show {
+		lookahead := *s
+		lookahead.buf = bytes.Buffer{}
+		lookahead.errs, lookahead.warns = nil, nil
+		first, _, engine := lookahead.scan()
+		second, _, target := lookahead.scan()
+		if first == identifier && second == identifier && strings.EqualFold(engine, "ICEBERG") &&
+			(strings.EqualFold(target, "FILES") || strings.EqualFold(target, "PARTITIONS")) && lookahead.getNextToken() == from {
+			_, _, engine = s.scan()
+			_, pos, target = s.scan()
+			v.ident = fmt.Sprintf("%s %s %s", v.ident, engine, target)
+			s.lastScanOffset, v.offset = pos.Offset, pos.Offset
+			if strings.EqualFold(target, "FILES") {
+				s.lastKeyword = showIcebergFiles
+				return showIcebergFiles
+			}
+			s.lastKeyword = showIcebergPartitions
+			return showIcebergPartitions
+		}
+	}
 	// Keep VERSION and SNAPSHOTS usable as identifiers and function names.
 	if tok == forKwd || tok == show {
 		word, following, compound := "VERSION", as, forVersion

@@ -6085,6 +6085,12 @@ func buildShowSchema(s *ast.ShowStmt, isView bool, isSequence bool) (schema *exp
 		ftypes = []byte{mysql.TypeVarchar, mysql.TypeVarchar, mysql.TypeLonglong,
 			mysql.TypeVarchar, mysql.TypeVarchar, mysql.TypeLonglong, mysql.TypeVarchar}
 		flags = []uint{0, 0, mysql.UnsignedFlag | mysql.NotNullFlag, 0, 0, 0, 0}
+	case ast.ShowIcebergFiles:
+		names = []string{"version", "spec_id", "partition", "content", "file_path", "file_format", "record_count", "file_size_bytes"}
+		ftypes = []byte{mysql.TypeVarchar, mysql.TypeLong, mysql.TypeVarchar, mysql.TypeVarchar, mysql.TypeVarchar, mysql.TypeVarchar, mysql.TypeLonglong, mysql.TypeLonglong}
+	case ast.ShowIcebergPartitions:
+		names = []string{"version", "spec_id", "partition", "data_files", "position_delete_files", "equality_delete_files", "data_records", "data_bytes"}
+		ftypes = []byte{mysql.TypeVarchar, mysql.TypeLong, mysql.TypeVarchar, mysql.TypeLonglong, mysql.TypeLonglong, mysql.TypeLonglong, mysql.TypeLonglong, mysql.TypeLonglong}
 	case ast.ShowSnapshots:
 		schema, names := convert2OutputSchemasAndNames(
 			[]string{"version", "committed_at", "operation", "is_current"},

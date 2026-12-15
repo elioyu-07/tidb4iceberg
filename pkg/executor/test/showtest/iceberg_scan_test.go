@@ -126,6 +126,8 @@ func TestIcebergStreamingSQL(t *testing.T) {
 		Check(testkit.Rows("red first", "<nil> second"))
 	require.Len(t, tk.MustQuery("select id from lake.orders limit 1").Rows(), 1)
 	checkIcebergHashJoinFilter(t, tk)
+	tk.MustContainErrMsg("show iceberg files from test.native_ids", "requires an Iceberg table")
+	tk.MustContainErrMsg("show iceberg partitions from test.native_ids for version as of 1", "requires an external table")
 
 	loads.Store(0)
 	publishOnLoad.Store(true)
@@ -385,6 +387,10 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	count := loads.Load()
 	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
 	reader.MustGetErrCode("prepare denied from 'select * from sales.orders_ext'", mysql.ErrTableaccessDenied)
+	const showFiles = "show iceberg files from sales.orders_ext"
+	const showPartitions = "show iceberg partitions from sales.orders_ext"
+	reader.MustGetErrCode(showFiles, mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode(showPartitions+" for version as of 123", mysql.ErrTableaccessDenied)
 	reader.MustGetErrCode(showSnapshots, mysql.ErrTableaccessDenied)
 	reader.MustGetErrCode(historical, mysql.ErrTableaccessDenied)
 	require.Equal(t, count, loads.Load())
@@ -394,6 +400,10 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	reader.MustQuery("execute reader_stmt").Check(testkit.Rows("3"))
 	reader.MustQuery("show tables from sales").Check(testkit.Rows("orders_ext"))
 	reader.MustQuery(showSnapshots).Check(expectedSnapshots)
+	require.NotEmpty(t, reader.MustQuery(showFiles).Rows())
+	require.NotEmpty(t, reader.MustQuery(showPartitions).Rows())
+	reader.MustContainErrMsg(showFiles+" for version as of 999999999", "does not exist")
+
 	reader.MustExec("prepare reader_snapshots from '" + showSnapshots + "'")
 	reader.MustQuery(historical).Check(testkit.Rows("1", "2"))
 	reader.MustQuery("select table_type, engine from information_schema.tables where table_schema = 'sales' and table_name = 'orders_ext'").
@@ -408,6 +418,9 @@ func TestIcebergRegistrationSQL(t *testing.T) {
 	reader.MustGetErrCode("select * from sales.orders_ext", mysql.ErrTableaccessDenied)
 	reader.MustGetErrCode("execute reader_stmt", mysql.ErrTableaccessDenied)
 	reader.MustGetErrCode("execute reader_snapshots", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode(showFiles, mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode(showPartitions, mysql.ErrTableaccessDenied)
+
 	require.Equal(t, count, loads.Load())
 	admin.MustExec("grant select on sales.orders_ext to 'reader'@'%'")
 	reader.MustQuery("execute reader_stmt").Check(testkit.Rows("3"))

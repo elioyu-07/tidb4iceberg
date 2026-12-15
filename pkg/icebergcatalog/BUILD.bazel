@@ -7,6 +7,7 @@ go_library(
         "columns.go",
         "create_table.go",
         "estimate.go",
+        "inspect.go",
         "registration.go",
         "scan.go",
     ],

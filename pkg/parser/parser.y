@@ -57,6 +57,8 @@ import (
 	asof                 "AS OF"
 	forVersion           "FOR VERSION"
 	showSnapshots        "SHOW SNAPSHOTS"
+	showIcebergFiles     "SHOW ICEBERG FILES"
+	showIcebergPartitions "SHOW ICEBERG PARTITIONS"
 	toTimestamp          "TO TIMESTAMP"
 	toTSO                "TO TSO"
 	memberof             "MEMBER OF"
@@ -1207,6 +1209,7 @@ import (
 	HavingClause                           "HAVING clause"
 	AsOfClause                             "AS OF clause"
 	AsOfClauseOpt                          "AS OF clause optional"
+	IcebergShowVersionOpt                  "optional Iceberg SHOW version"
 	TableVersion                           "table version literal"
 	HandleRange                            "handle range"
 	HandleRangeList                        "handle range list"
@@ -10033,6 +10036,16 @@ TableFactor:
 		$$ = $2
 	}
 
+IcebergShowVersionOpt:
+	/* empty */
+	{
+		$$ = (*ast.TableVersion)(nil)
+	}
+|	forVersion asof TableVersion
+	{
+		$$ = $3
+	}
+
 TableVersion:
 	intLit
 	{
@@ -11640,6 +11653,18 @@ ShowStmt:
 |	showSnapshots "FROM" TableName
 	{
 		$$ = &ast.ShowStmt{Tp: ast.ShowSnapshots, Table: $3.(*ast.TableName)}
+	}
+|	showIcebergFiles "FROM" TableName IcebergShowVersionOpt
+	{
+		tn := $3.(*ast.TableName)
+		tn.Version = $4.(*ast.TableVersion)
+		$$ = &ast.ShowStmt{Tp: ast.ShowIcebergFiles, Table: tn}
+	}
+|	showIcebergPartitions "FROM" TableName IcebergShowVersionOpt
+	{
+		tn := $3.(*ast.TableName)
+		tn.Version = $4.(*ast.TableVersion)
+		$$ = &ast.ShowStmt{Tp: ast.ShowIcebergPartitions, Table: tn}
 	}
 |	"SHOW" "CATALOGS"
 	{

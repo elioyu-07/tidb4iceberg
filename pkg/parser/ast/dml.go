@@ -3140,6 +3140,8 @@ const (
 	ShowSnapshots
 	ShowCatalogs
 	ShowCreateCatalog
+	ShowIcebergFiles
+	ShowIcebergPartitions
 )
 
 const (
@@ -3234,8 +3236,15 @@ func (n *ShowStmt) Restore(ctx *format.RestoreCtx) error {
 	switch n.Tp {
 	case ShowBinlogStatus:
 		ctx.WriteKeyWord("BINARY LOG STATUS")
-	case ShowSnapshots:
-		ctx.WriteKeyWord("SNAPSHOTS FROM ")
+	case ShowSnapshots, ShowIcebergFiles, ShowIcebergPartitions:
+		switch n.Tp {
+		case ShowSnapshots:
+			ctx.WriteKeyWord("SNAPSHOTS FROM ")
+		case ShowIcebergFiles:
+			ctx.WriteKeyWord("ICEBERG FILES FROM ")
+		case ShowIcebergPartitions:
+			ctx.WriteKeyWord("ICEBERG PARTITIONS FROM ")
+		}
 		if err := n.Table.Restore(ctx); err != nil {
 			return errors.Annotate(err, "An error occurred while restore ShowStmt.Table")
 		}

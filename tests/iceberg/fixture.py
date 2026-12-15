@@ -227,6 +227,22 @@ def create():
     record("count_split_data_file", "count_splits", ["COUNT(*)"], [[16000]],
            metadata_count=True, split_count=True)
 
+    metadata_cases = {"v1_pinned_before_append", "v1_current", "v2_pinned_before_delete",
+                      "v2_position_delete", "v2_evolved_schema_and_partition", "v2_equality_delete",
+                      "day_and_month_range_after_delete", "v2_types_utc"}
+    for case in cases:
+        if case["name"] not in metadata_cases:
+            continue
+        files = spark.read.option("snapshot-id", str(case["snapshot"])).table(
+            f"fixture.checks.{case['table']}.files")
+        case["live_files"] = [
+            dict(content=row.content, spec_id=row.spec_id, path=row.file_path,
+                 file_format=row.file_format, records=row.record_count, size=row.file_size_in_bytes)
+            for row in files.select("content", "spec_id", "file_path", "file_format",
+                                    "record_count", "file_size_in_bytes").collect()
+        ]
+        assert case["live_files"], case["name"]
+
     (root / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
 
 

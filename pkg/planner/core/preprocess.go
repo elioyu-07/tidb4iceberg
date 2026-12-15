@@ -1644,8 +1644,13 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		if explain, ok := stmt.(*ast.ExplainStmt); ok {
 			stmt = explain.Stmt
 		}
-		switch stmt.(type) {
+		switch node := stmt.(type) {
 		case *ast.SelectStmt, *ast.SetOprStmt:
+		case *ast.ShowStmt:
+			if node.Tp != ast.ShowIcebergFiles && node.Tp != ast.ShowIcebergPartitions {
+				p.err = errors.New("FOR VERSION AS OF is not supported for this SHOW statement")
+				return
+			}
 		default:
 			p.err = errors.New("FOR VERSION AS OF requires a read-only SELECT")
 			return
@@ -1744,9 +1749,15 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		p.err = errors.New("FOR VERSION AS OF requires an external table with version history")
 		return
 	}
-	if show, ok := p.root.(*ast.ShowStmt); ok && show.Tp == ast.ShowSnapshots {
-		p.err = errors.New("SHOW SNAPSHOTS requires an external table with version history")
-		return
+	if show, ok := p.root.(*ast.ShowStmt); ok {
+		switch show.Tp {
+		case ast.ShowSnapshots:
+			p.err = errors.New("SHOW SNAPSHOTS requires an external table with version history")
+			return
+		case ast.ShowIcebergFiles, ast.ShowIcebergPartitions:
+			p.err = errors.New("SHOW ICEBERG requires an Iceberg table")
+			return
+		}
 	}
 	dbInfo, _ := infoschema.SchemaByTable(p.ensureInfoSchema(), tableInfo)
 	// tableName should be checked as sequence object.
@@ -1776,7 +1787,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		stmt = explain.Stmt
 	}
 	vars := p.sctx.GetSessionVars()
-	var scanTable, showSnapshots bool
+	var scanTable, showSnapshots, showMetadata bool
 	switch x := stmt.(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
 		if !ast.IsReadOnly(stmt) || !vars.IsAutocommit() || vars.InTxn() || tn.AsOf != nil ||
@@ -1793,6 +1804,9 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		switch x.Tp {
 		case ast.ShowSnapshots:
 			showSnapshots = true
+		case ast.ShowIcebergFiles, ast.ShowIcebergPartitions:
+			showMetadata = true
+			vars.StmtCtx.SetSkipPlanCache("Iceberg metadata uses a statement snapshot")
 		case ast.ShowColumns:
 		case ast.ShowCreateTable:
 			if registration == nil {
@@ -1839,6 +1853,11 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		if err != nil {
 			return err
 		}
+	}
+	if showMetadata {
+		resolved.IcebergMetadata = source
+		p.resolveCtx.AddTableName(resolved)
+		return nil
 	}
 	info, err := source.TableInfo()
 	if err != nil {
