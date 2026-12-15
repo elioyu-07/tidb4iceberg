@@ -227,6 +227,24 @@ def create():
     record("count_split_data_file", "count_splits", ["COUNT(*)"], [[16000]],
            metadata_count=True, split_count=True)
 
+    # A nested column comes first so row-count-only SELECT must choose a
+    # readable scalar, even if there are trailing nested columns as well.
+    spark.sql("CREATE TABLE fixture.checks.nested_orders ("
+              "address STRUCT<city:STRING>, order_id BIGINT, customer_id BIGINT, "
+              "items ARRAY<INT>, attrs MAP<STRING,STRING>) USING iceberg "
+              "TBLPROPERTIES ('format-version'='2')")
+    spark.sql("INSERT INTO fixture.checks.nested_orders VALUES "
+              "(named_struct('city','Shanghai'),1001,101,array(11,12),map('channel','app')), "
+              "(NULL,1002,102,NULL,NULL)")
+    record("nested_before_append", "nested_orders", ["order_id", "customer_id"], [[1001,101], [1002,102]])
+    spark.sql("INSERT INTO fixture.checks.nested_orders VALUES "
+              "(named_struct('city','Beijing'),1003,101,array(13),map('channel','web'))")
+    record("nested_current", "nested_orders", ["order_id", "customer_id"], [[1001,101], [1002,102], [1003,101]])
+    spark.sql("CREATE TABLE fixture.checks.nested_v1 (attrs MAP<STRING,STRING>, order_id BIGINT) "
+              "USING iceberg TBLPROPERTIES ('format-version'='1')")
+    spark.sql("INSERT INTO fixture.checks.nested_v1 VALUES (map('channel','app'), 2001)")
+    record("nested_v1_scalar", "nested_v1", ["order_id"], [[2001]])
+
     metadata_cases = {"v1_pinned_before_append", "v1_current", "v2_pinned_before_delete",
                       "v2_position_delete", "v2_evolved_schema_and_partition", "v2_equality_delete",
                       "day_and_month_range_after_delete", "v2_types_utc"}

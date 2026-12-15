@@ -59,15 +59,26 @@ func tableInfo(tbl *table.Table, schema *iceberg.Schema) (*model.TableInfo, erro
 			return nil, fmt.Errorf("invalid or ambiguous Iceberg column name %q", name.O)
 		}
 		seen[name.L] = struct{}{}
-		tp, err := fieldType(field.Type)
-		if err != nil {
-			return nil, err
+		var tp *types.FieldType
+		var nested string
+		switch field.Type.(type) {
+		case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType:
+			// Keep the column in the schema so explicit references and stars
+			// cannot silently change meaning. Validate reads after name resolution.
+			nested = field.Type.Type()
+			tp = types.NewFieldType(mysql.TypeLongBlob)
+		default:
+			var err error
+			tp, err = fieldType(field.Type)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if field.Required {
 			tp.AddFlag(mysql.NotNullFlag)
 		}
 		info.Columns = append(info.Columns, &model.ColumnInfo{
-			ID: int64(field.ID), Name: name, Offset: offset, State: model.StatePublic, FieldType: *tp, Comment: field.Doc,
+			ID: int64(field.ID), Name: name, Offset: offset, State: model.StatePublic, FieldType: *tp, Comment: field.Doc, IcebergNestedType: nested,
 		})
 	}
 	return info, nil

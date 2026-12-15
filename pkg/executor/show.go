@@ -872,6 +872,10 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 		desc := table.NewColDesc(col)
 		if externalKey != "" {
 			desc.Privileges = "select"
+			if nested := col.IcebergNestedType; nested != "" {
+				desc.Type = nested + " (unsupported)"
+				desc.Collation = nil
+			}
 		}
 		var columnDefault any
 		if desc.DefaultValue != nil {

@@ -391,6 +391,20 @@ func (er *expressionRewriter) ctxStackPop(num int) {
 }
 
 func (er *expressionRewriter) ctxStackAppend(col expression.Expression, name *types.FieldName) {
+	// Reject references before constant folding or empty-result optimization
+	// can erase them. Internal scan schema slots remain visible for SHOW and *.
+	if er.err == nil && er.planCtx != nil && len(er.planCtx.builder.icebergNestedColumns) != 0 {
+		var uid int64
+		switch c := col.(type) {
+		case *expression.Column:
+			uid = c.UniqueID
+		case *expression.CorrelatedColumn:
+			uid = c.UniqueID
+		}
+		if nested := er.planCtx.builder.icebergNestedColumns[uid]; nested != "" {
+			er.err = fmt.Errorf("Iceberg column %q has unsupported nested type %s", name.ColName.O, nested)
+		}
+	}
 	er.ctxStack = append(er.ctxStack, col)
 	er.ctxNameStk = append(er.ctxNameStk, name)
 }
