@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -93,6 +94,14 @@ func TestIcebergSparkParity(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/v1/config" {
 			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+			return
+		}
+		if r.URL.Path == strings.TrimSuffix(tablePath, "/") {
+			if err := json.NewEncoder(w).Encode(map[string]any{"identifiers": []map[string]any{
+				{"namespace": []string{"checks"}, "name": "nested_current"},
+			}}); err != nil {
+				t.Errorf("encode Iceberg table list: %v", err)
+			}
 			return
 		}
 		name, found := strings.CutPrefix(r.URL.Path, tablePath)
@@ -217,6 +226,40 @@ func TestIcebergSparkParity(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("nested_scalar_reads", func(t *testing.T) {
+		if _, ok := tables["nested_current"]; !ok {
+			t.Skip("regenerate Spark fixture for nested columns")
+		}
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+		tk.MustExec("use test")
+		const registered = "test.history_nested_orders"
+		const mapped = "nested_lake.nested_current"
+		defer config.RestoreFunc()()
+		config.UpdateGlobal(func(c *config.Config) {
+			c.Iceberg = config.IcebergCatalog{URI: server.URL, Namespace: []string{"checks"}, Schema: "nested_lake", DataRoot: warehouse}
+		})
+		for _, name := range []string{registered, mapped} {
+			tk.MustQuery("select order_id from " + name + " order by order_id").Check(testkit.Rows("1001", "1002", "1003"))
+			tk.MustQuery("select count(*) from " + name).Check(testkit.Rows("3"))
+			tk.MustQuery("select 1 from " + name + " limit 2").Check(testkit.Rows("1", "1"))
+			tk.MustContainErrMsg("select * from "+name, "unsupported nested type")
+			tk.MustContainErrMsg("select address from "+name+" where 1=0", `Iceberg column "address" has unsupported nested type struct`)
+			tk.MustContainErrMsg("select order_id from "+name+" where items is not null", `Iceberg column "items" has unsupported nested type list`)
+			tk.MustContainErrMsg("select count(attrs) from "+name, `Iceberg column "attrs" has unsupported nested type map`)
+			require.Contains(t, tk.MustQuery("show columns from "+name).String(), "struct (unsupported)")
+		}
+		tk.MustExec("create table nested_keys (address varchar(32))")
+		tk.MustContainErrMsg("select order_id from "+registered+" join nested_keys using (address) where 1=0", `Iceberg column "address" has unsupported nested type struct`)
+		tk.MustExec("create table buyers(id bigint primary key, label varchar(20))")
+		tk.MustExec("insert into buyers values(101,'Alice'),(102,'Bob')")
+		tk.MustQuery("select o.order_id,b.label from " + registered + " o join buyers b on o.customer_id=b.id order by o.order_id").
+			Check(testkit.Rows("1001 Alice", "1002 Bob", "1003 Alice"))
+		tk.MustExec("prepare nested_scalar from 'select order_id from " + registered + " where order_id >= ? order by order_id'")
+		tk.MustExec("set @nested_min = 1002")
+		tk.MustQuery("execute nested_scalar using @nested_min").Check(testkit.Rows("1002", "1003"))
+	})
 
 	t.Run("prepared_schema_evolution", func(t *testing.T) {
 		before, ok := tables["v2_position_delete"]

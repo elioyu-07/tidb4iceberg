@@ -84,6 +84,13 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 		user, host := auth.GetUserAndHostName(vars.User)
 		return exeerrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, e.plan.Table.Name.O)
 	}
+	// A nested column is a name-resolution placeholder, never a value the
+	// SQL executor can read, including when a planner rule is disabled.
+	for _, col := range e.plan.Columns {
+		if col.IcebergNestedType != "" {
+			return fmt.Errorf("Iceberg column %q has unsupported nested type %s", col.Name.O, col.IcebergNestedType)
+		}
+	}
 	e.scanCtx, e.cancel = context.WithCancel(ctx)
 	e.filter = e.plan.IcebergFilter()
 	e.runtimeRanges = ""

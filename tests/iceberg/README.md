@@ -15,6 +15,16 @@ TILAKE_ICEBERG_FIXTURE_DIR="$fixture_dir" go test -tags=intest -count=1 -v \
 
 Iceberg prepared statements resolve Catalog metadata at each execution and bypass the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
 
+## Tables with nested columns
+
+Mapped and registered Iceberg v1/v2 tables can contain structs, lists, and
+maps. Queries can read supported scalar columns on those tables, including
+from retained historical snapshots. `SHOW COLUMNS` lists the nested columns
+with their Iceberg type marked unsupported. A query that needs a nested column,
+including `SELECT *`, returns an error rather than silently omitting it or
+returning NULL. This does not add native nested values to TiDB. A table with
+no readable scalar column is outside this feature's scope.
+
 ## Metadata COUNT(*)
 
 A plain single-table `COUNT(*)` can use the selected Iceberg snapshot's exact

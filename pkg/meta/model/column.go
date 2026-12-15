@@ -101,6 +101,9 @@ type ColumnInfo struct {
 	ChangingFieldType *types.FieldType `json:"changing_type,omitempty"`
 	State             SchemaState      `json:"state"`
 	Comment           string           `json:"comment"`
+	// IcebergNestedType marks an external column visible to name resolution,
+	// but not readable as a TiDB value. Its FieldType is only a placeholder.
+	IcebergNestedType string `json:"iceberg_nested_type,omitempty"`
 	// A hidden column is used internally(expression index) and are not accessible by users.
 	Hidden           bool `json:"hidden"`
 	*ChangeStateInfo `json:"change_state_info"`
