@@ -27,6 +27,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
@@ -83,13 +84,6 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 	if pm != nil && !pm.RequestIcebergSelect(vars.ActiveRoles, e.plan.DBName.O, e.plan.Table.Name.O, e.plan.IcebergScan.PrivilegeKey) {
 		user, host := auth.GetUserAndHostName(vars.User)
 		return exeerrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, e.plan.Table.Name.O)
-	}
-	// A nested column is a name-resolution placeholder, never a value the
-	// SQL executor can read, including when a planner rule is disabled.
-	for _, col := range e.plan.Columns {
-		if col.IcebergNestedType != "" {
-			return fmt.Errorf("Iceberg column %q has unsupported nested type %s", col.Name.O, col.IcebergNestedType)
-		}
 	}
 	e.scanCtx, e.cancel = context.WithCancel(ctx)
 	e.filter = e.plan.IcebergFilter()
@@ -328,6 +322,20 @@ func (e *icebergScanExec) appendValue(req *chunk.Chunk, col int, data arrow.Arra
 		req.AppendBytes(col, values.Value(row))
 	case *array.LargeBinary:
 		req.AppendBytes(col, values.Value(row))
+	case *array.Struct, *array.List, *array.LargeList, *array.Map:
+		value, err := icebergJSONValue(data, row, 0)
+		if err != nil {
+			return fmt.Errorf("cannot read nested Iceberg column %q: %w", e.plan.Columns[col].Name.O, err)
+		}
+		j, err := types.CreateBinaryJSONWithCheck(value)
+		if err != nil {
+			return fmt.Errorf("cannot encode nested Iceberg column %q: %w", e.plan.Columns[col].Name.O, err)
+		}
+		req.AppendJSON(col, j)
+	case *array.FixedSizeBinary:
+		req.AppendBytes(col, values.Value(row))
+	case *extensions.UUIDArray:
+		req.AppendString(col, values.Value(row).String())
 	case *array.Decimal128:
 		var decimal types.MyDecimal
 		scale := values.DataType().(*arrow.Decimal128Type).Scale

@@ -1263,13 +1263,6 @@ func (b *PlanBuilder) coalesceCommonColumns(p *logicalop.LogicalJoin, leftPlan, 
 				filter[lName.ColName.L] = false
 			}
 
-			if nested := b.icebergNestedColumns[lColumns[i].UniqueID]; nested != "" {
-				return fmt.Errorf("Iceberg column %q has unsupported nested type %s", lName.ColName.O, nested)
-			}
-			if nested := b.icebergNestedColumns[rColumns[j].UniqueID]; nested != "" {
-				return fmt.Errorf("Iceberg column %q has unsupported nested type %s", rNames[j].ColName.O, nested)
-			}
-
 			col := lColumns[i]
 			copy(lColumns[commonLen+1:i+1], lColumns[commonLen:i])
 			lColumns[commonLen] = col
@@ -5527,12 +5520,6 @@ func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, ta
 			UniqueID: b.ctx.GetSessionVars().AllocPlanColumnID(),
 			ID:       col.ID,
 			RetType:  &col.FieldType,
-		}
-		if external != nil && col.IcebergNestedType != "" {
-			if b.icebergNestedColumns == nil {
-				b.icebergNestedColumns = make(map[int64]string)
-			}
-			b.icebergNestedColumns[newCol.UniqueID] = col.IcebergNestedType
 		}
 		if tableInfo.PKIsHandle && mysql.HasPriKeyFlag(col.GetFlag()) {
 			handleCols = util.NewIntHandleCols(newCol)

@@ -165,6 +165,11 @@ func TestIcebergSparkParity(t *testing.T) {
 				}
 			}
 			projection := strings.Join(tc.Columns, ", ")
+			if tc.Name == "nested_json_reference" {
+				projection = `id, JSON_UNQUOTE(JSON_EXTRACT(detail, '$.city')), JSON_UNQUOTE(JSON_EXTRACT(detail, '$.amount')),
+					JSON_UNQUOTE(JSON_EXTRACT(items, '$[0].qty')), COALESCE(JSON_LENGTH(items), -1),
+					JSON_UNQUOTE(JSON_EXTRACT(attrs, '$[0].value[0]'))`
+			}
 			query := fmt.Sprintf("select %s from %s%s", projection, alias, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
 			// Resolve every retained version using the same registration and latest metadata.
@@ -244,14 +249,10 @@ func TestIcebergSparkParity(t *testing.T) {
 			tk.MustQuery("select order_id from " + name + " order by order_id").Check(testkit.Rows("1001", "1002", "1003"))
 			tk.MustQuery("select count(*) from " + name).Check(testkit.Rows("3"))
 			tk.MustQuery("select 1 from " + name + " limit 2").Check(testkit.Rows("1", "1"))
-			tk.MustContainErrMsg("select * from "+name, "unsupported nested type")
-			tk.MustContainErrMsg("select address from "+name+" where 1=0", `Iceberg column "address" has unsupported nested type struct`)
-			tk.MustContainErrMsg("select order_id from "+name+" where items is not null", `Iceberg column "items" has unsupported nested type list`)
-			tk.MustContainErrMsg("select count(attrs) from "+name, `Iceberg column "attrs" has unsupported nested type map`)
-			require.Contains(t, tk.MustQuery("show columns from "+name).String(), "struct (unsupported)")
+			tk.MustQuery("select * from " + name + " where order_id=1001").Check(testkit.Rows(`{"city": "Shanghai"} 1001 101 [11, 12] [{"key": "channel", "value": "app"}]`))
+			tk.MustQuery("select count(attrs) from " + name).Check(testkit.Rows("2"))
+			require.Contains(t, tk.MustQuery("show columns from "+name).String(), "json")
 		}
-		tk.MustExec("create table nested_keys (address varchar(32))")
-		tk.MustContainErrMsg("select order_id from "+registered+" join nested_keys using (address) where 1=0", `Iceberg column "address" has unsupported nested type struct`)
 		tk.MustExec("create table buyers(id bigint primary key, label varchar(20))")
 		tk.MustExec("insert into buyers values(101,'Alice'),(102,'Bob')")
 		tk.MustQuery("select o.order_id,b.label from " + registered + " o join buyers b on o.customer_id=b.id order by o.order_id").
@@ -259,6 +260,21 @@ func TestIcebergSparkParity(t *testing.T) {
 		tk.MustExec("prepare nested_scalar from 'select order_id from " + registered + " where order_id >= ? order by order_id'")
 		tk.MustExec("set @nested_min = 1002")
 		tk.MustQuery("execute nested_scalar using @nested_min").Check(testkit.Rows("1002", "1003"))
+	})
+
+	t.Run("fixed_uuid_joins", func(t *testing.T) {
+		if _, ok := tables["raw_types_v2_current"]; !ok {
+			t.Skip("regenerate Spark fixture for fixed and uuid columns")
+		}
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+		tk.MustExec("use test")
+		tk.MustExec("create table raw_keys (uid varchar(36), b varbinary(4))")
+		tk.MustExec("insert into raw_keys values ('550e8400-e29b-41d4-a716-446655440000',X'0000FF20')")
+		tk.MustQuery("select a.id from history_raw_types_v2 a join raw_keys b on a.uid=b.uid").Check(testkit.Rows("1"))
+		tk.MustQuery("select a.id from history_raw_types_v2 a join raw_keys b on a.b4=b.b").Check(testkit.Rows("1"))
+		tk.MustQuery("select id from history_raw_types_v2 where b4=x'0000FF'").Check(testkit.Rows())
+		tk.MustQuery("select id from history_raw_types_v2 where b4=x'0000FF20'").Check(testkit.Rows("1"))
 	})
 
 	t.Run("prepared_schema_evolution", func(t *testing.T) {

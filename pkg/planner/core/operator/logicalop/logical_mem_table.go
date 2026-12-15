@@ -15,8 +15,6 @@
 package logicalop
 
 import (
-	"fmt"
-
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
@@ -106,32 +104,6 @@ func (p *LogicalMemTable) PruneColumns(parentUsedCols []*expression.Column, opt 
 	}
 	prunedColumns := make([]*expression.Column, 0)
 	used := expression.GetUsedList(p.SCtx().GetExprCtx().GetEvalCtx(), parentUsedCols, p.Schema())
-	if p.IcebergScan != nil {
-		anyUsed := false
-		for i, col := range p.Columns {
-			if used[i] {
-				if col.IcebergNestedType != "" {
-					return nil, fmt.Errorf("Iceberg column %q has unsupported nested type %s", col.Name.O, col.IcebergNestedType)
-				}
-				anyUsed = true
-			}
-		}
-		if !anyUsed {
-			// Operators like COUNT(*) still require a scan to preserve row
-			// counts when the manifest-only shortcut is not applicable.
-			// The plan must keep one readable column, not a nested placeholder.
-			found := false
-			for i, col := range p.Columns {
-				if col.IcebergNestedType == "" {
-					used[i], found = true, true
-					break
-				}
-			}
-			if !found {
-				return nil, fmt.Errorf("Iceberg table %q has no readable scalar column", p.TableInfo.Name.O)
-			}
-		}
-	}
 	for i := len(used) - 1; i >= 0; i-- {
 		if !used[i] && p.Schema().Len() > 1 {
 			prunedColumns = append(prunedColumns, p.Schema().Columns[i])
