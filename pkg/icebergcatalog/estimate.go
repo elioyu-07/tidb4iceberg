@@ -51,9 +51,12 @@ type ScanEstimate struct {
 	MaxIdentityPartitionFiles map[int64]int64
 	// IntegerNDVUpper is an upper bound from complete file bounds,
 	// not a histogram or a sum assumed to count distinct values exactly.
-	IntegerNDVUpper   map[int64]int64
-	AllNonNull        map[int64]bool
-	FilterCoversFiles bool
+	IntegerNDVUpper map[int64]int64
+	// SingletonIntegerFiles is a complete distribution only when every candidate
+	// file contains a single known integer value for this nonpartitioned field.
+	SingletonIntegerFiles map[int64]IntegerFileDistribution
+	AllNonNull            map[int64]bool
+	FilterCoversFiles     bool
 }
 
 // Estimate uses the selected snapshot summary, refining it with bounded manifest
@@ -158,7 +161,11 @@ func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanEx
 		}
 	}
 	if len(joinColumns) != 0 && ctx.Err() == nil {
-		estimate.IntegerNDVUpper = estimateIntegerNDV(tasks, s.stableIntegerFields(joinColumns), estimate.Rows)
+		stable := s.stableIntegerFields(joinColumns)
+		estimate.IntegerNDVUpper = estimateIntegerNDV(tasks, stable, estimate.Rows)
+		if estimate.Files <= 32 && estimate.FilterCoversFiles {
+			estimate.SingletonIntegerFiles = singletonIntegerFiles(tasks, stable)
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, "planning deadline"
@@ -187,6 +194,55 @@ func (s *ScanSource) stableIntegerFields(columns map[int64]struct{}) map[int64]i
 		stable[id] = typ
 	}
 	return stable
+}
+
+// IntegerFileDistribution is keyed by the source field, not transformed
+// bucket number. The maxima are deliberately used instead of uniformity.
+type IntegerFileDistribution struct{ Values, MaxFiles, MaxRows int64 }
+
+func singletonIntegerFiles(tasks []table.FileScanTask, fields map[int64]iceberg.Type) map[int64]IntegerFileDistribution {
+	type totals struct{ files, rows int64 }
+	groups := make(map[int64]map[int64]totals, len(fields))
+	for id := range fields {
+		groups[id] = make(map[int64]totals)
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	for _, task := range tasks {
+		file := task.File
+		if _, ok := seen[file.FilePath()]; ok {
+			continue
+		}
+		seen[file.FilePath()] = struct{}{}
+		lows, highs := file.LowerBoundValues(), file.UpperBoundValues()
+		for id, g := range groups {
+			lo, okLo := estimateIntegerBound(fields[id], lows[int(id)])
+			hi, okHi := estimateIntegerBound(fields[id], highs[int(id)])
+			if !okLo || !okHi || lo != hi {
+				delete(groups, id)
+				continue
+			}
+			t := g[lo]
+			t.files++
+			t.rows = addIcebergEstimate(t.rows, file.Count())
+			g[lo] = t
+		}
+	}
+	result := make(map[int64]IntegerFileDistribution, len(groups))
+	for id, g := range groups {
+		m := IntegerFileDistribution{Values: int64(len(g))}
+		for _, t := range g {
+			if t.rows < 0 {
+				m = IntegerFileDistribution{}
+				break
+			}
+			m.MaxRows = max(m.MaxRows, t.rows)
+			m.MaxFiles = max(m.MaxFiles, t.files)
+		}
+		if m.Values > 1 {
+			result[id] = m
+		}
+	}
+	return result
 }
 
 // estimateIntegerNDV uses an upper bound on the number of different integer

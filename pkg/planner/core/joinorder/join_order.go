@@ -25,13 +25,17 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tipb/go-tipb"
 	"go.uber.org/zap"
 )
 
@@ -310,6 +314,12 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 	// is responsible for validating both inner and non-inner join transitions.
 	useGreedy := len(group.vertexes) > ctx.GetSessionVars().TiDBOptJoinReorderThreshold
 	if useGreedy {
+		if p, err = optimizeSmallIcebergGroup(ctx, group); err != nil {
+			return nil, err
+		}
+		if p != nil {
+			return restoreJoinSchema(p, originalSchema), nil
+		}
 		joinOrderGreedy := newJoinOrderGreedy(ctx, group)
 		if p, err = joinOrderGreedy.optimize(); err != nil {
 			return nil, err
@@ -321,6 +331,10 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 		}
 	}
 
+	return restoreJoinSchema(p, originalSchema), nil
+}
+
+func restoreJoinSchema(p base.LogicalPlan, originalSchema *expression.Schema) base.LogicalPlan {
 	// Ensure the schema is not changed after join reorder.
 	if !p.Schema().Equal(originalSchema) {
 		proj := logicalop.LogicalProjection{
@@ -328,9 +342,9 @@ func optimizeForJoinGroup(ctx base.PlanContext, group *joinGroup) (p base.Logica
 		}.Init(p.SCtx(), p.QueryBlockOffset())
 		proj.SetSchema(originalSchema.Clone())
 		proj.SetChildren(p)
-		return proj, nil
+		return proj
 	}
-	return p, nil
+	return p
 }
 
 type joinOrderDP struct {
@@ -892,4 +906,181 @@ func makeBushyTree(ctx base.PlanContext, detector *ConflictDetector, cartesianNo
 		iterNodes = iterNodes[:0]
 	}
 	return cartesianNodes[0], nil
+}
+
+// optimizeSmallIcebergGroup completes the connected search for exactly four
+// relations when snapshot-local file statistics are available. No existing
+// hints, outer joins, cross joins, or global thresholds are changed.
+func optimizeSmallIcebergGroup(ctx base.PlanContext, group *joinGroup) (base.LogicalPlan, error) {
+	if len(group.vertexes) != 4 || !group.allInnerJoin || len(group.leadingHints) > 0 || len(group.vertexHints) > 0 {
+		return nil, nil
+	}
+	var lake *logicalop.LogicalMemTable
+	lakeIndex := -1
+	for i, v := range group.vertexes {
+		switch leaf := icebergReorderLeaf(v).(type) {
+		case *logicalop.LogicalMemTable:
+			if lake != nil || leaf.IcebergScan == nil {
+				return nil, nil
+			}
+			lake, lakeIndex = leaf, i
+		case *logicalop.DataSource:
+		default:
+			return nil, nil
+		}
+	}
+	if lake == nil {
+		return nil, nil
+	}
+	detector := newConflictDetector(ctx)
+	nodes, err := detector.Build(group)
+	if err != nil {
+		return nil, err
+	}
+	estimate := lake.IcebergEstimate
+	if estimate == nil || !estimate.FromFiles || !estimate.FilterCoversFiles || estimate.Rows <= 0 || estimate.Files < 2 || estimate.Files > 32 {
+		return nil, nil
+	}
+	// Preserve the current greedy tree when it already starts the lake scan
+	// with a small build that has proven file-level pruning potential. A
+	// row-count score is not a reason to trade away that I/O advantage.
+	greedy, err := newJoinOrderGreedy(ctx, group).optimize()
+	if err != nil {
+		return nil, err
+	}
+	if icebergFirstJoinSaving(greedy, lake) > 0 {
+		return greedy, nil
+	}
+	// Avoid topological changes on a scope our cost model does not understand.
+	for _, edge := range detector.innerEdges {
+		if len(edge.eqConds) == 0 || edge.tes.Len() != 2 {
+			return greedy, nil
+		}
+	}
+	const full = 15
+	var best [full + 1]*Node
+	for _, node := range nodes {
+		m, err := node.bitSet.GetSmallUInt64()
+		if err != nil {
+			return nil, err
+		}
+		best[m] = node
+	}
+	for subset := uint64(1); subset <= full; subset++ {
+		for left := (subset - 1) & subset; left > 0; left = (left - 1) & subset {
+			right := subset ^ left
+			if left >= right || best[left] == nil || best[right] == nil {
+				continue
+			}
+			candidate, err := detector.CheckConnection(best[left], best[right])
+			if err != nil {
+				return nil, err
+			}
+			if !candidate.Connected() || candidate.NoEQEdge() {
+				continue
+			}
+			node, err := detector.MakeJoin(candidate, nil)
+			if err != nil {
+				return nil, err
+			}
+			if left == 1<<lakeIndex || right == 1<<lakeIndex {
+				probe, build := best[left].p, best[right].p
+				if right == 1<<lakeIndex {
+					probe, build = build, probe
+				}
+				var conditions []*expression.ScalarFunction
+				for _, edge := range candidate.appliedInnerEdges {
+					conditions = append(conditions, edge.eqConds...)
+				}
+				node.cumCost -= icebergReorderReadSaving(lake, probe, build, conditions)
+			}
+			if best[subset] == nil || node.cumCost < best[subset].cumCost {
+				best[subset] = node
+			}
+		}
+	}
+	final := best[full]
+	if final == nil || detector.HasRemainingEdges(final.usedEdges) {
+		return greedy, nil
+	}
+	return final.p, nil
+}
+
+// Match the simple scan shape that can actually consume TiDB HashJoin keys.
+// Complex leaf expressions or mutable predicates keep the existing reorder.
+func icebergReorderLeaf(p base.LogicalPlan) base.LogicalPlan {
+	for {
+		switch sel := p.(type) {
+		case *logicalop.LogicalSelection:
+			if slices.ContainsFunc(sel.Conditions, expression.IsMutableEffectsExpr) {
+				return nil
+			}
+			p = sel.Children()[0]
+		default:
+			return p
+		}
+	}
+}
+
+func icebergFirstJoinSaving(plan base.LogicalPlan, lake *logicalop.LogicalMemTable) float64 {
+	if join, ok := plan.(*logicalop.LogicalJoin); ok && join.JoinType == logicalop.InnerJoin {
+		left, right := join.Children()[0], join.Children()[1]
+		if icebergReorderLeaf(left) == lake {
+			return icebergReorderReadSaving(lake, left, right, join.EqualConditions)
+		}
+		if icebergReorderLeaf(right) == lake {
+			return icebergReorderReadSaving(lake, right, left, join.EqualConditions)
+		}
+	}
+	for _, child := range plan.Children() {
+		if v := icebergFirstJoinSaving(child, lake); v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func icebergReorderReadSaving(lake *logicalop.LogicalMemTable, probe, build base.LogicalPlan, conditions []*expression.ScalarFunction) float64 {
+	ds, ok := icebergReorderLeaf(build).(*logicalop.DataSource)
+	if !ok || !slices.ContainsFunc(ds.AllPossibleAccessPaths, func(p *util.AccessPath) bool { return p.StoreType == kv.TiKV }) {
+		return 0
+	}
+	stats := build.StatsInfo()
+	if stats == nil || stats.StatsVersion == 0 || stats.RowCount <= 0 || stats.RowCount > 128 {
+		return 0
+	}
+	estimate := lake.IcebergEstimate
+	var benefit float64
+	for _, cond := range conditions {
+		if cond.FuncName.L != ast.EQ || cond.Function.PbCode() != tipb.ScalarFuncSig_EQInt {
+			continue
+		}
+		args := cond.GetArgs()
+		lakeKey, leftOK := args[0].(*expression.Column)
+		buildKey, rightOK := args[1].(*expression.Column)
+		if !leftOK || !rightOK {
+			continue
+		}
+		if !probe.Schema().Contains(lakeKey) {
+			lakeKey, buildKey = buildKey, lakeKey
+		}
+		if !probe.Schema().Contains(lakeKey) || !build.Schema().Contains(buildKey) ||
+			!mysql.IsIntegerType(buildKey.RetType.GetType()) || mysql.HasUnsignedFlag(buildKey.RetType.GetFlag()) || mysql.HasUnsignedFlag(lakeKey.RetType.GetFlag()) {
+			continue
+		}
+		keys := math.Ceil(math.Min(stats.RowCount, stats.ColNDVs[buildKey.UniqueID]))
+		if keys < 1 || math.IsNaN(keys) {
+			continue
+		}
+		if lake.IcebergScan.MetricsIntegerField(int(lakeKey.ID)) != nil {
+			d := estimate.SingletonIntegerFiles[lakeKey.ID]
+			if d.Values > 1 && keys < float64(d.Values) && float64(d.MaxFiles)*keys < float64(estimate.Files) {
+				benefit = max(benefit, float64(estimate.Rows)-float64(d.MaxRows)*keys-stats.RowCount)
+			}
+		} else if lake.IcebergScan.RuntimePartitionType(int(lakeKey.ID)) != nil {
+			ratio, _, _ := estimate.RuntimePruningSavings(lakeKey.ID, stats.RowCount, math.Min(stats.RowCount, stats.ColNDVs[buildKey.UniqueID]), true)
+			benefit = max(benefit, ratio*float64(estimate.Rows)-stats.RowCount)
+		}
+	}
+	return min(benefit, float64(estimate.Rows))
 }
