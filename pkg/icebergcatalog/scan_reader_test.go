@@ -15,11 +15,19 @@
 package icebergcatalog
 
 import (
+	"context"
+	"io"
 	"math"
+	"net/http"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/stretchr/testify/require"
 )
@@ -165,7 +173,8 @@ func TestIcebergRuntimePruningSavings(t *testing.T) {
 
 func TestIcebergFooterCacheIsolationAndBudget(t *testing.T) {
 	cache := &parquetFooterCache{maxBytes: 1024, maxEntries: 2}
-	key := parquetFooterKey{scope: "catalog-a", endpoint: "s3-a", location: "s3://b/a/f.parquet", validator: "etag-a", size: 42, offset: 34, length: 8}
+	key := parquetFooterKey{scope: "catalog-a", endpoint: "s3-a", location: "s3://b/a/f.parquet",
+		object: s3ObjectIdentity{validator: "etag-a", size: 42}, offset: 34, length: 8}
 	original := []byte("0000PAR1")
 	cache.put(key, original)
 	original[0] = 'x'
@@ -174,8 +183,8 @@ func TestIcebergFooterCacheIsolationAndBudget(t *testing.T) {
 	require.Equal(t, []byte("0000PAR1"), got)
 	for _, change := range []func(*parquetFooterKey){
 		func(k *parquetFooterKey) { k.scope = "catalog-b" }, func(k *parquetFooterKey) { k.endpoint = "s3-b" },
-		func(k *parquetFooterKey) { k.validator = "etag-b" }, func(k *parquetFooterKey) { k.version = "v2" },
-		func(k *parquetFooterKey) { k.validator = "" },
+		func(k *parquetFooterKey) { k.object.validator = "etag-b" }, func(k *parquetFooterKey) { k.object.version = "v2" },
+		func(k *parquetFooterKey) { k.object.validator = "" },
 	} {
 		other := key
 		change(&other)
@@ -191,4 +200,128 @@ func TestIcebergFooterCacheIsolationAndBudget(t *testing.T) {
 	require.LessOrEqual(t, len(cache.entries), 2)
 	_, ok = cache.get(key)
 	require.False(t, ok)
+}
+
+type s3RangeStatusError int
+
+func (e s3RangeStatusError) Error() string       { return http.StatusText(int(e)) }
+func (e s3RangeStatusError) HTTPStatusCode() int { return int(e) }
+
+func TestIcebergPinnedS3Range(t *testing.T) {
+	for _, test := range []struct {
+		name, originalVersion, currentVersion string
+		currentError, oldVersionError         s3RangeStatusError
+		want                                  error
+	}{
+		{name: "current", originalVersion: "v1", currentVersion: "v1"},
+		{name: "replaced unversioned", currentError: http.StatusPreconditionFailed, want: errIcebergObjectChanged},
+		{name: "retained null version", originalVersion: "null", currentError: http.StatusPreconditionFailed},
+		{name: "replaced versioned", originalVersion: "v1", currentError: http.StatusPreconditionFailed},
+		{name: "same validator new version", originalVersion: "v1", currentVersion: "v2"},
+		{name: "old version unavailable", originalVersion: "v1", currentError: http.StatusPreconditionFailed,
+			oldVersionError: http.StatusNotFound, want: errIcebergObjectChanged},
+		{name: "old version unauthorized", originalVersion: "v1", currentError: http.StatusPreconditionFailed,
+			oldVersionError: http.StatusForbidden, want: errIcebergObjectChanged},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			object := s3ObjectIdentity{validator: "etag-a", version: test.originalVersion, size: 10}
+			var requests []string
+			getObject := func(_ context.Context, input *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+				require.Equal(t, "etag-a", aws.ToString(input.IfMatch))
+				require.Equal(t, "bytes=4-7", aws.ToString(input.Range))
+				version := aws.ToString(input.VersionId)
+				requests = append(requests, version)
+				if version == "" {
+					if test.currentError != 0 {
+						return nil, test.currentError
+					}
+					version = test.currentVersion
+				} else {
+					require.Equal(t, test.originalVersion, version)
+					if test.oldVersionError != 0 {
+						return nil, test.oldVersionError
+					}
+				}
+				body := "same"
+				if version != object.version {
+					body = "next"
+				}
+				return &s3.GetObjectOutput{
+					ETag: aws.String("etag-a"), VersionId: aws.String(version),
+					ContentLength: aws.Int64(4), ContentRange: aws.String("bytes 4-7/10"),
+					Body: io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}
+			buf := make([]byte, 4)
+			n, err := readPinnedS3Range(context.Background(), getObject, "bucket", "path.parquet", object, buf, 4)
+			if test.want != nil {
+				require.ErrorIs(t, err, test.want)
+				require.Zero(t, n)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "same", string(buf[:n]))
+			}
+			if object.version != "" && test.currentVersion != object.version {
+				require.Equal(t, []string{"", object.version}, requests)
+			} else {
+				require.Equal(t, []string{""}, requests)
+			}
+		})
+	}
+}
+
+type openS3TestFile struct {
+	icebergio.File
+	version string
+	closed  bool
+}
+
+func (f *openS3TestFile) As(target any) bool {
+	out, ok := target.(*s3.GetObjectOutput)
+	if ok {
+		*out = s3.GetObjectOutput{
+			ETag: aws.String("same-etag"), VersionId: aws.String(f.version), ContentLength: aws.Int64(12),
+		}
+	}
+	return ok
+}
+
+func (f *openS3TestFile) Close() error {
+	f.closed = true
+	return nil
+}
+
+func TestIcebergScanDoesNotSwitchVersionsBetweenSplits(t *testing.T) {
+	const location = "s3://bucket/data/file.parquet"
+	root, err := url.Parse("s3://bucket/data")
+	require.NoError(t, err)
+	version := "v1"
+	var file *openS3TestFile
+	fsys := rootedIcebergIO{
+		root: root, s3Context: context.Background(), cacheScope: t.Name(),
+		dataPaths: map[string]int64{location: 12},
+		open: func(string) (icebergio.File, error) {
+			file = &openS3TestFile{version: version}
+			return file, nil
+		},
+		readObjectRange: func(key parquetFooterKey, p []byte, offset int64) (int, error) {
+			require.Equal(t, "v1", key.object.version)
+			require.Zero(t, offset)
+			return copy(p, "data"), nil
+		},
+	}
+	first, err := fsys.Open(location)
+	require.NoError(t, err)
+	defer first.Close()
+	buf := make([]byte, 4)
+	n, err := first.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, "data", string(buf[:n]))
+	second, err := fsys.Open(location)
+	require.NoError(t, err)
+	require.NoError(t, second.Close())
+	version = "v2"
+	_, err = fsys.Open(location)
+	require.ErrorIs(t, err, errIcebergObjectChanged)
+	require.True(t, file.closed)
 }

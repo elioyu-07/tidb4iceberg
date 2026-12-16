@@ -318,9 +318,12 @@ To opt in to the bounded S3 Parquet footer cache, set
 `[iceberg].footer-cache = true` on a TiDB test instance. It defaults to off.
 Every data-file open still reaches S3 with the current request identity. A
 footer cache lookup is keyed by catalog access scope, S3 endpoint, object,
-size, version (when provided), and ETag from that successful open. A cache
-miss fetches the exact range with an ETag conditional request. Local files
-and objects without a usable validator bypass it. It does not cache S3
+size, version (when provided), and ETag from that successful open. Both
+footer misses and data Range reads condition on the opened ETag and check
+the response version. If the current object changes, the reader can fetch
+the opened version when S3 retains it and the reader has access. Otherwise
+the scan reports the object change. Local files and objects without a
+usable validator bypass the cache. It does not cache S3
 credentials, open handles, or data pages. Each process is limited to 16 MiB
 and 1,024 cache entries including the key-charge approximation. Official
 read-only data objects should still be immutable as required by Iceberg.
