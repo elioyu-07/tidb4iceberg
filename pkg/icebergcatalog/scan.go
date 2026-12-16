@@ -636,18 +636,19 @@ func (*rootedIcebergIO) Remove(string) error { return errors.New("Iceberg data-r
 
 // ScanStats collects I/O and Arrow allocation data for EXPLAIN ANALYZE.
 type ScanStats struct {
-	PlannedFiles           int
-	PlannedDataBytes       int64
-	PlannedUniqueDataFiles int64
-	PlannedScanBytes       int64
-	PlanTime               time.Duration
-	ReadConcurrency        int
-	RuntimePlanning        bool
-	RuntimeFileMetrics     bool
-	RuntimeRowGroups       bool
-	RuntimePartitions      int
-	RuntimeFallback        string
-	RuntimeDroppedTasks    int
+	PlannedFiles            int
+	PlannedDataBytes        int64
+	PlannedUniqueDataFiles  int64
+	PlannedScanBytes        int64
+	PlanTime                time.Duration
+	ReadConcurrency         int
+	RuntimeBucketProjection bool
+	RuntimePlanning         bool
+	RuntimeFileMetrics      bool
+	RuntimeRowGroups        bool
+	RuntimePartitions       int
+	RuntimeFallback         string
+	RuntimeDroppedTasks     int
 
 	started          time.Time
 	firstIO          atomic.Int64

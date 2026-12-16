@@ -1850,6 +1850,9 @@ func (b *executorBuilder) buildHashJoinV2(v *plannercore.PhysicalHashJoin) exec.
 	if scan := findIcebergJoinFilterScan(e.ProbeSideTupleFetcher.ProbeSideExec, v.ID()); scan != nil {
 		if scan.runtimeFilterEnabled() {
 			e.SetBuildKeyFilter(buildKeyColIdx[scan.plan.IcebergJoinFilter.KeyIndex], scan.encodeBuildKey, scan.applyBuildKeyFilter)
+			if projection := scan.buildKeyProjection(); projection != nil {
+				e.SetBuildKeyProjection(projection.Reset, func(key join.BuildKey) bool { return projection.Add(key.Number) })
+			}
 		}
 	}
 	return e
@@ -2017,6 +2020,9 @@ func (b *executorBuilder) buildHashJoin(v *plannercore.PhysicalHashJoin) exec.Ex
 	if scan := findIcebergJoinFilterScan(e.ProbeSideTupleFetcher.ProbeSideExec, v.ID()); scan != nil {
 		if scan.runtimeFilterEnabled() {
 			e.SetBuildKeyFilter(buildKeyColIdx[scan.plan.IcebergJoinFilter.KeyIndex], scan.encodeBuildKey, scan.applyBuildKeyFilter)
+			if projection := scan.buildKeyProjection(); projection != nil {
+				e.SetBuildKeyProjection(projection.Reset, func(key join.BuildKey) bool { return projection.Add(key.Number) })
+			}
 		}
 	}
 	return e

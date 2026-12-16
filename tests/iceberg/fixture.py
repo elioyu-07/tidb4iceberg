@@ -502,15 +502,16 @@ def create():
     assert len(concentrated) == 275
     runtime("runtime_many", "runtime_many", "k", "INT", ",".join(f"({k},1)" for k in concentrated), [8,1])
 
-    # 4097 distinct keys in one bucket: the raw-key collector exceeds its
-    # limit, but the partition answer can be represented by a single bit.
+    # 4097 distinct keys in one bucket must use the bounded bucket projection.
     spark.sql("CREATE TABLE fixture.checks.runtime_bloom_probe (id BIGINT, k INT) USING iceberg PARTITIONED BY (bucket(8,k))")
     spark.sql("INSERT INTO fixture.checks.runtime_bloom_probe SELECT id,CAST(id AS INT) FROM range(0,240,1,1)")
     beyond_budget = [k for k in range(50000) if bound.apply(k) == 0][:4097]
     assert len(beyond_budget) == 4097
     runtime("runtime_bloom_probe", "runtime_bloom_probe", "k", "INT",
-            ",".join(f"({k},1)" for k in beyond_budget), [8,8], compact_rows=True,
-            fallback="build key budget", profile_exact_buckets=True)
+            ",".join(f"({k},1)" for k in beyond_budget), [8,1], compact_rows=True)
+    runtime("runtime_large_buckets_dense", "runtime_bloom_probe", "k", "INT",
+            ",".join(f"({k},1)" for k in range(4097)), [8,8], compact_rows=True,
+            fallback="high candidate coverage")
     # Exact projection oracle: filter the native Build by the same bucket's
     # fixture keys before TOGGLE testing, while retaining all JOIN matches.
     bucket_matches = [k for k in beyond_budget if k < 240]
