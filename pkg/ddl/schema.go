@@ -78,7 +78,7 @@ func onCreateSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 func checkSchemaNotExists(infoCache *infoschema.InfoCache, schemaID int64, dbInfo *model.DBInfo) error {
 	is := infoCache.GetLatest()
 	// Check database exists by name.
-	if is.SchemaExists(dbInfo.Name) || hasIcebergMapping(is.IcebergCatalogs(), dbInfo.Name.L) {
+	if is.SchemaExists(dbInfo.Name) {
 		return infoschema.ErrDatabaseExists.GenWithStackByArgs(dbInfo.Name)
 	}
 	// Check database exists by ID.

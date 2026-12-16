@@ -19,30 +19,21 @@ import pmodel "github.com/pingcap/tidb/pkg/parser/model"
 // IcebergCatalogInfo is a SQL-managed REST connection. Credentials are provided
 // by the local authentication profile and are never stored here.
 type IcebergCatalogInfo struct {
-	Name        pmodel.CIStr       `json:"name"`
-	URI         string             `json:"uri"`
-	Warehouse   string             `json:"warehouse,omitempty"`
-	DataRoot    string             `json:"data_root"`
-	AuthProfile string             `json:"auth_profile,omitempty"`
-	Version     int64              `json:"version"`
-	SourceID    int64              `json:"source_id,omitempty"`
-	Mappings    []IcebergNamespace `json:"mappings,omitempty"`
+	Name        pmodel.CIStr `json:"name"`
+	URI         string       `json:"uri"`
+	Warehouse   string       `json:"warehouse,omitempty"`
+	DataRoot    string       `json:"data_root"`
+	AuthProfile string       `json:"auth_profile,omitempty"`
+	Version     int64        `json:"version"`
+	SourceID    int64        `json:"source_id,omitempty"`
 }
 
-// SourceIdentity identifies the source across changes to credentials and mappings.
+// SourceIdentity identifies the source across changes to credentials.
 func (c *IcebergCatalogInfo) SourceIdentity() int64 {
 	if c.SourceID != 0 {
 		return c.SourceID
 	}
 	return c.Version
-}
-
-// IcebergNamespace exposes one remote namespace under a MySQL database name.
-type IcebergNamespace struct {
-	Schema    pmodel.CIStr `json:"schema"`
-	Namespace []string     `json:"namespace"`
-	// ID identifies the binding for privileges, even when a SQL name is reused.
-	ID int64 `json:"id"`
 }
 
 // IcebergCatalogArgs publishes a complete catalog revision atomically.

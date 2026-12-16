@@ -16,6 +16,7 @@ package model
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -94,15 +95,6 @@ var ExtraPhysTblIDName = model.NewCIStr("_tidb_tid")
 // Deprecated: Use ExtraPhysTblIDName instead.
 // var ExtraPartitionIdName = NewCIStr("_tidb_pid") //nolint:revive
 
-// IcebergTableInfo identifies the source of a read-only external table.
-type IcebergTableInfo struct {
-	CatalogName string `json:"catalog_name"`
-	CatalogID   int64  `json:"catalog_id"`
-	Namespace   string `json:"namespace"`
-	TableName   string `json:"table_name"`
-	UUID        string `json:"uuid"`
-}
-
 // TableInfo provides meta data describing a DB table.
 type TableInfo struct {
 	ID      int64       `json:"id"`
@@ -178,7 +170,8 @@ type TableInfo struct {
 
 	View *ViewInfo `json:"view"`
 
-	Iceberg *IcebergTableInfo `json:"iceberg,omitempty"`
+	// Retired registration metadata only. Such entries must never open as native tables.
+	Iceberg *json.RawMessage `json:"iceberg,omitempty"`
 
 	Sequence *SequenceInfo `json:"sequence"`
 

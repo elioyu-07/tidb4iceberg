@@ -522,6 +522,9 @@ func (f *planCacheStmtProcessor) Enter(in ast.Node) (out ast.Node, skipChildren 
 	case *ast.SubqueryExpr, *ast.ExistsSubqueryExpr:
 		f.stmt.hasSubquery = true
 	case *ast.TableName:
+		if node.Catalog.L != "" {
+			break
+		}
 		t, err := f.is.TableByName(f.ctx, node.Schema, node.Name)
 		if err == nil {
 			f.stmt.tables = append(f.stmt.tables, t)

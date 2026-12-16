@@ -25,19 +25,15 @@ type IcebergCatalogAction byte
 const (
 	CreateIcebergCatalog IcebergCatalogAction = iota
 	AlterIcebergCatalog
-	AddIcebergMapping
-	DropIcebergMapping
 	DropIcebergCatalog
 )
 
 // IcebergCatalogStmt manages SQL-configured REST catalogs.
 type IcebergCatalogStmt struct {
 	ddlNode
-	Action    IcebergCatalogAction
-	Name      model.CIStr
-	Options   []IcebergTableOption
-	Alias     model.CIStr
-	Namespace []string
+	Action  IcebergCatalogAction
+	Name    model.CIStr
+	Options []IcebergTableOption
 }
 
 // Restore implements Node.
@@ -69,21 +65,7 @@ func (n *IcebergCatalogStmt) Restore(ctx *format.RestoreCtx) error {
 			ctx.WriteString(option.Value)
 		}
 		ctx.WritePlain(")")
-	case AddIcebergMapping:
-		ctx.WriteKeyWord(" ADD MAPPING ")
-		ctx.WriteName(n.Alias.O)
-		ctx.WriteKeyWord(" TO NAMESPACE")
-		ctx.WritePlain(" (")
-		for i, part := range n.Namespace {
-			if i != 0 {
-				ctx.WritePlain(", ")
-			}
-			ctx.WriteString(part)
-		}
-		ctx.WritePlain(")")
-	case DropIcebergMapping:
-		ctx.WriteKeyWord(" DROP MAPPING ")
-		ctx.WriteName(n.Alias.O)
+
 	}
 	return nil
 }

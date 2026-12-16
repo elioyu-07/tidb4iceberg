@@ -919,15 +919,6 @@ func checkCertSAN(priv *globalPrivRecord, cert *x509.Certificate, sans map[util.
 
 // DBIsVisible implements the Manager interface.
 func (p *UserPrivileges) DBIsVisible(activeRoles []*auth.RoleIdentity, db string) bool {
-	return p.dbIsVisible(activeRoles, db, "")
-}
-
-// IcebergDBIsVisible checks visibility using the current SQL binding's grants.
-func (p *UserPrivileges) IcebergDBIsVisible(activeRoles []*auth.RoleIdentity, db string, mappingID int64) bool {
-	return p.dbIsVisible(activeRoles, db, privilege.IcebergMappingGrantPrefix(mappingID))
-}
-
-func (p *UserPrivileges) dbIsVisible(activeRoles []*auth.RoleIdentity, db, grantPrefix string) bool {
 	if SkipWithGrant {
 		return true
 	}
@@ -939,12 +930,12 @@ func (p *UserPrivileges) dbIsVisible(activeRoles []*auth.RoleIdentity, db, grant
 		}
 	}
 	mysqlPriv := p.Handle.Get()
-	if mysqlPriv.dbIsVisible(p.user, p.host, db, grantPrefix) {
+	if mysqlPriv.DBIsVisible(p.user, p.host, db) {
 		return true
 	}
 	allRoles := mysqlPriv.FindAllUserEffectiveRoles(p.user, p.host, activeRoles)
 	for _, role := range allRoles {
-		if mysqlPriv.dbIsVisible(role.Username, role.Hostname, db, grantPrefix) {
+		if mysqlPriv.DBIsVisible(role.Username, role.Hostname, db) {
 			return true
 		}
 	}

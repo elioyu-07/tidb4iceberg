@@ -35,7 +35,6 @@ import (
 )
 
 func TestCatalogReadOnlyOrigin(t *testing.T) {
-	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "")
 	var calls atomic.Int32
 	var configPath atomic.Value
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +59,7 @@ func TestCatalogReadOnlyOrigin(t *testing.T) {
 		}
 	}))
 	defer catalog.Close()
-	cfg := config.IcebergCatalog{Schema: "lake", URI: catalog.URL + "/catalog", Namespace: []string{"analytics"}}
+	cfg := config.IcebergCatalog{CatalogName: "lake", URI: catalog.URL + "/catalog", Namespace: []string{"analytics"}}
 	require.NoError(t, cfg.Valid())
 
 	configPath.Store("redirect")
@@ -77,8 +76,7 @@ func TestCatalogReadOnlyOrigin(t *testing.T) {
 	}
 	require.Zero(t, calls.Load())
 
-	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "fixture-token")
-	_, _, _, err = Open(context.Background(), cfg)
+	_, _, _, err = openCatalog(context.Background(), cfg, "fixture-token")
 	require.ErrorContains(t, err, "bearer authentication requires HTTPS")
 }
 
@@ -112,8 +110,15 @@ func TestIcebergCatalogCredentialRotation(t *testing.T) {
 		http.DefaultTransport = originalTransport
 		transport.CloseIdleConnections()
 	}()
-	cfg := config.IcebergCatalog{Schema: "lake", URI: server.URL, Namespace: []string{"analytics"}}
-	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", original)
+	defer config.RestoreFunc()()
+	tokenPath := filepath.Join(t.TempDir(), "catalog-token")
+	config.UpdateGlobal(func(c *config.Config) {
+		c.Iceberg.AuthProfiles = map[string]config.IcebergCatalogAuthProfile{
+			"lake": {URI: server.URL, TokenFile: tokenPath},
+		}
+	})
+	cfg := config.IcebergCatalog{CatalogName: "lake", URI: server.URL, Namespace: []string{"analytics"}, AuthProfile: "lake"}
+	require.NoError(t, os.WriteFile(tokenPath, []byte(original), 0600))
 	verify := func() {
 		ctx, remote, closeCatalog, err := Open(context.Background(), cfg)
 		require.NoError(t, err)
@@ -129,12 +134,11 @@ func TestIcebergCatalogCredentialRotation(t *testing.T) {
 	require.ErrorContains(t, err, "Iceberg REST Catalog connect failed")
 	require.NotContains(t, err.Error(), "fixture-private-message")
 	require.NotContains(t, err.Error(), original)
-	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", rotated)
+	require.NoError(t, os.WriteFile(tokenPath, []byte(rotated), 0600))
 	verify()
 }
 
 func TestIcebergCatalogDeadline(t *testing.T) {
-	t.Setenv("TIDB_ICEBERG_CATALOG_TOKEN", "")
 	canceled := make(chan struct{})
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -154,7 +158,7 @@ func TestIcebergCatalogDeadline(t *testing.T) {
 	}))
 	defer server.Close()
 	defer close(release)
-	cfg := config.IcebergCatalog{Schema: "lake", URI: server.URL, Namespace: []string{"analytics"}}
+	cfg := config.IcebergCatalog{CatalogName: "lake", URI: server.URL, Namespace: []string{"analytics"}}
 	ctx, remote, closeCatalog, err := Open(context.Background(), cfg)
 	require.NoError(t, err)
 	defer closeCatalog()

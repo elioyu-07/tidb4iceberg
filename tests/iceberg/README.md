@@ -70,12 +70,11 @@ against the statement's memory tracker at batch handoff.
 
 ## Manage a REST Catalog with SQL
 
-An administrator with `ICEBERG_CATALOG_ADMIN` (or `SUPER`) can register an
-HTTPS REST connection and map its namespaces to database names on the cluster.
-Use an S3 `DATA_ROOT` covering the table locations. S3 authentication uses the
-TiDB process's AWS environment or IAM role. For a REST Catalog that accepts
-Bearer authentication, configure the same named profile on the serving TiDB
-nodes. The profile binds the token file to the HTTPS Catalog URI.
+An administrator with `ICEBERG_CATALOG_ADMIN` (or `SUPER`) can connect an
+HTTPS REST Catalog. Use an S3 `DATA_ROOT` that covers the table locations.
+TiDB uses the process's AWS environment or IAM role to read S3. For a REST
+Catalog that accepts bearer authentication, configure the same profile on the
+serving TiDB nodes. The profile binds a token file to the HTTPS Catalog URI.
 
 ```toml
 [iceberg.auth-profiles.sales_catalog]
@@ -89,96 +88,47 @@ CREATE CATALOG sales_lake USING ICEBERG OPTIONS (
   DATA_ROOT = 's3://example-warehouse/sales/',
   AUTH_PROFILE = 'sales_catalog'
 );
-ALTER CATALOG sales_lake ADD MAPPING lake_sales TO NAMESPACE ('sales');
 SHOW CATALOGS;
 SHOW CREATE CATALOG sales_lake;
-GRANT SELECT ON lake_sales.orders TO 'report_reader'@'%';
-```
-
-`WAREHOUSE` can be supplied when the REST service requires it. An anonymous
-connection omits `AUTH_PROFILE`. `SHOW CREATE CATALOG` includes the mapping
-statements and the profile name. After granting table access, the reader can
-use the mapped database from any TiDB node in the cluster.
-
-```sql
-SHOW DATABASES;
-USE lake_sales;
-SHOW TABLES;
-SELECT * FROM orders LIMIT 10;
-```
-
-Use `ALTER CATALOG … SET OPTIONS (…)` to update connection options. The server
-checks the connection and mapped namespaces before publishing a revision.
-Changing the source URI, warehouse or data root creates new bindings that need
-new table grants. Rotate a token by replacing the profile's token file.
-
-`ALTER CATALOG … DROP MAPPING lake_sales` removes one database mapping.
-`DROP CATALOG sales_lake` removes the registration and its mappings from
-TiDB. The original REST Catalog continues to manage the Iceberg data and files.
-
-## Register one table from a SQL Catalog
-
-After creating a SQL Catalog, a user with `SUPER` can register a single existing
-Iceberg table in a native TiDB database. The destination database can also
-contain TiKV tables. The registration resolves its connection and credentials
-through the named Catalog, even when the remote namespace has no database mapping.
-
-```sql
-CREATE EXTERNAL TABLE app.orders_ext USING ICEBERG OPTIONS (
-  catalog_name = 'sales_lake',
-  namespace = 'sales',
-  table_name = 'orders'
-);
-GRANT SELECT ON app.orders_ext TO 'report_reader'@'%';
-SELECT * FROM app.orders_ext;
-```
-
-Re-register an older per-table definition by dropping its TiDB alias, creating
-it with `catalog_name`, and granting access to the new alias. The remote table
-and its files stay in place. Remove the former `iceberg.registered-catalog-uri`
-and `iceberg.registered-catalog-token-file` settings from the TiDB configuration
-before starting the new binary.
-
-Dropping and recreating the Catalog, changing its URI, warehouse or data root,
-or replacing the remote table with a different UUID requires re-registration.
-Mapping changes and token-file rotation do not invalidate registrations.
-
-## Connect a named REST Catalog
-
-Configure the Catalog once in the TiDB configuration file and choose which remote namespaces to expose as MySQL schemas.
-
-```toml
-[iceberg.catalogs.reporting]
-uri = "https://catalog.example.com"
-warehouse = ""
-data-root = "s3://example-warehouse/reporting"
-token-file = "/run/secrets/reporting-catalog-token"
-
-[iceberg.catalogs.reporting.namespaces]
-lake_sales = ["sales"]
-lake_finance = ["org", "finance"]
-```
-
-The namespace arrays use the Catalog's exact spelling. Use unique SQL aliases across Catalogs. A native TiDB schema takes precedence if it already has the same name. Configure the same mappings on all TiDB instances that serve the cluster. The optional token file uses HTTPS and is read for every Catalog connection, so atomically replacing it rotates the credential. Configure access to the S3 data root in the TiDB process's AWS environment or IAM role.
-
-```sql
-SHOW DATABASES LIKE 'lake_%';
-SHOW TABLES FROM lake_sales;
-GRANT SELECT ON lake_sales.orders TO 'report_reader'@'%';
+GRANT SELECT ON sales_lake.sales.orders TO 'report_reader'@'%';
 GRANT SELECT ON app.customers TO 'report_reader'@'%';
+```
+
+A user with global SELECT and GRANT OPTION can delegate table-level SELECT on
+a Catalog. `SHOW DATABASES` and `SHOW TABLES` scoped to the Catalog show only
+namespaces and tables the reader can access. Use the remote namespace's exact
+spelling. The three-part form addresses top-level namespaces. Use table aliases
+to qualify columns when joining tables of the same name.
+
+```sql
+SHOW DATABASES IN sales_lake;
+SHOW TABLES IN sales_lake.sales;
+DESC sales_lake.sales.orders;
+
 SELECT c.region, COUNT(*)
-FROM lake_sales.orders AS o
+FROM sales_lake.sales.orders AS o
 JOIN app.customers AS c ON c.id = o.customer_id
 GROUP BY c.region;
 ```
 
-`SHOW TABLES` discovers the current tables and filters the output by the caller's privileges. The mapping is read-only and table grants are bound to the remote table's identity. A remote drop and recreation requires a new grant. The original single-namespace configuration is also supported.
+`WAREHOUSE` is optional. Anonymous connections omit `AUTH_PROFILE`. Use
+`ALTER CATALOG … SET OPTIONS (…)` to revise connection options. Changing the
+URI, warehouse or data root creates a new source identity. A replaced remote
+table with a different Iceberg UUID also requires a new grant. Replace the
+profile's token file atomically to rotate credentials for the same source.
+
+`DROP CATALOG sales_lake` removes the TiDB connection. Iceberg files and
+tables stay under their REST Catalog. Older namespace mappings, local table
+registrations and startup connection definitions have been retired. Remove
+their configuration keys and use the three-part form. A local table entry
+created by older registration syntax can be removed with `DROP TABLE`, which
+removes only that entry.
 
 ## Historical reads
 
 ```sql
-SHOW SNAPSHOTS FROM sales.orders_ext;
-SELECT * FROM sales.orders_ext FOR VERSION AS OF 2772380552246127692;
+SHOW SNAPSHOTS FROM sales_lake.sales.orders;
+SELECT * FROM sales_lake.sales.orders FOR VERSION AS OF 2772380552246127692;
 ```
 
 Both statements require SELECT on the external table. The list contains retained versions ordered by commit time, newest first. The columns are `version`, `committed_at` (UTC with millisecond precision), `operation`, and `is_current` (1 for the current snapshot). Copy the positive decimal `version` into the query with or without quotes. Historical reads use the snapshot's rows and its recorded schema. Older snapshots without a schema ID use the current table schema. An unknown or expired version returns an error. The clause applies to one table reference, and the usual Iceberg autocommit SELECT requirements still apply.
@@ -186,8 +136,8 @@ Both statements require SELECT on the external table. The list contains retained
 Use an existing Iceberg tag to select a named historical snapshot:
 
 ```sql
-SELECT * FROM sales.orders_ext FOR VERSION AS OF 'nov_close';
-SHOW ICEBERG FILES FROM sales.orders_ext FOR VERSION AS OF 'nov_close';
+SELECT * FROM sales_lake.sales.orders FOR VERSION AS OF 'nov_close';
+SHOW ICEBERG FILES FROM sales_lake.sales.orders FOR VERSION AS OF 'nov_close';
 ```
 
 Tags are case-sensitive and resolved from the same Catalog response as the
@@ -203,8 +153,8 @@ Use the snapshot ID shown in `EXPLAIN` to check which files were present in
 that table version, without opening any data or row-delete file:
 
 ```sql
-SHOW ICEBERG PARTITIONS FROM sales.orders_ext FOR VERSION AS OF 2772380552246127692;
-SHOW ICEBERG FILES FROM sales.orders_ext FOR VERSION AS OF 2772380552246127692;
+SHOW ICEBERG PARTITIONS FROM sales_lake.sales.orders FOR VERSION AS OF 2772380552246127692;
+SHOW ICEBERG FILES FROM sales_lake.sales.orders FOR VERSION AS OF 2772380552246127692;
 ```
 
 Omit `FOR VERSION AS OF` to inspect the current committed snapshot. Both
@@ -228,10 +178,10 @@ limit is exceeded it returns an error rather than a partial inventory.
 
 ## End-to-end read-only smoke test
 
-Use the Spark fixture generated above, Python 3, OpenSSL, a MySQL-compatible command-line client, and compatible TiDB, PD, and TiKV binaries. Put `tidb-server` built from this checkout, `pd-server`, and `tikv-server` in one directory.
+Generate the Spark fixture with the additional `--stage-smoke-s3` flag. The smoke test uses Python 3 with boto3, OpenSSL, a MySQL-compatible command-line client, and compatible RustFS, TiDB, PD, and TiKV binaries. Put `tidb-server` built from this checkout, `pd-server`, and `tikv-server` in one directory.
 
 ```sh
-python tests/iceberg/readonly_smoke.py --fixture-dir "$fixture_dir" --bin-dir /path/to/bin
+python tests/iceberg/readonly_smoke.py --fixture-dir "$fixture_dir" --bin-dir /path/to/bin --rustfs /path/to/rustfs
 ```
 
-The command starts an isolated loopback cluster and an HTTPS REST Catalog. It connects one named Catalog with two namespaces and discovers and queries Spark-written tables through the MySQL protocol. It exercises per-table grants and revocation and multi-table Iceberg and TiKV JOIN. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The test checks the snapshot list before and after publication and compares both explicit versions with Spark. The same session executes the prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.
+The command starts an isolated loopback cluster and an HTTPS REST Catalog. It connects two named Catalogs with same-named tables and queries Spark-written data through the MySQL protocol. It exercises per-table grants, revocation, Catalog isolation and JOINs across both Catalogs and TiKV. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The test checks the snapshot list before and after publication and compares both explicit versions with Spark. The same session executes the prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.

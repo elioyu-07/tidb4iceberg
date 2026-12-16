@@ -37,14 +37,6 @@ type TableNameW struct {
 	Snapshots            []Snapshot
 }
 
-// PrivilegeDB returns the privilege scope of an external table.
-func (t *TableNameW) PrivilegeDB() string {
-	if t.ExternalPrivilegeDB != "" {
-		return t.ExternalPrivilegeDB
-	}
-	return t.Schema.O
-}
-
 // Snapshot is a retained external table version displayed by SHOW SNAPSHOTS.
 type Snapshot struct {
 	Version     string

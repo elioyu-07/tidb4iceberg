@@ -17,12 +17,10 @@ package ddl
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
-	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
@@ -67,7 +65,6 @@ func (e *executor) ChangeIcebergCatalog(ctx context.Context, sctx sessionctx.Con
 	info := &model.IcebergCatalogInfo{Name: stmt.Name}
 	if current != nil {
 		copy := *current
-		copy.Mappings = slices.Clone(current.Mappings)
 		info = &copy
 	}
 
@@ -77,52 +74,22 @@ func (e *executor) ChangeIcebergCatalog(ctx context.Context, sctx sessionctx.Con
 		if current != nil {
 			return fmt.Errorf("Iceberg Catalog %q already exists", stmt.Name.O)
 		}
-		for name := range config.GetGlobalConfig().Iceberg.Catalogs {
-			if strings.EqualFold(name, stmt.Name.O) {
-				return fmt.Errorf("Iceberg Catalog %q is already configured", stmt.Name.O)
-			}
-		}
 		if err := setIcebergCatalogOptions(info, stmt.Options); err != nil {
 			return err
 		}
 		checkConnection = true
 
-	case ast.AlterIcebergCatalog, ast.AddIcebergMapping, ast.DropIcebergMapping, ast.DropIcebergCatalog:
+	case ast.AlterIcebergCatalog:
 		if current == nil {
 			return fmt.Errorf("Iceberg Catalog %q does not exist", stmt.Name.O)
 		}
-		switch stmt.Action {
-		case ast.AlterIcebergCatalog:
-			if err := setIcebergCatalogOptions(info, stmt.Options); err != nil {
-				return err
-			}
-			if info.URI != current.URI || info.Warehouse != current.Warehouse || info.DataRoot != current.DataRoot {
-				// Changing the data source creates a new privilege identity for each binding.
-				for i := range info.Mappings {
-					info.Mappings[i].ID = 0
-				}
-			}
-			checkConnection = true
-		case ast.AddIcebergMapping:
-			if !config.ValidIcebergIdentifier(stmt.Alias.O) || len(stmt.Namespace) == 0 {
-				return fmt.Errorf("invalid Iceberg database name or namespace")
-			}
-			if is.SchemaExists(stmt.Alias) || config.GetGlobalConfig().Iceberg.Matches(stmt.Alias.L) ||
-				hasIcebergMapping(catalogs, stmt.Alias.L) {
-				return infoschema.ErrDatabaseExists.GenWithStackByArgs(stmt.Alias.O)
-			}
-			info.Mappings = append(info.Mappings, model.IcebergNamespace{
-				Schema: stmt.Alias, Namespace: slices.Clone(stmt.Namespace),
-			})
-			checkConnection = true
-		case ast.DropIcebergMapping:
-			index := slices.IndexFunc(info.Mappings, func(mapping model.IcebergNamespace) bool {
-				return mapping.Schema.L == stmt.Alias.L
-			})
-			if index < 0 {
-				return fmt.Errorf("Iceberg database %q is not mapped by Catalog %q", stmt.Alias.O, stmt.Name.O)
-			}
-			info.Mappings = slices.Delete(info.Mappings, index, index+1)
+		if err := setIcebergCatalogOptions(info, stmt.Options); err != nil {
+			return err
+		}
+		checkConnection = true
+	case ast.DropIcebergCatalog:
+		if current == nil {
+			return fmt.Errorf("Iceberg Catalog %q does not exist", stmt.Name.O)
 		}
 	default:
 		return fmt.Errorf("unsupported Iceberg Catalog change")
@@ -133,23 +100,10 @@ func (e *executor) ChangeIcebergCatalog(ctx context.Context, sctx sessionctx.Con
 		}
 	}
 
-	// Use a key outside the SQL database name space for the connection itself.
-	// Mapped names also conflict with ordinary schema DDL on the same name.
+	// Use a key outside the SQL database name space for the connection.
 	involving := []model.InvolvingSchemaInfo{{
 		Database: icebergCatalogDDLKey(info.Name.L), Table: model.InvolvingAll,
 	}}
-	aliases := make(map[string]struct{})
-	if current != nil {
-		for _, mapping := range current.Mappings {
-			aliases[mapping.Schema.L] = struct{}{}
-		}
-	}
-	for _, mapping := range info.Mappings {
-		aliases[mapping.Schema.L] = struct{}{}
-	}
-	for alias := range aliases {
-		involving = append(involving, model.InvolvingSchemaInfo{Database: alias, Table: model.InvolvingAll})
-	}
 	job := &model.Job{
 		Version:             model.GetJobVerInUse(),
 		Type:                model.ActionIcebergCatalog,
@@ -175,17 +129,6 @@ func findIcebergCatalog(catalogs []*model.IcebergCatalogInfo, name string) *mode
 	return nil
 }
 
-func hasIcebergMapping(catalogs []*model.IcebergCatalogInfo, name string) bool {
-	for _, catalog := range catalogs {
-		if slices.ContainsFunc(catalog.Mappings, func(mapping model.IcebergNamespace) bool {
-			return mapping.Schema.L == name
-		}) {
-			return true
-		}
-	}
-	return false
-}
-
 func onIcebergCatalog(jobCtx *jobContext, job *model.Job) (int64, error) {
 	args, err := model.GetIcebergCatalogArgs(job)
 	if err != nil {
@@ -197,7 +140,6 @@ func onIcebergCatalog(jobCtx *jobContext, job *model.Job) (int64, error) {
 		return 0, fmt.Errorf("missing Iceberg Catalog metadata")
 	}
 	info := *args.Catalog
-	info.Mappings = slices.Clone(info.Mappings)
 	catalogs, err := jobCtx.metaMut.ListIcebergCatalogs()
 	if err != nil {
 		return 0, err
@@ -210,19 +152,6 @@ func onIcebergCatalog(jobCtx *jobContext, job *model.Job) (int64, error) {
 	if args.PreviousVersion != currentVersion {
 		job.State = model.JobStateCancelled
 		return 0, fmt.Errorf("Iceberg Catalog %q changed concurrently; retry the operation", info.Name.O)
-	}
-	if !args.Drop {
-		otherCatalogs := slices.DeleteFunc(catalogs, func(catalog *model.IcebergCatalogInfo) bool {
-			return catalog.Name.L == info.Name.L
-		})
-		is := jobCtx.infoCache.GetLatest()
-		for _, mapping := range info.Mappings {
-			if is.SchemaExists(mapping.Schema) || config.GetGlobalConfig().Iceberg.Matches(mapping.Schema.L) ||
-				hasIcebergMapping(otherCatalogs, mapping.Schema.L) {
-				job.State = model.JobStateCancelled
-				return 0, infoschema.ErrDatabaseExists.GenWithStackByArgs(mapping.Schema.O)
-			}
-		}
 	}
 	version, err := updateSchemaVersion(jobCtx, job)
 	if err != nil {
@@ -237,11 +166,6 @@ func onIcebergCatalog(jobCtx *jobContext, job *model.Job) (int64, error) {
 		info.SourceID = version
 		if current != nil && current.URI == info.URI && current.Warehouse == info.Warehouse && current.DataRoot == info.DataRoot {
 			info.SourceID = current.SourceIdentity()
-		}
-		for i := range info.Mappings {
-			if info.Mappings[i].ID == 0 {
-				info.Mappings[i].ID = version
-			}
 		}
 		err = jobCtx.metaMut.PutIcebergCatalog(&info)
 	}

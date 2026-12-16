@@ -166,11 +166,9 @@ def launch_cluster(stack, args, fixture):
         "enable-telemetry = false\n[performance]\n"
         f"max-procs = {args.procs}\n"
         f"[iceberg]\nread-concurrency = {args.readers}\n"
-        "[iceberg.catalogs.bench]\n"
+        "[iceberg.auth-profiles.bench]\n"
         f'uri = "https://127.0.0.1:{catalog.server_port}"\n'
         f"token-file = {json.dumps(str(token_file))}\n"
-        f'data-root = "s3://{bucket}/warehouse"\n'
-        '[iceberg.catalogs.bench.namespaces]\nlake_bench = ["bench"]\n'
     )
     tidb = start("tidb", args.tidb, "-store=tikv", f"-path=127.0.0.1:{pd_port}",
                  "-host=127.0.0.1", "-advertise-address=127.0.0.1", "-status-host=127.0.0.1",
@@ -189,6 +187,9 @@ def launch_cluster(stack, args, fixture):
 
     wait_for(healthy_tidb, [pd, tikv, tidb])
     with connect() as connection:
+        execute(connection, "CREATE CATALOG lake_bench USING ICEBERG OPTIONS "
+                f"(URI='https://127.0.0.1:{catalog.server_port}', "
+                f"DATA_ROOT='s3://{bucket}/warehouse', AUTH_PROFILE='bench')")
         execute(connection, "CREATE DATABASE app")
         execute(connection, "CREATE TABLE app.digits (n INT PRIMARY KEY)")
         execute(connection, "INSERT INTO app.digits VALUES " + ", ".join(f"({n})" for n in range(10)))
@@ -307,7 +308,7 @@ def main():
     if min(args.samples, args.seconds, args.points_per_second, args.procs) < 1 or args.warmups < 0:
         parser.error("invalid timing or CPU options")
     fixture = json.loads((args.fixture / "fixture.json").read_text())
-    orders = f"lake_bench.orders FOR VERSION AS OF {fixture['snapshot']}"
+    orders = f"lake_bench.bench.orders FOR VERSION AS OF {fixture['snapshot']}"
 
     def sql(name, hint=None):
         return report_sql(name, orders, "app.customers", "app.stores", hint)

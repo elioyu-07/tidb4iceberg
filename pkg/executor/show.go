@@ -452,11 +452,6 @@ func moveInfoSchemaToFront(dbs []string) {
 
 func (e *ShowExec) fetchShowDatabases() error {
 	dbs := infoschema.AllSchemaNames(e.is)
-	for _, alias := range icebergcatalog.SchemaAliases(e.is) {
-		if !e.is.SchemaExists(pmodel.NewCIStr(alias)) {
-			dbs = append(dbs, alias)
-		}
-	}
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	slices.Sort(dbs)
 	var (
@@ -477,8 +472,7 @@ func (e *ShowExec) fetchShowDatabases() error {
 			continue
 		}
 		if checker != nil {
-			cfg, _ := icebergcatalog.Mapping(e.is, pmodel.NewCIStr(d))
-			if !icebergcatalog.DBIsVisible(checker, e.Ctx().GetSessionVars().ActiveRoles, cfg, d) {
+			if !checker.DBIsVisible(e.Ctx().GetSessionVars().ActiveRoles, d) {
 				continue
 			}
 		}
@@ -518,7 +512,7 @@ func (e *ShowExec) fetchIcebergNamespaces(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if pm != nil && !pm.RequestIcebergSelect(roles, icebergcatalog.GrantDB(ns), "", "") {
+		if pm != nil && !pm.RequestIcebergSelect(roles, ns.PrivilegeDB, "", "") {
 			tables, err := e.fetchIcebergTables(ctx, ns, "", nil)
 			if err != nil {
 				return err
@@ -565,14 +559,6 @@ func (e *ShowExec) fetchShowIcebergCatalogs() error {
 		if err := create.Restore(restore); err != nil {
 			return err
 		}
-		for _, mapping := range catalog.Mappings {
-			sql.WriteString(";\n")
-			add := &ast.IcebergCatalogStmt{Action: ast.AddIcebergMapping, Name: catalog.Name,
-				Alias: mapping.Schema, Namespace: mapping.Namespace}
-			if err := add.Restore(restore); err != nil {
-				return err
-			}
-		}
 		e.appendRow([]any{catalog.Name.O, sql.String()})
 		return nil
 	}
@@ -615,7 +601,7 @@ func (*ShowExec) fetchShowOpenTables() error {
 // showInfo represents the result of `SHOW TABLES`.
 type showInfo struct {
 	Name pmodel.CIStr
-	ID   int64
+
 	// only used for show full tables
 	TableType string
 }
@@ -649,7 +635,7 @@ func (e *ShowExec) fetchShowInfoByName(ctx context.Context, name string) ([]*sho
 	if tb.Meta().TempTableType == model.TempTableLocal {
 		return nil, nil
 	}
-	return []*showInfo{{Name: tb.Meta().Name, ID: tb.Meta().ID, TableType: e.getTableType(tb.Meta())}}, nil
+	return []*showInfo{{Name: tb.Meta().Name, TableType: e.getTableType(tb.Meta())}}, nil
 }
 
 // fetchShowSimpleTables fetches the table info for `SHOW TABLE`.
@@ -661,7 +647,7 @@ func (e *ShowExec) fetchShowSimpleTables(ctx context.Context) ([]*showInfo, erro
 	showInfos := make([]*showInfo, 0, len(tb))
 	for _, v := range tb {
 		// TODO: consider add type info to TableNameInfo
-		showInfos = append(showInfos, &showInfo{Name: v.Name, ID: v.ID})
+		showInfos = append(showInfos, &showInfo{Name: v.Name})
 	}
 	return showInfos, nil
 }
@@ -674,23 +660,23 @@ func (e *ShowExec) fetchShowFullTables(ctx context.Context) ([]*showInfo, error)
 	}
 	showInfos := make([]*showInfo, 0, len(tb))
 	for _, v := range tb {
-		showInfos = append(showInfos, &showInfo{Name: v.Name, ID: v.ID, TableType: e.getTableType(v)})
+		showInfos = append(showInfos, &showInfo{Name: v.Name, TableType: e.getTableType(v)})
 	}
 	return showInfos, nil
 }
 
 func (e *ShowExec) fetchShowTables(ctx context.Context) error {
-	cfg, external := icebergcatalog.Mapping(e.is, e.DBName)
+	var cfg config.IcebergCatalog
+	external := e.CatalogName.L != ""
 	if e.CatalogName.L != "" {
 		var err error
 		cfg, err = icebergcatalog.Qualified(e.is, e.CatalogName, e.DBName.O)
 		if err != nil {
 			return err
 		}
-		external = true
 	}
 	checker := privilege.GetPrivilegeManager(e.Ctx())
-	if cfg.PrivilegeDB == "" && checker != nil && e.Ctx().GetSessionVars().User != nil {
+	if !external && checker != nil && e.Ctx().GetSessionVars().User != nil {
 		if !checker.DBIsVisible(e.Ctx().GetSessionVars().ActiveRoles, e.DBName.O) {
 			return e.dbAccessDenied()
 		}
@@ -731,8 +717,7 @@ func (e *ShowExec) fetchShowTables(ctx context.Context) error {
 		// Test with mysql.AllPrivMask means any privilege would be OK.
 		// TODO: Should consider column privileges, which also make a table visible.
 		if !external && checker != nil &&
-			!checker.RequestVerification(activeRoles, e.DBName.O, v.Name.O, "", mysql.AllPrivMask) &&
-			!checker.RequestIcebergSelect(activeRoles, e.DBName.O, v.Name.O, icebergcatalog.RegisteredPrivilegeKey(v.ID)) {
+			!checker.RequestVerification(activeRoles, e.DBName.O, v.Name.O, "", mysql.AllPrivMask) {
 			continue
 		} else if fieldFilter != "" && v.Name.L != fieldFilter {
 			continue
@@ -772,7 +757,7 @@ func (e *ShowExec) fetchIcebergTables(ctx context.Context, cfg config.IcebergCat
 		if (filter != "" && name.L != filter) || (pattern != nil && !pattern.DoMatch(name.L)) {
 			continue
 		}
-		if pm != nil && !pm.RequestIcebergSelect(roles, icebergcatalog.GrantDB(cfg), name.O, "") {
+		if pm != nil && !pm.RequestIcebergSelect(roles, cfg.PrivilegeDB, name.O, "") {
 			tbl, err := catalog.Load(ctx, name)
 			if terror.ErrorEqual(err, infoschema.ErrTableNotExists) {
 				continue
@@ -780,7 +765,7 @@ func (e *ShowExec) fetchIcebergTables(ctx context.Context, cfg config.IcebergCat
 			if err != nil {
 				return nil, err
 			}
-			if !pm.RequestIcebergSelect(roles, icebergcatalog.GrantDB(cfg), name.O, catalog.PrivilegeKey(tbl)) {
+			if !pm.RequestIcebergSelect(roles, cfg.PrivilegeDB, name.O, catalog.PrivilegeKey(tbl)) {
 				continue
 			}
 		}
@@ -901,7 +886,7 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
 	priv := mysql.InsertPriv | mysql.SelectPriv | mysql.UpdatePriv | mysql.ReferencesPriv
 	if externalKey != "" {
-		if checker != nil && !checker.RequestIcebergSelect(activeRoles, e.Table.PrivilegeDB(), name, externalKey) {
+		if checker != nil && !checker.RequestIcebergSelect(activeRoles, e.Table.ExternalPrivilegeDB, name, externalKey) {
 			return e.tableAccessDenied("SELECT", name)
 		}
 		passTblPrivCheck = true
@@ -1255,21 +1240,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, tableInfo *model.T
 
 func constructResultOfShowCreateTable(ctx sessionctx.Context, dbName *pmodel.CIStr, tableInfo *model.TableInfo, allocators autoid.Allocators, buf *bytes.Buffer) (err error) {
 	if tableInfo.Iceberg != nil {
-		if tableInfo.Iceberg.CatalogName == "" {
-			return errors.New("Iceberg table must be registered again using catalog_name")
-		}
-		stmt := &ast.CreateTableStmt{
-			Table: &ast.TableName{Name: tableInfo.Name}, External: true,
-			IcebergOptions: icebergcatalog.RegistrationOptions(tableInfo.Iceberg),
-		}
-		if dbName != nil {
-			stmt.Table.Schema = *dbName
-		}
-		flags := parserformat.DefaultRestoreFlags
-		if !ctx.GetSessionVars().SQLMode.HasNoBackslashEscapesMode() {
-			flags |= parserformat.RestoreStringEscapeBackslash
-		}
-		return stmt.Restore(parserformat.NewRestoreCtx(flags, buf))
+		return errors.New("Iceberg registration has been removed; use catalog.namespace.table")
 	}
 	if tableInfo.IsView() {
 		fetchShowCreateTable4View(ctx, tableInfo, buf)
@@ -1761,7 +1732,7 @@ func (e *ShowExec) fetchShowClusterConfigs() error {
 func (e *ShowExec) fetchShowIcebergMetadata(ctx context.Context) error {
 	vars := e.Ctx().GetSessionVars()
 	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
-		!pm.RequestIcebergSelect(vars.ActiveRoles, e.Table.PrivilegeDB(), e.Table.Name.O, e.Table.ExternalPrivilegeKey) {
+		!pm.RequestIcebergSelect(vars.ActiveRoles, e.Table.ExternalPrivilegeDB, e.Table.Name.O, e.Table.ExternalPrivilegeKey) {
 		return e.tableAccessDenied("SELECT", e.Table.Name.O)
 	}
 	source, ok := e.Table.IcebergMetadata.(*icebergcatalog.ScanSource)
@@ -1837,7 +1808,7 @@ func (e *ShowExec) showIcebergPartitions(ctx context.Context, source *icebergcat
 func (e *ShowExec) fetchShowSnapshots() error {
 	vars := e.Ctx().GetSessionVars()
 	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
-		!pm.RequestIcebergSelect(vars.ActiveRoles, e.Table.PrivilegeDB(), e.Table.Name.O, e.Table.ExternalPrivilegeKey) {
+		!pm.RequestIcebergSelect(vars.ActiveRoles, e.Table.ExternalPrivilegeDB, e.Table.Name.O, e.Table.ExternalPrivilegeKey) {
 		return e.tableAccessDenied("SELECT", e.Table.Name.O)
 	}
 	for _, snapshot := range e.Table.Snapshots {

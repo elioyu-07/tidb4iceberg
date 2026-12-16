@@ -1104,7 +1104,7 @@ const (
 	TemporaryLocal
 )
 
-// IcebergTableOption is a string-valued option for an Iceberg registration.
+// IcebergTableOption is a string-valued option for an Iceberg Catalog.
 type IcebergTableOption struct {
 	Name  string
 	Value string
@@ -1115,9 +1115,7 @@ type IcebergTableOption struct {
 type CreateTableStmt struct {
 	ddlNode
 
-	IfNotExists    bool
-	External       bool
-	IcebergOptions []IcebergTableOption
+	IfNotExists bool
 	TemporaryKeyword
 	// Meanless when TemporaryKeyword is not TemporaryGlobal.
 	// ON COMMIT DELETE ROWS => true
@@ -1137,11 +1135,7 @@ type CreateTableStmt struct {
 func (n *CreateTableStmt) Restore(ctx *format.RestoreCtx) error {
 	switch n.TemporaryKeyword {
 	case TemporaryNone:
-		if n.External {
-			ctx.WriteKeyWord("CREATE EXTERNAL TABLE ")
-		} else {
-			ctx.WriteKeyWord("CREATE TABLE ")
-		}
+		ctx.WriteKeyWord("CREATE TABLE ")
 	case TemporaryGlobal:
 		ctx.WriteKeyWord("CREATE GLOBAL TEMPORARY TABLE ")
 	case TemporaryLocal:
@@ -1153,21 +1147,6 @@ func (n *CreateTableStmt) Restore(ctx *format.RestoreCtx) error {
 
 	if err := n.Table.Restore(ctx); err != nil {
 		return errors.Annotate(err, "An error occurred while splicing CreateTableStmt Table")
-	}
-
-	if len(n.IcebergOptions) > 0 {
-		ctx.WriteKeyWord(" USING ICEBERG OPTIONS")
-		ctx.WritePlain(" (")
-		for i, option := range n.IcebergOptions {
-			if i > 0 {
-				ctx.WritePlain(", ")
-			}
-			ctx.WriteName(option.Name)
-			ctx.WritePlain(" = ")
-			ctx.WriteString(option.Value)
-		}
-		ctx.WritePlain(")")
-		return nil
 	}
 
 	if n.ReferTable != nil {

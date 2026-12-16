@@ -5079,19 +5079,12 @@ func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.
 func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, asName *pmodel.CIStr) (base.LogicalPlan, error) {
 	if resolved := b.resolveCtx.GetTableName(tn); resolved != nil && resolved.IcebergScan != nil {
 		source := resolved.IcebergScan.(*icebergcatalog.ScanSource)
-		if tn.Catalog.L != "" {
-			user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
-			b.visitInfo = append(b.visitInfo, visitInfo{
-				privilege: mysql.SelectPriv, db: resolved.PrivilegeDB(), table: resolved.TableInfo.Name.O,
-				icebergKey: resolved.ExternalPrivilegeKey,
-				err:        plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, tn.Name.O),
-			})
-		} else {
-			if b.icebergSelectKeys == nil {
-				b.icebergSelectKeys = make(map[[2]string]string)
-			}
-			b.icebergSelectKeys[[2]string{tn.Schema.L, resolved.TableInfo.Name.L}] = resolved.ExternalPrivilegeKey
-		}
+		user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+		b.visitInfo = append(b.visitInfo, visitInfo{
+			privilege: mysql.SelectPriv, db: resolved.ExternalPrivilegeDB, table: resolved.TableInfo.Name.O,
+			icebergKey: resolved.ExternalPrivilegeKey,
+			err:        plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, tn.Name.O),
+		})
 		b.optFlag |= rule.FlagPredicateSimplification
 		return b.buildMemTable(ctx, tn.Schema, resolved.TableInfo, source)
 	}
@@ -5530,7 +5523,7 @@ func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, ta
 			ColName:     col.Name,
 			OrigTblName: tableInfo.Name,
 			OrigColName: col.Name,
-			Iceberg:     external != nil && external.Config.PrivilegeDB != "",
+			Iceberg:     external != nil,
 		})
 		// NOTE: Rewrite the expression if memory table supports generated columns in the future
 		newCol := &expression.Column{

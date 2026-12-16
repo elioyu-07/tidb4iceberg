@@ -23,12 +23,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
-	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -98,9 +98,19 @@ func TestIcebergSparkParity(t *testing.T) {
 			return
 		}
 		if r.URL.Path == strings.TrimSuffix(tablePath, "/") {
-			if err := json.NewEncoder(w).Encode(map[string]any{"identifiers": []map[string]any{
-				{"namespace": []string{"checks"}, "name": "nested_current"},
-			}}); err != nil {
+			names := make([]string, 0, len(tables)+1)
+			for name := range tables {
+				names = append(names, name)
+			}
+			if evolving.Load() != nil {
+				names = append(names, "evolving")
+			}
+			sort.Strings(names)
+			identifiers := make([]map[string]any, 0, len(names))
+			for _, name := range names {
+				identifiers = append(identifiers, map[string]any{"namespace": []string{"checks"}, "name": name})
+			}
+			if err := json.NewEncoder(w).Encode(map[string]any{"identifiers": identifiers}); err != nil {
 				t.Errorf("encode Iceberg table list: %v", err)
 			}
 			return
@@ -128,24 +138,14 @@ func TestIcebergSparkParity(t *testing.T) {
 	store := createStoreWithIcebergCatalogs(t,
 		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("spark_lake"), URI: server.URL, DataRoot: warehouse},
 	)
-	register := func(tk *testkit.TestKit, alias, source string) {
-		tk.MustExec(fmt.Sprintf("create external table %s using iceberg options "+
-			"(catalog_name = 'spark_lake', namespace = 'checks', table_name = '%s')",
-			alias, source))
-	}
-	admin := testkit.NewTestKit(t, store)
-	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
-	for _, name := range history {
-		register(admin, "test."+name, name)
-	}
+	const qualifier = "spark_lake.checks."
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			t.Logf("compare Iceberg snapshot %d", tc.Snapshot)
 			tk := testkit.NewTestKit(t, store)
 			require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 			tk.MustExec(fmt.Sprintf("set time_zone = '%s'", tc.TimeZone))
-			alias := "test." + tc.Name
-			register(tk, alias, tc.Name)
+			alias := qualifier + tc.Name
 			var predicate string
 			if tc.Where != "" {
 				predicate = " where " + tc.Where
@@ -173,11 +173,11 @@ func TestIcebergSparkParity(t *testing.T) {
 			}
 			query := fmt.Sprintf("select %s from %s%s", projection, alias, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
-			// Resolve every retained version using the same registration and latest metadata.
-			query = fmt.Sprintf("select %s from test.%s for version as of %d%s", projection, history[tc.Table], tc.Snapshot, predicate)
+			// Resolve every retained version through the same name and latest metadata.
+			query = fmt.Sprintf("select %s from %s for version as of %d%s", projection, qualifier+history[tc.Table], tc.Snapshot, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
 			if tc.Tag != "" {
-				historyTable := "test." + history[tc.Table]
+				historyTable := qualifier + history[tc.Table]
 				tagged := fmt.Sprintf("%s for version as of '%s'", historyTable, tc.Tag)
 				tagQuery := "select " + projection + " from " + tagged
 				require.ElementsMatch(t, expected, tk.MustQuery(tagQuery).Rows())
@@ -201,7 +201,7 @@ func TestIcebergSparkParity(t *testing.T) {
 				tk.MustExec("drop user 'tag_reader'@'%'")
 			}
 			if len(tc.LiveFiles) > 0 {
-				checkIcebergMetadataParity(t, tk, alias, "test."+history[tc.Table], tc.Snapshot, tc.LiveFiles)
+				checkIcebergMetadataParity(t, tk, alias, qualifier+history[tc.Table], tc.Snapshot, tc.LiveFiles)
 			}
 			if tc.Name == "v2_position_delete" {
 				// A manifest inventory must also work if its listed data and delete
@@ -215,7 +215,7 @@ func TestIcebergSparkParity(t *testing.T) {
 						require.NoError(t, os.Rename(u.Path, missing))
 						defer func() { require.NoError(t, os.Rename(missing, u.Path)) }()
 					}
-					checkIcebergMetadataParity(t, tk, alias, "test."+history[tc.Table], tc.Snapshot, tc.LiveFiles)
+					checkIcebergMetadataParity(t, tk, alias, qualifier+history[tc.Table], tc.Snapshot, tc.LiveFiles)
 				}()
 			}
 			if tc.MetadataCount != nil {
@@ -264,13 +264,8 @@ func TestIcebergSparkParity(t *testing.T) {
 		tk := testkit.NewTestKit(t, store)
 		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
 		tk.MustExec("use test")
-		const registered = "test.history_nested_orders"
-		const mapped = "nested_lake.nested_current"
-		defer config.RestoreFunc()()
-		config.UpdateGlobal(func(c *config.Config) {
-			c.Iceberg = config.IcebergCatalog{URI: server.URL, Namespace: []string{"checks"}, Schema: "nested_lake", DataRoot: warehouse}
-		})
-		for _, name := range []string{registered, mapped} {
+		const nestedOrders = qualifier + "history_nested_orders"
+		for _, name := range []string{nestedOrders, qualifier + "nested_current"} {
 			tk.MustQuery("select order_id from " + name + " order by order_id").Check(testkit.Rows("1001", "1002", "1003"))
 			tk.MustQuery("select count(*) from " + name).Check(testkit.Rows("3"))
 			tk.MustQuery("select 1 from " + name + " limit 2").Check(testkit.Rows("1", "1"))
@@ -280,9 +275,9 @@ func TestIcebergSparkParity(t *testing.T) {
 		}
 		tk.MustExec("create table buyers(id bigint primary key, label varchar(20))")
 		tk.MustExec("insert into buyers values(101,'Alice'),(102,'Bob')")
-		tk.MustQuery("select o.order_id,b.label from " + registered + " o join buyers b on o.customer_id=b.id order by o.order_id").
+		tk.MustQuery("select o.order_id,b.label from " + nestedOrders + " o join buyers b on o.customer_id=b.id order by o.order_id").
 			Check(testkit.Rows("1001 Alice", "1002 Bob", "1003 Alice"))
-		tk.MustExec("prepare nested_scalar from 'select order_id from " + registered + " where order_id >= ? order by order_id'")
+		tk.MustExec("prepare nested_scalar from 'select order_id from " + nestedOrders + " where order_id >= ? order by order_id'")
 		tk.MustExec("set @nested_min = 1002")
 		tk.MustQuery("execute nested_scalar using @nested_min").Check(testkit.Rows("1002", "1003"))
 	})
@@ -296,10 +291,10 @@ func TestIcebergSparkParity(t *testing.T) {
 		tk.MustExec("use test")
 		tk.MustExec("create table raw_keys (uid varchar(36), b varbinary(4))")
 		tk.MustExec("insert into raw_keys values ('550e8400-e29b-41d4-a716-446655440000',X'0000FF20')")
-		tk.MustQuery("select a.id from history_raw_types_v2 a join raw_keys b on a.uid=b.uid").Check(testkit.Rows("1"))
-		tk.MustQuery("select a.id from history_raw_types_v2 a join raw_keys b on a.b4=b.b").Check(testkit.Rows("1"))
-		tk.MustQuery("select id from history_raw_types_v2 where b4=x'0000FF'").Check(testkit.Rows())
-		tk.MustQuery("select id from history_raw_types_v2 where b4=x'0000FF20'").Check(testkit.Rows("1"))
+		tk.MustQuery("select a.id from spark_lake.checks.history_raw_types_v2 a join raw_keys b on a.uid=b.uid").Check(testkit.Rows("1"))
+		tk.MustQuery("select a.id from spark_lake.checks.history_raw_types_v2 a join raw_keys b on a.b4=b.b").Check(testkit.Rows("1"))
+		tk.MustQuery("select id from spark_lake.checks.history_raw_types_v2 where b4=x'0000FF'").Check(testkit.Rows())
+		tk.MustQuery("select id from spark_lake.checks.history_raw_types_v2 where b4=x'0000FF20'").Check(testkit.Rows("1"))
 	})
 
 	t.Run("prepared_schema_evolution", func(t *testing.T) {
@@ -310,13 +305,12 @@ func TestIcebergSparkParity(t *testing.T) {
 		evolving.Store(&before)
 		tk := testkit.NewTestKit(t, store)
 		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
-		register(tk, "test.evolving", "evolving")
-		tk.MustExec("prepare old_column from 'select category from test.evolving where id = 1'")
+		tk.MustExec("prepare old_column from 'select category from spark_lake.checks.evolving where id = 1'")
 		tk.MustQuery("execute old_column").Check(testkit.Rows("red"))
 		evolving.Store(&after)
 		tk.MustGetErrCode("execute old_column", mysql.ErrBadField)
 		tk.MustExec("deallocate prepare old_column")
-		tk.MustExec("prepare new_column from 'select label from test.evolving where id = 1'")
+		tk.MustExec("prepare new_column from 'select label from spark_lake.checks.evolving where id = 1'")
 		tk.MustQuery("execute new_column").Check(testkit.Rows("red"))
 		tk.MustExec("deallocate prepare new_column")
 	})

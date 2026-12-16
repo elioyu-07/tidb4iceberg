@@ -862,14 +862,6 @@ func (p *preprocessor) checkCreateDatabaseGrammar(stmt *ast.CreateDatabaseStmt) 
 }
 
 func (p *preprocessor) checkAlterDatabaseGrammar(stmt *ast.AlterDatabaseStmt) {
-	name := stmt.Name
-	if stmt.AlterDefaultDatabase {
-		name = pmodel.NewCIStr(p.sctx.GetSessionVars().CurrentDB)
-	}
-	if _, mapped := icebergcatalog.Mapping(p.ensureInfoSchema(), name); mapped {
-		p.err = icebergcatalog.ErrReadOnly
-		return
-	}
 	// for 'ALTER DATABASE' statement, database name can be empty to alter default database.
 	if util.IsInCorrectIdentifierName(stmt.Name.L) && !stmt.AlterDefaultDatabase {
 		p.err = dbterror.ErrWrongDBName.GenWithStackByArgs(stmt.Name)
@@ -877,10 +869,6 @@ func (p *preprocessor) checkAlterDatabaseGrammar(stmt *ast.AlterDatabaseStmt) {
 }
 
 func (p *preprocessor) checkDropDatabaseGrammar(stmt *ast.DropDatabaseStmt) {
-	if _, mapped := icebergcatalog.Mapping(p.ensureInfoSchema(), stmt.Name); mapped {
-		p.err = icebergcatalog.ErrReadOnly
-		return
-	}
 	if util.IsInCorrectIdentifierName(stmt.Name.L) {
 		p.err = dbterror.ErrWrongDBName.GenWithStackByArgs(stmt.Name)
 	}
@@ -1019,7 +1007,7 @@ func (p *preprocessor) checkCreateTableGrammar(stmt *ast.CreateTableStmt) {
 		// it like what CREATE VIEW does.
 		p.err = errors.New("'CREATE TABLE ... SELECT' is not implemented yet")
 		return
-	} else if len(stmt.Cols) == 0 && stmt.ReferTable == nil && len(stmt.IcebergOptions) == 0 {
+	} else if len(stmt.Cols) == 0 && stmt.ReferTable == nil {
 		p.err = dbterror.ErrTableMustHaveColumns
 		return
 	}
@@ -1683,20 +1671,8 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		var cfg config.IcebergCatalog
 		cfg, p.err = icebergcatalog.Qualified(p.ensureInfoSchema(), tn.Catalog, tn.Schema.O)
 		if p.err == nil {
-			p.err = p.resolveIcebergTable(tn, cfg, nil)
+			p.err = p.resolveIcebergTable(tn, cfg)
 		}
-		return
-	}
-
-	if create, ok := p.root.(*ast.CreateTableStmt); ok && create.Table == tn && len(create.IcebergOptions) > 0 {
-		return
-	}
-	if cfg, mapped := icebergcatalog.Mapping(p.ensureInfoSchema(), tn.Schema); mapped {
-		if create, ok := p.root.(*ast.CreateTableStmt); ok && create.Table == tn &&
-			cfg.AllowCreateTable && create.TemporaryKeyword == ast.TemporaryNone {
-			return
-		}
-		p.err = p.resolveIcebergTable(tn, cfg, nil)
 		return
 	}
 
@@ -1753,7 +1729,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 
 	tableInfo := table.Meta()
 	if tableInfo.Iceberg != nil {
-		p.err = p.resolveIcebergTable(tn, config.IcebergCatalog{}, tableInfo)
+		p.err = errors.New("Iceberg registration has been removed; use catalog.namespace.table")
 		return
 	}
 	if tn.Version != nil {
@@ -1792,7 +1768,7 @@ func (p *preprocessor) rejectIcebergDDL(tn *ast.TableName) {
 	}
 }
 
-func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog, registration *model.TableInfo) error {
+func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog) error {
 	stmt := p.root
 	if explain, ok := stmt.(*ast.ExplainStmt); ok {
 		stmt = explain.Stmt
@@ -1819,16 +1795,6 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 			showMetadata = true
 			vars.StmtCtx.SetSkipPlanCache("Iceberg metadata uses a statement snapshot")
 		case ast.ShowColumns:
-		case ast.ShowCreateTable:
-			if registration == nil {
-				return icebergcatalog.ErrReadOnly
-			}
-			key := icebergcatalog.RegisteredPrivilegeKey(registration.ID)
-			if err := p.checkIcebergSelect(tn, tn.Schema.O, key); err != nil {
-				return err
-			}
-			p.resolveCtx.AddTableName(&resolve.TableNameW{TableName: tn, TableInfo: registration, ExternalPrivilegeKey: key})
-			return nil
 		default:
 			return icebergcatalog.ErrReadOnly
 		}
@@ -1840,7 +1806,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	source := p.icebergTables[cacheKey]
 	if source == nil {
 		var err error
-		source, err = p.loadIcebergTable(tn, cfg, registration)
+		source, err = p.loadIcebergTable(tn, cfg)
 		if err != nil {
 			return err
 		}
@@ -1853,7 +1819,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	}
 
 	resolved := &resolve.TableNameW{
-		TableName: tn, ExternalPrivilegeKey: source.PrivilegeKey, ExternalPrivilegeDB: source.Config.PrivilegeDB,
+		TableName: tn, ExternalPrivilegeKey: source.PrivilegeKey, ExternalPrivilegeDB: cfg.PrivilegeDB,
 	}
 	if showSnapshots {
 		resolved.Snapshots = icebergSnapshots(source)
@@ -1876,9 +1842,6 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	if err != nil {
 		return err
 	}
-	if registration != nil {
-		info.ID, info.Name = registration.ID, registration.Name
-	}
 	resolved.TableInfo = info
 	if scanTable {
 		resolved.IcebergScan = source
@@ -1896,38 +1859,24 @@ func (p *preprocessor) checkIcebergSelect(tn *ast.TableName, db, key string) err
 	return nil
 }
 
-func (p *preprocessor) loadIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog, registration *model.TableInfo) (*icebergcatalog.ScanSource, error) {
-	source := &icebergcatalog.ScanSource{Config: cfg}
-	if registration != nil {
-		source.PrivilegeKey = icebergcatalog.RegisteredPrivilegeKey(registration.ID)
-		if err := p.checkIcebergSelect(tn, tn.Schema.O, source.PrivilegeKey); err != nil {
-			return nil, err
-		}
-		var err error
-		source.Table, source.Config, err = icebergcatalog.LoadRegistered(p.ctx, p.ensureInfoSchema(), tn.Schema.O, registration.Iceberg)
-		if err != nil {
-			return nil, err
-		}
-		source.Config.Schema = tn.Schema.O
-	} else {
-		ctx, catalog, closeCatalog, err := icebergcatalog.Open(p.ctx, cfg)
-		if err != nil {
-			return nil, err
-		}
-		defer closeCatalog()
-		source.Table, err = catalog.Resolve(ctx, tn.Name)
-		if err == nil {
-			source.PrivilegeKey = catalog.PrivilegeKey(source.Table)
-		}
-		// With an empty table key, only database or global SELECT can disclose a lookup error.
-		if accessErr := p.checkIcebergSelect(tn, icebergcatalog.GrantDB(cfg), source.PrivilegeKey); accessErr != nil {
-			return nil, accessErr
-		}
-		if err != nil {
-			return nil, err
-		}
+func (p *preprocessor) loadIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog) (*icebergcatalog.ScanSource, error) {
+	ctx, catalog, closeCatalog, err := icebergcatalog.Open(p.ctx, cfg)
+	if err != nil {
+		return nil, err
 	}
-
+	defer closeCatalog()
+	source := &icebergcatalog.ScanSource{Config: cfg}
+	source.Table, err = catalog.Resolve(ctx, tn.Name)
+	if err == nil {
+		source.PrivilegeKey = catalog.PrivilegeKey(source.Table)
+	}
+	// With an empty key, only global SELECT can disclose a lookup error.
+	if accessErr := p.checkIcebergSelect(tn, cfg.PrivilegeDB, source.PrivilegeKey); accessErr != nil {
+		return nil, accessErr
+	}
+	if err != nil {
+		return nil, err
+	}
 	return source, nil
 }
 

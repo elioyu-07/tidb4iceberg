@@ -3004,10 +3004,14 @@ func TestDDL(t *testing.T) {
 		{"create table ts (t int, v timestamp(3) default CURRENT_TIMESTAMP(3));", true, "CREATE TABLE `ts` (`t` INT,`v` TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP(3))"}, // TODO: The number yacc in parentheses has not been implemented yet.
 		// Create table with primary key name.
 		{"create table if not exists `t` (`id` int not null auto_increment comment '消息ID', primary key `pk_id` (`id`) );", true, "CREATE TABLE IF NOT EXISTS `t` (`id` INT NOT NULL AUTO_INCREMENT COMMENT '消息ID',PRIMARY KEY `pk_id`(`id`))"},
-		{"create external table if not exists lake.orders (id bigint)", true, "CREATE EXTERNAL TABLE IF NOT EXISTS `lake`.`orders` (`id` BIGINT)"},
+		{"create external table if not exists lake.orders (id bigint)", false, ""},
 		{"create table external (external bigint)", true, "CREATE TABLE `external` (`external` BIGINT)"},
 		{"create external table lake.orders (id bigint) as select 1", false, ""},
-		{"create external table sales.orders_ext using iceberg options (catalog_name = 'sales_lake', namespace = 'sales', table_name = 'orders')", true, "CREATE EXTERNAL TABLE `sales`.`orders_ext` USING ICEBERG OPTIONS (`catalog_name` = 'sales_lake', `namespace` = 'sales', `table_name` = 'orders')"},
+		{"create external table sales.orders_ext using iceberg options (catalog_name = 'sales_lake', namespace = 'sales', table_name = 'orders')", false, ""},
+		{"select o.id from sales_lake.sales.orders o", true, "SELECT `o`.`id` FROM `sales_lake`.`sales`.`orders` AS `o`"},
+		{"show databases from sales_lake", true, "SHOW DATABASES IN `sales_lake`"},
+		{"show tables from sales_lake.sales", true, "SHOW TABLES IN `sales_lake`.`sales`"},
+		{"grant select on sales_lake.sales.orders to u", true, "GRANT SELECT ON `sales_lake`.`sales`.`orders` TO `u`@`%`"},
 		{"create external table sales.orders_ext using parquet options (table_name = 'orders')", false, ""},
 		// Create table with like.
 		{"create table a like b", true, "CREATE TABLE `a` LIKE `b`"},

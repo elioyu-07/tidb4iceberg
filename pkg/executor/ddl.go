@@ -24,18 +24,15 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/auth"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
-	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/sessiontxn/staleread"
@@ -273,63 +270,7 @@ func (e *DDLExec) executeAlterDatabase(s *ast.AlterDatabaseStmt) error {
 }
 
 func (e *DDLExec) executeCreateTable(ctx context.Context, s *ast.CreateTableStmt) error {
-	if len(s.IcebergOptions) > 0 {
-		return e.registerIcebergTable(ctx, s)
-	}
-	cfg, mapped := icebergcatalog.Mapping(domain.GetDomain(e.Ctx()).InfoSchema(), s.Table.Schema)
-	if !mapped {
-		if s.External {
-			return errors.New("CREATE EXTERNAL TABLE requires a schema mapped to an Iceberg catalog")
-		}
-		return e.ddlExecutor.CreateTable(e.Ctx(), s)
-	}
-	if !s.External {
-		return errors.New("use CREATE EXTERNAL TABLE to create tables in an Iceberg schema")
-	}
-	if !cfg.AllowCreateTable {
-		return icebergcatalog.ErrReadOnly
-	}
-	vars := e.Ctx().GetSessionVars()
-	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
-		!pm.RequestVerification(vars.ActiveRoles, cfg.Schema, "", "", mysql.CreatePriv) {
-		user, host := auth.GetUserAndHostName(vars.User)
-		return exeerrors.ErrDBaccessDenied.GenWithStackByArgs(user, host, cfg.Schema)
-	}
-	err := icebergcatalog.CreateTable(ctx, cfg, s)
-	if s.IfNotExists && infoschema.ErrTableExists.Equal(err) {
-		vars.StmtCtx.AppendNote(err)
-		return nil
-	}
-	return err
-}
-
-func (e *DDLExec) registerIcebergTable(ctx context.Context, stmt *ast.CreateTableStmt) error {
-	vars := e.Ctx().GetSessionVars()
-	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
-		!pm.RequestVerification(vars.ActiveRoles, "", "", "", mysql.SuperPriv) {
-		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER")
-	}
-	is := domain.GetDomain(e.Ctx()).InfoSchema()
-	if !is.SchemaExists(stmt.Table.Schema) {
-		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(stmt.Table.Schema)
-	}
-	onExist := ddl.OnExistError
-	if stmt.IfNotExists {
-		onExist = ddl.OnExistIgnore
-	}
-	if is.TableExists(stmt.Table.Schema, stmt.Table.Name) {
-		err := infoschema.ErrTableExists.FastGenByArgs(ast.Ident{Schema: stmt.Table.Schema, Name: stmt.Table.Name})
-		if stmt.IfNotExists {
-			vars.StmtCtx.AppendNote(err)
-			return nil
-		}
-		return err
-	}
-	info, err := icebergcatalog.Register(ctx, is, stmt)
-	if err != nil {
-		return err
-	}
-	return e.ddlExecutor.CreateTableWithInfo(e.Ctx(), stmt.Table.Schema, info, nil, ddl.WithOnExist(onExist))
+	return e.ddlExecutor.CreateTable(e.Ctx(), s)
 }
 
 func (e *DDLExec) createSessionTemporaryTable(s *ast.CreateTableStmt) error {

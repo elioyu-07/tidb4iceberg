@@ -1368,60 +1368,35 @@ registered-catalog-token-file = "/run/secrets/catalog"
 	}, metadata.Undecoded())
 }
 
-func TestIcebergNamedCatalogConfig(t *testing.T) {
+func TestIcebergDirectCatalogConfiguration(t *testing.T) {
 	conf := NewConfig()
 	metadata, err := toml.Decode(`
 [iceberg]
-schema = "legacy_lake"
-uri = "http://127.0.0.1:8181"
-namespace = ["old"]
+read-concurrency = 4
+schema = "retired"
+uri = "https://old.example.com/catalog"
+allow-create-table = true
 
-[iceberg.catalogs.sales]
+[iceberg.catalogs.retired]
+uri = "https://old.example.com/catalog"
+
+[iceberg.auth-profiles.sales]
 uri = "https://catalog.example.com/api"
-warehouse = "sales"
-data-root = "s3://example-data/warehouse"
 token-file = "/run/secrets/sales-catalog"
-
-[iceberg.catalogs.sales.namespaces]
-LakeOrders = ["finance", "orders"]
-LakeCustomers = ["customers"]
-
-[iceberg.catalogs.ops]
-uri = "http://127.0.0.1:8182"
-data-root = "file:///tmp/lake"
-[iceberg.catalogs.ops.namespaces]
-lake_ops = ["operations"]
 `, conf)
 	require.NoError(t, err)
-	require.Empty(t, metadata.Undecoded())
+	require.ElementsMatch(t, []toml.Key{
+		{"iceberg", "schema"},
+		{"iceberg", "uri"},
+		{"iceberg", "allow-create-table"},
+		{"iceberg", "catalogs", "retired"},
+		{"iceberg", "catalogs", "retired", "uri"},
+	}, metadata.Undecoded())
 	require.NoError(t, conf.Valid())
-	require.ElementsMatch(t, []string{"legacy_lake", "LakeOrders", "LakeCustomers", "lake_ops"}, conf.Iceberg.SchemaAliases())
-
-	orders, ok := conf.Iceberg.LookupSchema("LAKEORDERS")
-	require.True(t, ok)
-	require.Equal(t, "LakeOrders", orders.Schema)
-	require.Equal(t, []string{"finance", "orders"}, orders.Namespace)
-	require.Equal(t, "sales", orders.CatalogName)
-	require.Equal(t, "https://catalog.example.com/api", orders.URI)
-	require.Equal(t, "sales", orders.Warehouse)
-	require.Equal(t, "s3://example-data/warehouse", orders.DataRoot)
-	require.Equal(t, "/run/secrets/sales-catalog", orders.TokenFile)
-	require.False(t, orders.AllowCreateTable)
-
-	ops := conf.Iceberg.Catalogs["ops"]
-	ops.Namespaces["lakeorders"] = []string{"operations"}
-	require.ErrorContains(t, conf.Valid(), "duplicate iceberg schema alias")
-	delete(ops.Namespaces, "lakeorders")
-	ops.Namespaces["LEGACY_LAKE"] = []string{"operations"}
-	require.ErrorContains(t, conf.Valid(), "duplicate iceberg schema alias")
-	delete(ops.Namespaces, "LEGACY_LAKE")
-
-	ops.TokenFile = "/run/secrets/ops-catalog"
-	conf.Iceberg.Catalogs["ops"] = ops
-	require.ErrorContains(t, conf.Valid(), "token-file requires HTTPS")
-	ops.TokenFile, ops.DataRoot = "", ""
-	conf.Iceberg.Catalogs["ops"] = ops
-	require.ErrorContains(t, conf.Valid(), "iceberg scans require data-root")
+	require.Equal(t, 4, conf.Iceberg.IcebergReadConcurrency())
+	tokenFile, err := conf.Iceberg.ManagedCatalogTokenFile("sales", "https://catalog.example.com/api/")
+	require.NoError(t, err)
+	require.Equal(t, "/run/secrets/sales-catalog", tokenFile)
 }
 
 func TestStatsLoadLimit(t *testing.T) {

@@ -878,50 +878,7 @@ func icebergGrantLevel(ctx context.Context, sctx sessionctx.Context, level *ast.
 	if strings.HasPrefix(level.DBName, privilege.IcebergCatalogGrantDBPrefix) || strings.HasPrefix(level.TableName, privilege.IcebergTableGrantPrefix) {
 		return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(level.DBName, level.TableName)
 	}
-	db := level.DBName
-	if db == "" {
-		db = sctx.GetSessionVars().CurrentDB
-	}
-	is := sctx.GetDomainInfoSchema().(infoschema.InfoSchema)
-	dbName := model.NewCIStr(db)
-	cfg, mapped := icebergcatalog.Mapping(is, dbName)
-	var key string
-	if !mapped {
-		tbl, err := is.TableByName(ctx, dbName, model.NewCIStr(level.TableName))
-		if err != nil || tbl.Meta().Iceberg == nil {
-			return nil, nil
-		}
-		db = getTargetSchemaName(sctx, db, is)
-		key = icebergcatalog.RegisteredPrivilegeKey(tbl.Meta().ID)
-	} else {
-		db = cfg.Schema
-	}
-	if withGrant || len(privs) != 1 || privs[0].Priv != mysql.SelectPriv || len(privs[0].Cols) != 0 {
-		return nil, errors.New("Iceberg table grants support table-level SELECT only")
-	}
-	vars := sctx.GetSessionVars()
-	if pm := privilege.GetPrivilegeManager(sctx); pm != nil &&
-		(!pm.RequestVerification(vars.ActiveRoles, db, "", "", mysql.GrantPriv) ||
-			!pm.RequestIcebergSelect(vars.ActiveRoles, db, level.TableName, "")) {
-		user, host := auth.GetUserAndHostName(vars.User)
-		return nil, exeerrors.ErrDBaccessDenied.GenWithStackByArgs(user, host, db)
-	}
-	if mapped {
-		ctx, catalog, closeCatalog, err := icebergcatalog.Open(ctx, cfg)
-		if err != nil {
-			return nil, err
-		}
-		defer closeCatalog()
-		tbl, err := catalog.Resolve(ctx, model.NewCIStr(level.TableName))
-		if err != nil {
-			return nil, err
-		}
-		key = catalog.PrivilegeKey(tbl)
-	}
-	resolved := *level
-	resolved.DBName = db
-	resolved.TableName = key
-	return &resolved, nil
+	return nil, nil
 }
 
 func qualifiedIcebergGrant(ctx context.Context, sctx sessionctx.Context, level *ast.GrantLevel, privs []*ast.PrivElem, withGrant bool) (*ast.GrantLevel, error) {
@@ -933,7 +890,7 @@ func qualifiedIcebergGrant(ctx context.Context, sctx sessionctx.Context, level *
 	if err != nil {
 		return nil, err
 	}
-	db := icebergcatalog.GrantDB(cfg)
+	db := cfg.PrivilegeDB
 	vars := sctx.GetSessionVars()
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil &&
 		(!pm.RequestVerification(vars.ActiveRoles, db, "", "", mysql.GrantPriv) ||

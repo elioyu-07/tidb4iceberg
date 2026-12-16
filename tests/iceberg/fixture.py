@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import argparse
+import csv
 import json
 import os
 import sqlite3
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col
@@ -24,6 +26,7 @@ from pyspark.sql.functions import col
 args = argparse.ArgumentParser(description="Write Spark Iceberg tables and expected SQL rows for TiDB")
 args.add_argument("run_dir", type=Path)
 args.add_argument("--jars-dir", type=Path, required=True)
+args.add_argument("--stage-smoke-s3", action="store_true", help="also write the S3 copy plan for the live smoke test")
 opts = args.parse_args()
 root = opts.run_dir.resolve()
 root.mkdir(parents=True, exist_ok=True)
@@ -31,6 +34,9 @@ if (root / "catalog.db").exists():
     raise SystemExit(f"Choose a fresh run directory: {root}")
 
 os.environ["SPARK_LOCAL_IP"] = "127.0.0.1"
+warehouse_uri = (root / "warehouse").as_uri()
+if opts.stage_smoke_s3:
+    warehouse_uri = warehouse_uri.replace("file:///", "file:/", 1)
 spark = (
     SparkSession.builder.master("local[2]").appName("TiDB Iceberg SQL parity")
     .config("spark.jars", ",".join(str(p) for p in sorted(opts.jars_dir.resolve().glob("*.jar"))))
@@ -41,7 +47,7 @@ spark = (
     .config("spark.sql.catalog.fixture", "org.apache.iceberg.spark.SparkCatalog")
     .config("spark.sql.catalog.fixture.catalog-impl", "org.apache.iceberg.jdbc.JdbcCatalog")
     .config("spark.sql.catalog.fixture.uri", f"jdbc:sqlite:{root / 'catalog.db'}")
-    .config("spark.sql.catalog.fixture.warehouse", (root / "warehouse").as_uri())
+    .config("spark.sql.catalog.fixture.warehouse", warehouse_uri)
     .config("spark.sql.catalog.fixture.jdbc.schema-version", "V1")
     .config("spark.sql.catalog.fixture.cache-enabled", "false")
     .getOrCreate()
@@ -288,6 +294,40 @@ def create():
         assert case["live_files"], case["name"]
 
     (root / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
+    if opts.stage_smoke_s3:
+        stage_smoke(cases)
+
+
+def stage_smoke(cases):
+    names = {"v1_current", "v2_pinned_before_delete", "v2_position_delete", "v2_equality_delete"}
+    selected = [case for case in cases if case["name"] in names]
+    target_root = "s3://tilake-smoke/warehouse"
+    metadata = {}
+    mapping = []
+    for table in sorted({case["table"] for case in selected}):
+        source = Path(unquote(urlsplit(metadata_location(table)).path))
+        current = json.loads(source.read_text())
+        target = f"{target_root}/{table}"
+        stage = (root / "smoke-stage" / table).as_uri().replace("file:///", "file:/", 1)
+        rewritten = spark.sql(
+            "CALL fixture.system.rewrite_table_path("
+            f"table => 'checks.{table}', source_prefix => '{current['location']}', "
+            f"target_prefix => '{target}', staging_location => '{stage}')"
+        ).first()
+        copy_plan = Path(unquote(urlsplit(rewritten.file_list_location).path))
+        files = [copy_plan] if copy_plan.is_file() else sorted(copy_plan.glob("*.csv"))
+        for file in files:
+            with file.open() as stream:
+                mapping.extend(csv.reader(stream))
+        destinations = {destination for _, destination in mapping}
+        for case in selected:
+            if case["table"] == table:
+                basename = Path(urlsplit(case["metadata_location"]).path).name
+                location = f"{target}/metadata/{basename}"
+                if location not in destinations:
+                    raise RuntimeError(f"missing rewritten metadata for {case['name']}")
+                metadata[case["name"]] = location
+    (root / "smoke-s3.json").write_text(json.dumps(dict(root=target_root, mapping=mapping, metadata=metadata)))
 
 
 def write_raw_types(name, version, append):
@@ -295,7 +335,7 @@ def write_raw_types(name, version, append):
     iceberg = j.org.apache.iceberg
     props = j.java.util.HashMap()
     props.put("uri", f"jdbc:sqlite:{root / 'catalog.db'}")
-    props.put("warehouse", (root / "warehouse").as_uri())
+    props.put("warehouse", warehouse_uri)
     props.put("jdbc.schema-version", "V1")
     catalog = iceberg.jdbc.JdbcCatalog()
     catalog.setConf(spark.sparkContext._jsc.hadoopConfiguration())

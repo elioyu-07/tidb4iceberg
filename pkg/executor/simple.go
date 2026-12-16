@@ -38,7 +38,6 @@ import (
 	executor_metrics "github.com/pingcap/tidb/pkg/executor/metrics"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/extension"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -590,21 +589,15 @@ func (e *SimpleExec) dbAccessDenied(dbname string) error {
 
 func (e *SimpleExec) executeUse(s *ast.UseStmt) error {
 	dbname := model.NewCIStr(s.DBName)
-	cfg, external := icebergcatalog.Mapping(e.is, dbname)
 
 	checker := privilege.GetPrivilegeManager(e.Ctx())
 	if checker != nil && e.Ctx().GetSessionVars().User != nil {
-		if !icebergcatalog.DBIsVisible(checker, e.Ctx().GetSessionVars().ActiveRoles, cfg, dbname.String()) {
+		if !checker.DBIsVisible(e.Ctx().GetSessionVars().ActiveRoles, dbname.String()) {
 			return e.dbAccessDenied(dbname.O)
 		}
 	}
 
 	dbinfo, exists := e.is.SchemaByName(dbname)
-	if external {
-		dbname = model.NewCIStr(cfg.Schema)
-		dbinfo = &metamodel.DBInfo{Charset: mysql.DefaultCharset, Collate: mysql.DefaultCollationName}
-		exists = true
-	}
 	if !exists {
 		return infoschema.ErrDatabaseNotExists.GenWithStackByArgs(dbname)
 	}

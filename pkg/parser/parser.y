@@ -53,16 +53,16 @@ import (
 %token	<ident>
 
 	/*yy:token "%c"     */
-	identifier           "identifier"
-	asof                 "AS OF"
-	forVersion           "FOR VERSION"
-	showSnapshots        "SHOW SNAPSHOTS"
-	showIcebergFiles     "SHOW ICEBERG FILES"
+	identifier            "identifier"
+	asof                  "AS OF"
+	forVersion            "FOR VERSION"
+	showSnapshots         "SHOW SNAPSHOTS"
+	showIcebergFiles      "SHOW ICEBERG FILES"
 	showIcebergPartitions "SHOW ICEBERG PARTITIONS"
-	toTimestamp          "TO TIMESTAMP"
-	toTSO                "TO TSO"
-	memberof             "MEMBER OF"
-	optionallyEnclosedBy "OPTIONALLY ENCLOSED BY"
+	toTimestamp           "TO TIMESTAMP"
+	toTSO                 "TO TSO"
+	memberof              "MEMBER OF"
+	optionallyEnclosedBy  "OPTIONALLY ENCLOSED BY"
 
 	/*yy:token "_%c"    */
 	underscoreCS "UNDERSCORE_CHARSET"
@@ -990,7 +990,6 @@ import (
 	CancelDistributionJobStmt  "CANCEL DISTRIBUTION JOB statement"
 	CommitStmt                 "COMMIT statement"
 	CreateTableStmt            "CREATE TABLE statement"
-	CreateExternalTableStmt    "CREATE EXTERNAL TABLE statement"
 	IcebergCatalogStmt         "Iceberg Catalog DDL statement"
 	CreateViewStmt             "CREATE VIEW  statement"
 	CreateUserStmt             "CREATE User statement"
@@ -4582,24 +4581,6 @@ CreateTableStmt:
 		$$ = tmp
 	}
 
-CreateExternalTableStmt:
-	"CREATE" "EXTERNAL" "TABLE" IfNotExists TableName TableElementListOpt
-	{
-		stmt := $6.(*ast.CreateTableStmt)
-		stmt.Table = $5.(*ast.TableName)
-		stmt.IfNotExists = $4.(bool)
-		stmt.External = true
-		$$ = stmt
-	}
-|	"CREATE" "EXTERNAL" "TABLE" IfNotExists TableName "USING" Identifier Identifier '(' IcebergTableOptions ')'
-	{
-		if !strings.EqualFold($7, "ICEBERG") || !strings.EqualFold($8, "OPTIONS") {
-			yylex.AppendError(yylex.Errorf("expected USING ICEBERG OPTIONS"))
-			return 1
-		}
-		$$ = &ast.CreateTableStmt{Table: $5.(*ast.TableName), IfNotExists: $4.(bool), External: true, IcebergOptions: $10.([]ast.IcebergTableOption)}
-	}
-
 IcebergCatalogStmt:
 	"CREATE" "CATALOG" Identifier "USING" Identifier Identifier '(' IcebergTableOptions ')'
 	{
@@ -4616,14 +4597,6 @@ IcebergCatalogStmt:
 			return 1
 		}
 		$$ = &ast.IcebergCatalogStmt{Action: ast.AlterIcebergCatalog, Name: model.NewCIStr($3), Options: $7.([]ast.IcebergTableOption)}
-	}
-|	"ALTER" "CATALOG" Identifier "ADD" "MAPPING" Identifier "TO" "NAMESPACE" '(' StringList ')'
-	{
-		$$ = &ast.IcebergCatalogStmt{Action: ast.AddIcebergMapping, Name: model.NewCIStr($3), Alias: model.NewCIStr($6), Namespace: $10.([]string)}
-	}
-|	"ALTER" "CATALOG" Identifier "DROP" "MAPPING" Identifier
-	{
-		$$ = &ast.IcebergCatalogStmt{Action: ast.DropIcebergMapping, Name: model.NewCIStr($3), Alias: model.NewCIStr($6)}
 	}
 |	"DROP" "CATALOG" Identifier
 	{
@@ -12474,7 +12447,6 @@ Statement:
 |	CreateDatabaseStmt
 |	CreateIndexStmt
 |	CreateTableStmt
-|	CreateExternalTableStmt
 |	IcebergCatalogStmt
 |	CreateViewStmt
 |	CreateUserStmt

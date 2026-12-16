@@ -39,7 +39,6 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/executor/internal/pdhelper"
 	"github.com/pingcap/tidb/pkg/expression"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/keyspace"
@@ -687,15 +686,8 @@ func (e *memtableRetriever) setDataFromOneTable(
 
 	createOptions := ""
 
-	if checker != nil {
-		roles := sctx.GetSessionVars().ActiveRoles
-		if table.Iceberg != nil {
-			if !checker.RequestIcebergSelect(roles, schema.O, table.Name.O, icebergcatalog.RegisteredPrivilegeKey(table.ID)) {
-				return rows, nil
-			}
-		} else if !checker.RequestVerification(roles, schema.L, table.Name.L, "", mysql.AllPrivMask) {
-			return rows, nil
-		}
+	if checker != nil && !checker.RequestVerification(sctx.GetSessionVars().ActiveRoles, schema.L, table.Name.L, "", mysql.AllPrivMask) {
+		return rows, nil
 	}
 	pkType := "NONCLUSTERED"
 	if !table.IsView() {

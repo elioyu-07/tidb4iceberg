@@ -36,67 +36,12 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	metamodel "github.com/pingcap/tidb/pkg/meta/model"
-	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/privilege"
 )
 
-// ErrReadOnly is returned for statements that cannot operate on a mapped schema.
+// ErrReadOnly is returned for statements that cannot operate on a read-only lake table.
 var ErrReadOnly = errors.New("the Iceberg schema is read-only")
-
-// Mapping resolves a SQL-managed or configured namespace for the schema snapshot.
-func Mapping(is infoschema.InfoSchema, name model.CIStr) (config.IcebergCatalog, bool) {
-	if is.SchemaExists(name) {
-		return config.IcebergCatalog{}, false
-	}
-	for _, catalog := range is.IcebergCatalogs() {
-		for _, mapping := range catalog.Mappings {
-			if mapping.Schema.L == name.L {
-				return managedConfig(catalog, &mapping), true
-			}
-		}
-	}
-	cfg, mapped := config.GetGlobalConfig().Iceberg.LookupSchema(name.L)
-	return cfg, mapped
-}
-
-// SchemaAliases lists configured and SQL-managed external database names.
-func SchemaAliases(is infoschema.InfoSchema) []string {
-	aliases := config.GetGlobalConfig().Iceberg.SchemaAliases()
-	seen := make(map[string]struct{}, len(aliases))
-	for _, alias := range aliases {
-		seen[strings.ToLower(alias)] = struct{}{}
-	}
-	for _, catalog := range is.IcebergCatalogs() {
-		for _, mapping := range catalog.Mappings {
-			if _, exists := seen[mapping.Schema.L]; !exists {
-				aliases = append(aliases, mapping.Schema.O)
-			}
-		}
-	}
-	return aliases
-}
-
-// DBIsVisible uses a SQL mapping's identity for table grants on its database.
-func DBIsVisible(checker privilege.Manager, roles []*auth.RoleIdentity, cfg config.IcebergCatalog, db string) bool {
-	if cfg.MappingID != 0 {
-		return checker.IcebergDBIsVisible(roles, db, cfg.MappingID)
-	}
-	return checker.DBIsVisible(roles, db)
-}
-
-func managedConfig(catalog *metamodel.IcebergCatalogInfo, mapping *metamodel.IcebergNamespace) config.IcebergCatalog {
-	cfg := config.IcebergCatalog{
-		Schema: catalog.Name.O, CatalogName: catalog.Name.O, URI: catalog.URI, Warehouse: catalog.Warehouse,
-		DataRoot: catalog.DataRoot, AuthProfile: catalog.AuthProfile,
-	}
-	if mapping != nil {
-		cfg.Schema = mapping.Schema.O
-		cfg.Namespace = mapping.Namespace
-		cfg.MappingID = mapping.ID
-	}
-	return cfg
-}
 
 // Qualified resolves a SQL Catalog name and its exact remote namespace.
 func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (config.IcebergCatalog, error) {
@@ -104,52 +49,37 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 		if info.Name.L != name.L {
 			continue
 		}
-		cfg := managedConfig(info, nil)
-		cfg.CatalogSourceID = info.SourceIdentity()
+		cfg := config.IcebergCatalog{
+			CatalogName: info.Name.O, URI: info.URI, Warehouse: info.Warehouse,
+			DataRoot: info.DataRoot, AuthProfile: info.AuthProfile,
+		}
 		if namespace != "" {
 			if !config.ValidIcebergIdentifier(namespace) {
 				return config.IcebergCatalog{}, errors.New("invalid Iceberg namespace")
 			}
-			cfg.Schema = namespace
 			cfg.Namespace = []string{namespace}
 			cfg.PrivilegeDB = privilege.IcebergCatalogGrantDBPrefix +
-				identityDigest([]string{strconv.FormatInt(cfg.CatalogSourceID, 10), namespace}, 32)
+				identityDigest([]string{strconv.FormatInt(info.SourceIdentity(), 10), namespace}, 32)
 		}
 		return cfg, nil
 	}
 	return config.IcebergCatalog{}, fmt.Errorf("Iceberg Catalog %q does not exist", name.O)
 }
 
-// GrantDB returns the database scope used by privilege checks.
-func GrantDB(cfg config.IcebergCatalog) string {
-	if cfg.PrivilegeDB != "" {
-		return cfg.PrivilegeDB
-	}
-	return cfg.Schema
-}
-
-// ValidateManagedCatalog checks a candidate connection and the mapped namespaces
-// before publishing its SQL DDL revision.
+// ValidateManagedCatalog checks the connection before publishing SQL DDL.
 func ValidateManagedCatalog(ctx context.Context, info *metamodel.IcebergCatalogInfo) error {
-	cfg := managedConfig(info, nil)
+	cfg := config.IcebergCatalog{
+		CatalogName: info.Name.O, URI: info.URI, Warehouse: info.Warehouse,
+		DataRoot: info.DataRoot, AuthProfile: info.AuthProfile,
+	}
 	if err := cfg.ValidateManagedCatalog(); err != nil {
 		return err
 	}
-	for i := range info.Mappings {
-		if err := managedConfig(info, &info.Mappings[i]).ValidateManagedCatalog(); err != nil {
-			return err
-		}
-	}
-	ctx, catalog, closeCatalog, err := Open(ctx, cfg)
+	_, _, closeCatalog, err := Open(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	defer closeCatalog()
-	for _, mapping := range info.Mappings {
-		if _, err := catalog.rest.LoadNamespaceProperties(ctx, mapping.Namespace); err != nil {
-			return catalogError(ctx, "check namespace")
-		}
-	}
+	closeCatalog()
 	return nil
 }
 
@@ -167,34 +97,28 @@ func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Cat
 		if err != nil {
 			return ctx, nil, nil, err
 		}
-		cfg.TokenFile = file
-	}
-	if cfg.CatalogName == "" {
-		token = os.Getenv("TIDB_ICEBERG_CATALOG_TOKEN")
-	} else if cfg.TokenFile != "" {
-		var err error
-		token, err = readCatalogTokenFile(cfg.TokenFile, "Iceberg named Catalog")
+		token, err = readCatalogTokenFile(file)
 		if err != nil {
 			return ctx, nil, nil, err
 		}
 	}
-	return openCatalog(ctx, cfg, false, token)
+	return openCatalog(ctx, cfg, token)
 }
 
-func readCatalogTokenFile(file, scope string) (string, error) {
+func readCatalogTokenFile(file string) (string, error) {
 	// Read the file for each Catalog connection so atomic replacement rotates the token.
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return "", fmt.Errorf("%s token file could not be read", scope)
+		return "", errors.New("Iceberg Catalog token file could not be read")
 	}
 	token := strings.TrimSpace(string(data))
 	if token == "" {
-		return "", fmt.Errorf("%s token file is empty", scope)
+		return "", errors.New("Iceberg Catalog token file is empty")
 	}
 	return token, nil
 }
 
-func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool, token string) (context.Context, *Catalog, func(), error) {
+func openCatalog(ctx context.Context, cfg config.IcebergCatalog, token string) (context.Context, *Catalog, func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	origin, err := url.Parse(cfg.URI)
 	if err != nil {
@@ -206,14 +130,11 @@ func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool, to
 		basePath: strings.TrimSuffix(origin.EscapedPath(), "/") + "/v1/",
 		token:    token,
 	}
-	if create {
-		transport.createPath = "/namespaces/" + strings.Join(cfg.Namespace, "\x1f") + "/tables"
-	}
 	if origin.Scheme != "https" && transport.token != "" {
 		cancel()
 		return ctx, nil, nil, errors.New("Iceberg REST Catalog bearer authentication requires HTTPS")
 	}
-	remote, err := rest.NewCatalog(ctx, cfg.Schema, cfg.URI, rest.WithWarehouseLocation(cfg.Warehouse), rest.WithCustomTransport(transport))
+	remote, err := rest.NewCatalog(ctx, cfg.CatalogName, cfg.URI, rest.WithWarehouseLocation(cfg.Warehouse), rest.WithCustomTransport(transport))
 	if err != nil {
 		safeErr := catalogError(ctx, "connect")
 		cancel()
@@ -226,10 +147,9 @@ func openCatalog(ctx context.Context, cfg config.IcebergCatalog, create bool, to
 }
 
 type catalogTransport struct {
-	origin     *url.URL
-	basePath   string
-	createPath string
-	token      string
+	origin   *url.URL
+	basePath string
+	token    string
 }
 
 func (t catalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -237,9 +157,7 @@ func (t catalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req.URL.User != nil || !strings.HasPrefix(req.URL.EscapedPath(), t.basePath) {
 		return nil, errors.New("Iceberg REST Catalog request leaves the configured origin")
 	}
-	create := req.Method == http.MethodPost && t.createPath != "" && req.URL.RawQuery == "" &&
-		strings.HasSuffix(req.URL.Path, t.createPath)
-	if req.Method != http.MethodGet && !create {
+	if req.Method != http.MethodGet {
 		return nil, errors.New("Iceberg REST Catalog method or path is forbidden")
 	}
 	req = req.Clone(req.Context())
@@ -288,7 +206,7 @@ func (c *Catalog) Names(ctx context.Context) ([]model.CIStr, error) {
 			return nil, catalogError(ctx, "list tables")
 		}
 		if len(ident) != len(c.cfg.Namespace)+1 || !slices.Equal(ident[:len(ident)-1], c.cfg.Namespace) {
-			return nil, errors.New("Iceberg REST Catalog returned a table outside the mapped namespace")
+			return nil, errors.New("Iceberg REST Catalog returned a table outside the requested namespace")
 		}
 		name := model.NewCIStr(ident[len(ident)-1])
 		if !config.ValidIcebergIdentifier(name.O) {
@@ -317,7 +235,7 @@ func (c *Catalog) Resolve(ctx context.Context, name model.CIStr) (*table.Table, 
 			return c.Load(ctx, candidate)
 		}
 	}
-	return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(c.cfg.Schema, name.O)
+	return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(strings.Join(c.cfg.Namespace, "."), name.O)
 }
 
 // Load reads metadata for an exact name returned by Names.
@@ -325,7 +243,7 @@ func (c *Catalog) Load(ctx context.Context, name model.CIStr) (*table.Table, err
 	ident := append(slices.Clone(c.cfg.Namespace), name.O)
 	tbl, err := c.rest.LoadTable(ctx, ident)
 	if errors.Is(err, catalog.ErrNoSuchTable) {
-		return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(c.cfg.Schema, name.O)
+		return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(strings.Join(c.cfg.Namespace, "."), name.O)
 	}
 	if err != nil {
 		return nil, catalogError(ctx, "load table")
@@ -333,30 +251,19 @@ func (c *Catalog) Load(ctx context.Context, name model.CIStr) (*table.Table, err
 	if tbl.Metadata().TableUUID() == uuid.Nil {
 		return nil, errors.New("Iceberg table metadata has no UUID")
 	}
-	if c.cfg.CatalogName != "" {
-		root, err := c.cfg.DataRootURL()
-		if err != nil {
-			return nil, err
-		}
-		if _, err := locationInDataRoot(root, tbl.MetadataLocation()); err != nil {
-			return nil, err
-		}
+	root, err := c.cfg.DataRootURL()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := locationInDataRoot(root, tbl.MetadataLocation()); err != nil {
+		return nil, err
 	}
 	return tbl, nil
 }
 
 // PrivilegeKey binds a table grant to the configured catalog and Iceberg UUID.
 func (c *Catalog) PrivilegeKey(tbl *table.Table) string {
-	if c.cfg.PrivilegeDB != "" {
-		identity := []string{c.cfg.PrivilegeDB, tbl.Metadata().TableUUID().String()}
-		return privilege.IcebergTableGrantPrefix + identityDigest(identity, 32)
-	}
-	identity := append([]string{c.cfg.URI, c.cfg.Warehouse}, c.cfg.Namespace...)
-	identity = append(identity, tbl.Metadata().TableUUID().String())
-	if c.cfg.MappingID != 0 {
-		// Leave room for the binding prefix in mysql.tables_priv.Table_name.
-		return privilege.IcebergMappingGrantPrefix(c.cfg.MappingID) + identityDigest(identity, 20)
-	}
+	identity := []string{c.cfg.PrivilegeDB, tbl.Metadata().TableUUID().String()}
 	return privilege.IcebergTableGrantPrefix + identityDigest(identity, 32)
 }
 

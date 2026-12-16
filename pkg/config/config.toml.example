@@ -476,45 +476,13 @@ max_connections = 0
 # Run ddl worker on this tidb-server.
 tidb_enable_ddl = true
 
-# Register a table from an existing SQL-managed Catalog with
-# CREATE EXTERNAL TABLE ... USING ICEBERG OPTIONS
-# (catalog_name = '...', namespace = '...', table_name = '...').
+# Connect a read-only REST Catalog with CREATE CATALOG and query
+# catalog.namespace.table. Catalog definitions are shared across TiDB nodes.
 #
 # [iceberg]
 # Maximum file readers per scan. The default is 2. Supported values are 1–8.
 # read-concurrency = 2
 #
-# The optional mapping below exposes one Iceberg REST Catalog namespace as a TiDB schema.
-# Set these values on all TiDB instances that serve the same cluster.
-# For bearer authentication, set TIDB_ICEBERG_CATALOG_TOKEN in the server
-# environment and use an HTTPS URI. The URI is the base URL before /v1.
-# Use a catalog credential scoped to this namespace. Enable CREATE EXTERNAL
-# TABLE only if the Catalog may create v2 tables beneath data-root.
-# schema = "lake"
-# uri = "https://catalog.example.com"
-# namespace = ["analytics"]
-# warehouse = ""
-# data-root = "s3://example-warehouse/analytics"
-# allow-create-table = false
-
-# Configure a named read-only REST Catalog once and share its connection among
-# namespaces. Each key in namespaces becomes a TiDB schema. Tables are
-# discovered from the Catalog at query time.
-#
-# [iceberg.catalogs.reporting]
-# uri = "https://catalog.example.com"
-# warehouse = ""
-# data-root = "s3://example-warehouse/reporting"
-# token-file = "/run/secrets/reporting-catalog-token"
-#
-# [iceberg.catalogs.reporting.namespaces]
-# lake_sales = ["sales"]
-# lake_finance = ["org", "finance"]
-#
-# Set the same Catalog and namespace mappings on all TiDB instances that serve
-# the cluster. For bearer authentication, use HTTPS and replace the token file
-# atomically to rotate it. Table access uses GRANT SELECT ON lake_sales.orders.
-
 # REST authentication for a SQL-managed Catalog using AUTH_PROFILE = 'reporting'.
 # [iceberg.auth-profiles.reporting]
 # uri = "https://catalog.example.com"

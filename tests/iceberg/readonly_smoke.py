@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise one authenticated Iceberg table on a temporary TiDB/TiKV cluster."""
+"""Exercise two authenticated Iceberg Catalogs on a temporary TiDB/TiKV cluster."""
 
 import argparse
 import contextlib
 from datetime import datetime, timezone
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import queue
+import secrets
 import socket
 import ssl
 import subprocess
@@ -65,9 +67,10 @@ def wait_for(probe, processes):
     raise RuntimeError("timed out waiting for the local cluster")
 
 
-def load_catalog_response(case):
-    location = case["metadata_location"]
-    metadata = json.loads(Path(unquote(urlsplit(location).path)).read_text())
+def load_catalog_response(store, location, case):
+    uri = urlsplit(location)
+    with closing(store.get_object(Bucket=uri.netloc, Key=uri.path.lstrip("/"))["Body"]) as body:
+        metadata = json.load(body)
     if metadata["current-snapshot-id"] != case["snapshot"]:
         raise ValueError(f"metadata snapshot does not match fixture case {case['name']}")
     return {"metadata-location": location, "metadata": metadata}
@@ -123,7 +126,7 @@ def snapshot_rows(metadata):
     return rows
 
 
-def exercise_mysql(stack, command, logs, cases, responses, publish):
+def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -140,30 +143,45 @@ def exercise_mysql(stack, command, logs, cases, responses, publish):
     reader.start()
     stack.callback(reader.join)
     stack.callback(stop, client)
+    check_results(client, output, "CREATE CATALOG reporting USING ICEBERG OPTIONS "
+                  f"(URI='{uri}', DATA_ROOT='{root}', AUTH_PROFILE='reporting')", [])
+    check_results(client, output, "CREATE CATALOG secondary USING ICEBERG OPTIONS "
+                  f"(URI='{secondary_uri}', DATA_ROOT='{root}', AUTH_PROFILE='secondary')", [])
     check_results(client, output, "CREATE TABLE test.native_orders (id BIGINT PRIMARY KEY)", [])
     check_results(client, output, "INSERT INTO test.native_orders VALUES (2), (3), (99)", [])
-    check_results(client, output, "SHOW DATABASES LIKE 'lake_%'", ["lake_checks", "lake_exports"])
-    check_results(client, output, "SHOW TABLES FROM lake_checks", ["v1", "v2_pos"])
-    check_results(client, output, "SHOW TABLES FROM lake_exports", ["v2_eq"])
+    check_results(client, output, "SHOW DATABASES IN reporting", ["checks", "exports"])
+    check_results(client, output, "SHOW TABLES FROM reporting.checks", ["v1", "v2_pos"])
+    check_results(client, output, "SHOW TABLES FROM reporting.exports", ["v2_eq"])
     check_results(
         client, output,
-        "SELECT a.id FROM lake_checks.v1 a JOIN lake_checks.v2_pos b ON a.id = b.id "
+        "SELECT a.id FROM reporting.checks.v1 a JOIN reporting.checks.v2_pos b ON a.id = b.id "
         "JOIN test.native_orders n ON a.id = n.id ORDER BY a.id",
         ["2", "3"],
     )
-    check_results(client, output, "SELECT id FROM lake_exports.v2_eq ORDER BY id", ["11", "13"])
+    check_results(client, output, "SELECT id FROM reporting.exports.v2_eq ORDER BY id", ["11", "13"])
+    check_results(
+        client, output,
+        "SELECT a.id, a.category, b.category, n.id FROM reporting.checks.v2_pos a "
+        "JOIN secondary.checks.v2_pos b ON a.id=b.id "
+        "JOIN test.native_orders n ON a.id=n.id ORDER BY a.id",
+        ["2\tred\tNULL\t2", "3\tblue\tblue\t3"],
+    )
     check_results(client, output, "CREATE USER 'catalog_reader'@'%'", [])
-    check_results(client, output, "GRANT SELECT ON lake_checks.v2_pos TO 'catalog_reader'@'%'", [])
+    check_results(client, output, "GRANT SELECT ON reporting.checks.v2_pos TO 'catalog_reader'@'%'", [])
     reader_command = command + ["--user=catalog_reader"]
     reader = subprocess.run(
-        reader_command + ["-e", "SHOW TABLES FROM lake_checks; SELECT COUNT(*) FROM lake_checks.v2_pos"],
+        reader_command + ["-e", "SHOW TABLES FROM reporting.checks; SELECT COUNT(*) FROM reporting.checks.v2_pos"],
         check=True, capture_output=True, text=True, timeout=30,
     )
     if reader.stdout.splitlines() != ["v2_pos", "4"]:
         raise RuntimeError(f"unexpected Catalog visibility or rows for the reader: {reader.stdout!r}")
-    check_results(client, output, "REVOKE SELECT ON lake_checks.v2_pos FROM 'catalog_reader'@'%'", [])
+    other = subprocess.run(reader_command + ["-e", "SELECT COUNT(*) FROM secondary.checks.v2_pos"],
+                           capture_output=True, text=True, timeout=30)
+    if other.returncode == 0 or "1142" not in other.stderr:
+        raise RuntimeError("a grant must not allow access to the same name in a second Catalog")
+    check_results(client, output, "REVOKE SELECT ON reporting.checks.v2_pos FROM 'catalog_reader'@'%'", [])
     denied = subprocess.run(
-        reader_command + ["-e", "SELECT COUNT(*) FROM lake_checks.v2_pos"],
+        reader_command + ["-e", "SELECT COUNT(*) FROM reporting.checks.v2_pos"],
         capture_output=True, text=True, timeout=30,
     )
     if denied.returncode == 0 or "1142" not in denied.stderr:
@@ -171,18 +189,18 @@ def exercise_mysql(stack, command, logs, cases, responses, publish):
 
     check_results(
         client, output,
-        "SELECT id, category FROM lake_checks.v2_pos ORDER BY id",
+        "SELECT id, category FROM reporting.checks.v2_pos ORDER BY id",
         ["\t".join(row) for row in cases[0]["rows"]],
     )
     check_results(
         client, output,
-        "SELECT o.id FROM lake_checks.v2_pos o JOIN test.native_orders n ON o.id = n.id ORDER BY o.id",
+        "SELECT o.id FROM reporting.checks.v2_pos o JOIN test.native_orders n ON o.id = n.id ORDER BY o.id",
         ["2", "3"],
     )
-    check_results(client, output, "SELECT COUNT(*) FROM lake_checks.v2_pos WHERE category = 'blue'", ["2"])
+    check_results(client, output, "SELECT COUNT(*) FROM reporting.checks.v2_pos WHERE category = 'blue'", ["2"])
     check_results(
         client, output,
-        "PREPARE orders FROM 'SELECT id FROM lake_checks.v2_pos WHERE id >= ? ORDER BY id'",
+        "PREPARE orders FROM 'SELECT id FROM reporting.checks.v2_pos WHERE id >= ? ORDER BY id'",
         [],
     )
     check_results(client, output, "SET @min_id = 2", [])
@@ -190,14 +208,15 @@ def exercise_mysql(stack, command, logs, cases, responses, publish):
         client, output, "EXECUTE orders USING @min_id",
         [row[0] for row in cases[0]["rows"] if int(row[0]) >= 2],
     )
-    show = "SHOW SNAPSHOTS FROM lake_checks.v2_pos"
+    show = "SHOW SNAPSHOTS FROM reporting.checks.v2_pos"
     check_results(client, output, show, snapshot_rows(responses[0]["metadata"]))
     publish()
     check_results(client, output, show, snapshot_rows(responses[1]["metadata"]))
-    check_results(client, output, "SELECT id FROM lake_checks.v2_pos ORDER BY id", ["1", "3", "4"])
+    check_results(client, output, "SELECT id FROM reporting.checks.v2_pos ORDER BY id", ["1", "3", "4"])
+    check_results(client, output, "SELECT id FROM secondary.checks.v2_pos ORDER BY id", ["1", "2", "3"])
     for case in cases:
         historical = (
-            "SELECT id, category FROM lake_checks.v2_pos "
+            "SELECT id, category FROM reporting.checks.v2_pos "
             f'FOR VERSION AS OF {case["snapshot"]} ORDER BY id'
         )
         check_results(client, output, historical, ["\t".join(row) for row in case["rows"]])
@@ -212,17 +231,20 @@ def exercise_mysql(stack, command, logs, cases, responses, publish):
 def run(args, output_dir):
     cases_by_name = {case["name"]: case for case in json.loads((args.fixture_dir / "cases.json").read_text())}
     cases = [cases_by_name[name] for name in ("v2_pinned_before_delete", "v2_position_delete")]
-    responses = [load_catalog_response(case) for case in cases]
-    v1_response = load_catalog_response(cases_by_name["v1_current"])
-    equality_response = load_catalog_response(cases_by_name["v2_equality_delete"])
-    warehouse = (args.fixture_dir / "warehouse").as_uri()
+    import boto3
+    from botocore.config import Config
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    staged = json.loads((args.fixture_dir / "smoke-s3.json").read_text())
+    warehouse = staged["root"]
+    responses = {}
     token_file = output_dir / "catalog-token"
-    catalog_state = ("iceberg-smoke-first-token", responses[0])
+    catalog_state = ("iceberg-smoke-first-token", "v2_pinned_before_delete")
     replace_token(token_file, catalog_state[0])
 
     def publish():
         nonlocal catalog_state
-        catalog_state = ("iceberg-smoke-rotated-token", responses[1])
+        catalog_state = ("iceberg-smoke-rotated-token", "v2_position_delete")
         replace_token(token_file, catalog_state[0])
 
     class CatalogHandler(BaseHTTPRequestHandler):
@@ -234,16 +256,18 @@ def run(args, output_dir):
             route = urlsplit(self.path).path
             if route == "/catalog/v1/config":
                 body = {"defaults": {}, "overrides": {}}
+            elif route == "/catalog/v1/namespaces":
+                body = {"namespaces": [["checks"], ["exports"]]}
             elif route == "/catalog/v1/namespaces/checks/tables":
                 body = {"identifiers": [{"namespace": ["checks"], "name": name} for name in ("v1", "v2_pos")]}
             elif route == "/catalog/v1/namespaces/exports/tables":
                 body = {"identifiers": [{"namespace": ["exports"], "name": "v2_eq"}]}
             elif route == "/catalog/v1/namespaces/checks/tables/v2_pos":
-                body = response
+                body = responses["v1_current" if self.server.secondary else response]
             elif route == "/catalog/v1/namespaces/checks/tables/v1":
-                body = v1_response
+                body = responses["v1_current"]
             elif route == "/catalog/v1/namespaces/exports/tables/v2_eq":
-                body = equality_response
+                body = responses["v2_equality_delete"]
             else:
                 self.send_error(404)
                 return
@@ -265,37 +289,72 @@ def run(args, output_dir):
         check=True, capture_output=True,
     )
     with contextlib.ExitStack() as stack:
-        catalog = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), CatalogHandler))
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
-        catalog.socket = tls.wrap_socket(catalog.socket, server_side=True)
-        threading.Thread(target=catalog.serve_forever, daemon=True).start()
-        stack.callback(catalog.shutdown)
-        catalog_url = f"https://127.0.0.1:{catalog.server_port}/catalog"
+
+        def start_catalog(secondary):
+            catalog = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), CatalogHandler))
+            catalog.secondary = secondary
+            catalog.socket = tls.wrap_socket(catalog.socket, server_side=True)
+            threading.Thread(target=catalog.serve_forever, daemon=True).start()
+            stack.callback(catalog.shutdown)
+            return f"https://127.0.0.1:{catalog.server_port}/catalog"
+
+        catalog_url = start_catalog(False)
+        secondary_url = start_catalog(True)
         (output_dir / "tidb.toml").write_text(
             "enable-telemetry = false\n"
-            "[iceberg.catalogs.reporting]\n"
+            "[iceberg.auth-profiles.reporting]\n"
             f"uri = {json.dumps(catalog_url)}\n"
-            f"data-root = {json.dumps(warehouse)}\n"
             f"token-file = {json.dumps(str(token_file))}\n"
-            "[iceberg.catalogs.reporting.namespaces]\n"
-            'lake_checks = ["checks"]\n'
-            'lake_exports = ["exports"]\n'
+            "[iceberg.auth-profiles.secondary]\n"
+            f"uri = {json.dumps(secondary_url)}\n"
+            f"token-file = {json.dumps(str(token_file))}\n"
         )
         (output_dir / "pd.toml").write_text("[replication]\nmax-replicas = 1\n")
         (output_dir / "tikv.toml").write_text('[storage.block-cache]\ncapacity = "256MB"\n')
-        pd_port, peer_port, kv_port, kv_status, sql_port, sql_status = free_ports(6)
+        pd_port, peer_port, kv_port, kv_status, sql_port, sql_status, s3_port, console_port = free_ports(8)
         pd_addr, peer_addr = f"127.0.0.1:{pd_port}", f"127.0.0.1:{peer_port}"
         pd_url, peer_url = f"http://{pd_addr}", f"http://{peer_addr}"
 
         def start(name, *options, env=None):
             log = stack.enter_context((output_dir / f"{name}.log").open("wb"))
+            binary = args.rustfs if name == "rustfs" else args.bin_dir / name
             process = stack.enter_context(subprocess.Popen(
-                [str(args.bin_dir / name), *options], cwd=output_dir,
+                [str(binary), *options], cwd=output_dir,
                 stdout=log, stderr=subprocess.STDOUT, env=env,
             ))
             stack.callback(stop, process)
             return process
+
+        access = "fixture" + secrets.token_hex(8)
+        secret = secrets.token_hex(24)
+        endpoint = f"http://127.0.0.1:{s3_port}"
+        (output_dir / "rustfs").mkdir()
+        rustfs = start("rustfs", "server", "--address", f"127.0.0.1:{s3_port}",
+                       "--console-address", f"127.0.0.1:{console_port}", "rustfs",
+                       env=dict(os.environ, RUSTFS_ACCESS_KEY=access, RUSTFS_SECRET_KEY=secret))
+        store = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
+                             aws_access_key_id=access, aws_secret_access_key=secret,
+                             config=Config(connect_timeout=1, read_timeout=2,
+                                           s3={"addressing_style": "path"}))
+
+        def s3_ready():
+            try:
+                store.list_buckets()
+                return True
+            except (BotoCoreError, ClientError):
+                return False
+
+        wait_for(s3_ready, [rustfs])
+        bucket = urlsplit(warehouse).netloc
+        store.create_bucket(Bucket=bucket)
+        for source, destination in staged["mapping"]:
+            target = urlsplit(destination)
+            assert target.scheme == "s3" and target.netloc == bucket
+            store.upload_file(unquote(urlsplit(source).path), bucket, target.path.lstrip("/"))
+        for name, location in staged["metadata"].items():
+            responses[name] = load_catalog_response(store, location, cases_by_name[name])
 
         pd = start("pd-server", "--name=smoke", "--data-dir=pd", f"--client-urls={pd_url}",
                    f"--advertise-client-urls={pd_url}", f"--peer-urls={peer_url}",
@@ -314,7 +373,9 @@ def run(args, output_dir):
         tidb = start("tidb-server", "-store=tikv", f"-path={pd_addr}", "-host=127.0.0.1",
                      "-advertise-address=127.0.0.1", "-status-host=127.0.0.1", f"-P={sql_port}",
                      f"-status={sql_status}", "-config=tidb.toml", "-L=warn",
-                     env=dict(os.environ, SSL_CERT_FILE=str(cert)))
+                     env=dict(os.environ, SSL_CERT_FILE=str(cert), AWS_REGION="us-east-1",
+                              AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret,
+                              AWS_ENDPOINT_URL_S3=endpoint, AWS_EC2_METADATA_DISABLED="true"))
         mysql = [args.mysql, "--no-defaults", "--protocol=TCP", "-h", "127.0.0.1",
                  "-P", str(sql_port), "-u", "root", "-N", "-B"]
 
@@ -324,7 +385,7 @@ def run(args, output_dir):
         wait_for(mysql_ready, [pd, kv, tidb])
         logs = stack.enter_context((output_dir / "mysql.log").open("wb"))
         exercise_mysql(
-            stack, mysql, logs, cases, responses, publish,
+            stack, mysql, logs, cases, [responses[case["name"]] for case in cases], publish, catalog_url, secondary_url, warehouse,
         )
 
 
@@ -332,6 +393,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--bin-dir", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--rustfs", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--mysql", default="mysql", help="MySQL-compatible command-line client")
     args = parser.parse_args()
     output_dir = Path(tempfile.mkdtemp(prefix="tidb-iceberg-smoke-"))
