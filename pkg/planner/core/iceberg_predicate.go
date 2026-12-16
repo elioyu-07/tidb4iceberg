@@ -384,6 +384,9 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 			source = "files"
 		}
 		info += fmt.Sprintf(", estimate:%s, est_data_rows:%d", source, estimate.Rows)
+		if estimate.Fallback != "" {
+			info += ", estimate fallback:" + estimate.Fallback
+		}
 		if estimate.Files >= 0 {
 			info += fmt.Sprintf(", est_files:%d", estimate.Files)
 		}

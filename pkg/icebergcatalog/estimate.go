@@ -43,6 +43,7 @@ type ScanEstimate struct {
 	Rows, Bytes, Files int64
 	Tasks, ScanBytes   int64
 	FromFiles          bool
+	Fallback           string
 	// PartitionNDV is the distinct non-null identity-partition value count by Iceberg field ID.
 	PartitionNDV map[int64]int64
 	// MaxIdentityPartitionBytes is the largest candidate byte total for one key.
@@ -57,6 +58,8 @@ type ScanEstimate struct {
 
 // Estimate uses the selected snapshot summary, refining it with bounded manifest
 // planning for eligible filters or integer identity partition columns in joins.
+// A selective filter can prune manifests before any file entries are read, even
+// when the full snapshot exceeds the file count budget.
 // It never reads Parquet files or blocks query execution on a failed estimate.
 func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpression, joinColumns map[int64]struct{}) *ScanEstimate {
 	snapshot := s.Snapshot()
@@ -74,16 +77,20 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 		Tasks: -1, ScanBytes: props.GetInt64("total-files-size", -1),
 	}
 	deleteFiles := props.GetInt64("total-delete-files", 0)
-	if summary.Files >= 0 && deleteFiles >= 0 && summary.Files <= maxEstimateFiles-deleteFiles {
+	withinFileBudget := summary.Files >= 0 && deleteFiles >= 0 && summary.Files <= maxEstimateFiles-deleteFiles
+	hasFilter := filter != nil && !filter.Equals(iceberg.AlwaysTrue{})
+	if hasFilter || (withinFileBudget && (filter != nil || len(joinColumns) != 0)) {
 		var partitionFields map[int64]map[int32]int
 		if len(joinColumns) != 0 {
 			partitionFields = s.integerIdentityPartitions(joinColumns)
 		}
-		if filter != nil || len(joinColumns) != 0 {
-			if selected := s.estimateFiles(ctx, filter, partitionFields, joinColumns); selected != nil && selected.Rows >= 0 {
-				return selected
-			}
+		selected, fallback := s.estimateFiles(ctx, filter, partitionFields, joinColumns)
+		if selected != nil {
+			return selected
 		}
+		summary.Fallback = fallback
+	} else if len(joinColumns) != 0 {
+		summary.Fallback = "snapshot file budget"
 	}
 	if summary.Rows < 0 {
 		return nil
@@ -91,12 +98,12 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 	return summary
 }
 
-func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanExpression, partitionFields map[int64]map[int32]int, joinColumns map[int64]struct{}) *ScanEstimate {
+func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanExpression, partitionFields map[int64]map[int32]int, joinColumns map[int64]struct{}) (*ScanEstimate, string) {
 	ctx, cancel := context.WithTimeout(ctx, estimateTimeout)
 	defer cancel()
 	fsys, closer, err := openDataRoot(ctx, s.Config)
 	if err != nil {
-		return nil
+		return nil, "metadata unavailable"
 	}
 	defer closer.Close()
 	remaining := &atomic.Int64{}
@@ -105,10 +112,21 @@ func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanEx
 	scan := s.pinnedTable(fsys).Scan(table.WithRowFilter(filter), table.WithSnapshotID(s.snapshotID), table.WithMaxConcurrency(1))
 	defer scan.Close()
 	tasks, err := scan.PlanFiles(ctx)
-	if err != nil || ctx.Err() != nil {
-		return nil
+	switch {
+	case ctx.Err() != nil:
+		return nil, "planning deadline"
+	case errors.Is(err, errEstimateBudget):
+		return nil, "metadata budget"
+	case err != nil:
+		return nil, "metadata unavailable"
 	}
 	estimate := summarizeIcebergTasks(tasks)
+	if estimate.Files > maxEstimateFiles {
+		return nil, "candidate file budget"
+	}
+	if estimate.Rows < 0 {
+		return nil, "invalid file row counts"
+	}
 	if len(partitionFields) != 0 {
 		estimate.PartitionNDV, estimate.MaxIdentityPartitionBytes, estimate.MaxIdentityPartitionFiles = countIdentityPartitionValues(tasks, partitionFields)
 	}
@@ -143,9 +161,9 @@ func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanEx
 		estimate.IntegerNDVUpper = estimateIntegerNDV(tasks, s.stableIntegerFields(joinColumns), estimate.Rows)
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, "planning deadline"
 	}
-	return estimate
+	return estimate, ""
 }
 
 func (s *ScanSource) stableIntegerFields(columns map[int64]struct{}) map[int64]iceberg.Type {
