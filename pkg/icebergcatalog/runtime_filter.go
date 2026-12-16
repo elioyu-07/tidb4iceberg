@@ -318,6 +318,67 @@ func projectRuntimeSpec(field iceberg.PartitionField, candidates []iceberg.Type,
 	return f, false
 }
 
+// pruneIntegerMetricTasks tests the exact keys against a file's inclusive
+// min/max. A missing, malformed, or differently typed bound is not a proof.
+// Preserve the original tasks and all their delete associations.
+func pruneIntegerMetricTasks(ctx context.Context, tasks []table.FileScanTask, fieldID int, typ iceberg.Type, keys []iceberg.Literal, stats *ScanStats) []table.FileScanTask {
+	if len(tasks) == 0 || len(keys) == 0 {
+		return tasks
+	}
+	values := make([]int64, 0, len(keys))
+	for _, key := range keys {
+		if !key.Type().Equals(typ) {
+			return tasks
+		}
+		switch v := key.Any().(type) {
+		case int32:
+			values = append(values, int64(v))
+		case int64:
+			values = append(values, v)
+		default:
+			return tasks
+		}
+	}
+	slices.Sort(values)
+	retained := make([]table.FileScanTask, 0, len(tasks))
+	decisions := make(map[string]bool, len(tasks))
+	comparable := false
+	for i, task := range tasks {
+		if i%256 == 0 && ctx.Err() != nil {
+			return tasks
+		}
+		id := task.File.FilePath()
+		keep, known := decisions[id]
+		if !known {
+			keep = true
+			f := task.File
+			low, lowOK := estimateIntegerBound(typ, f.LowerBoundValues()[fieldID])
+			high, highOK := estimateIntegerBound(typ, f.UpperBoundValues()[fieldID])
+			if lowOK && highOK && low <= high {
+				comparable = true
+				pos, _ := slices.BinarySearch(values, low)
+				keep = pos < len(values) && values[pos] <= high
+			}
+			decisions[id] = keep
+		}
+		if keep {
+			retained = append(retained, task)
+		}
+	}
+	if stats != nil {
+		stats.RuntimeFileMetrics = true
+		switch {
+		case !comparable:
+			stats.RuntimeFallback = "no comparable file metrics"
+		case len(retained) == len(tasks):
+			stats.RuntimeFallback = "high candidate coverage"
+		default:
+			stats.RuntimeDroppedTasks = len(tasks) - len(retained)
+		}
+	}
+	return retained
+}
+
 type runtimePartitionMatch struct {
 	specID int32
 	value  runtimePartitionValue

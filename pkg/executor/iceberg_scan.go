@@ -361,7 +361,7 @@ func (e *icebergScanExec) Close() error {
 		coll.RegisterStats(e.ID(), &icebergRuntimeStats{
 			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
-			runtimePlanning: e.stats.RuntimePlanning, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
+			runtimePlanning: e.stats.RuntimePlanning, runtimeFileMetrics: e.stats.RuntimeFileMetrics, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
 			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes, plannedScanBytes: e.stats.PlannedScanBytes, layers: e.stats.Layers(), plannedUniqueDataFiles: e.stats.PlannedUniqueDataFiles,
 			readConcurrency: e.stats.ReadConcurrency, metadataCount: e.metadataCount != nil,
 		})
@@ -504,6 +504,7 @@ type icebergRuntimeStats struct {
 	files, opens, bytesRead, peakArrow       int64
 	runtimeStatus, runtimeFallback           string
 	runtimePlanning                          bool
+	runtimeFileMetrics                       bool
 	runtimeKeys, partitions, droppedTasks    int
 	dataFiles, dataBytes                     int64
 	buildWait                                time.Duration
@@ -524,6 +525,8 @@ func (s *icebergRuntimeStats) String() string {
 			s.runtimeStatus, s.runtimeKeys, s.partitions, s.droppedTasks, execdetails.FormatDuration(s.buildWait))
 		if s.runtimePlanning {
 			info += ", runtime_stage: manifest planning"
+		} else if s.runtimeFileMetrics {
+			info += ", runtime_stage: file metrics"
 		}
 		if s.runtimeFallback != "" {
 			info += ", fallback: " + s.runtimeFallback
@@ -563,6 +566,7 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.partitions += n.partitions
 	s.droppedTasks += n.droppedTasks
 	s.runtimePlanning = s.runtimePlanning || n.runtimePlanning
+	s.runtimeFileMetrics = s.runtimeFileMetrics || n.runtimeFileMetrics
 	if n.runtimeStatus != "" {
 		s.runtimeStatus, s.runtimeFallback = n.runtimeStatus, n.runtimeFallback
 	}

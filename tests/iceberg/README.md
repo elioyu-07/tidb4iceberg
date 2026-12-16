@@ -285,3 +285,8 @@ stable Iceberg field types with no initial defaults in retained schemas.
 `SET tidb_iceberg_integer_pushdown=OFF` isolates this new static path for
 controlled testing; existing partition/date predicates and runtime pruning
 remain available. TiDB still evaluates the original SQL predicates.
+
+A local inner hash JOIN can also use a complete signed integer build-key set
+against min/max for a **non-partitioned** Iceberg field. An unknown, invalid
+or incomparable file metric cannot remove data. Older schemas with a
+missing field or different physical type use the normal SQL path.

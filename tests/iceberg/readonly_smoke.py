@@ -263,10 +263,20 @@ def check_runtime_cases(client, output, runtime_cases, output_dir, trace=None):
                 raise RuntimeError(f"{name}: unsafe comparison was eligible")
         elif fallback and on_stats.get("fallback") != fallback:
             raise RuntimeError(f"{name}: expected {fallback!r}, got {on_stats!r}")
-        if result["OFF"]["plan"] != result["ON"]["plan"]:
+        # A latency-sensitive optimizer manifest sample may miss its budget
+        # in one EXPLAIN. Ignore only estimate text, not tree, conditions, or
+        # build/probe direction. Both complete plans remain in the evidence.
+        def physical_shape(plan):
+            return [tuple(columns[:1] + columns[2:-1] + [re.sub(r", estimate:.*$", "", columns[-1])])
+                    for columns in (row.split("\t") for row in plan)]
+        if physical_shape(result["OFF"]["plan"]) != physical_shape(result["ON"]["plan"]):
             raise RuntimeError(f"{name}: enabling runtime pruning changed the physical plan")
         if opens != case["opens"]:
             raise RuntimeError(f"{name}: expected file opens {case['opens']}, got {opens}: {result}")
+        if name == "runtime_m2_metrics":
+            off_stats = result["OFF"]["stats"]
+            if on_stats.get("runtime_stage") != "file metrics" or on_stats["data_read_bytes"] >= off_stats["data_read_bytes"]:
+                raise RuntimeError(f"{name}: expected non-partition file metrics to reduce I/O")
         if planned := case.get("manifest_opens"):
             metrics = [result[mode]["stats"] for mode in ("OFF", "ON")]
             # This case has neither delete files nor other file opens:

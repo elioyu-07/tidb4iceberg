@@ -260,7 +260,11 @@ func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string,
 			stats.RuntimePartitions = s.countIdentityRuntimePartitions(p.tasks, runtimeFilter.FieldID)
 		}
 	} else if runtimeFilter != nil {
-		p.tasks = s.pruneRuntimeTasks(ctx, p.tasks, runtimeFilter, stats)
+		if typ := s.MetricsIntegerField(runtimeFilter.FieldID); typ != nil {
+			p.tasks = pruneIntegerMetricTasks(ctx, p.tasks, runtimeFilter.FieldID, typ, runtimeFilter.Keys, stats)
+		} else {
+			p.tasks = s.pruneRuntimeTasks(ctx, p.tasks, runtimeFilter, stats)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		_ = p.scan.Close()
@@ -557,6 +561,7 @@ type ScanStats struct {
 	PlanTime               time.Duration
 	ReadConcurrency        int
 	RuntimePlanning        bool
+	RuntimeFileMetrics     bool
 	RuntimePartitions      int
 	RuntimeFallback        string
 	RuntimeDroppedTasks    int

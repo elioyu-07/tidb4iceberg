@@ -407,6 +407,9 @@ def create():
            where="k >= 41 AND k < 43")
     record("m2_static_in", "m2_metrics", ["COUNT(*)", "SUM(LENGTH(payload))"], [[1000,64000]],
            where="k IN (42,-9223372036854775808)")
+    spark.sql("CREATE TABLE fixture.checks.m2_no_metrics (id BIGINT, k BIGINT) USING iceberg "
+              "TBLPROPERTIES ('write.metadata.metrics.default'='none')")
+    spark.sql("INSERT INTO fixture.checks.m2_no_metrics VALUES (1,42),(2,NULL),(3,199)")
 
     pinned = next(c for c in cases if c["name"] == "v2_pinned_before_delete")
     tag_rows = spark.sql("SELECT id, category FROM fixture.checks.v2_pos VERSION AS OF 'nov_close'")
@@ -429,7 +432,7 @@ def create():
         ]
         assert case["live_files"], case["name"]
 
-    def runtime(name, table, key, sql_type, values_sql, opens, *, zone="+00:00", baseline=None, session_values_sql=None, fallback=None):
+    def runtime(name, table, key, sql_type, values_sql, opens, *, zone="+00:00", baseline=None, session_values_sql=None, fallback=None, compact_rows=False):
         snapshot = latest(table) if baseline is None else baseline["snapshot"]
         # A real Spark JOIN gives the reference multiset, including duplicate build keys.
         spark.conf.set("spark.sql.session.timeZone", zone)
@@ -442,8 +445,8 @@ def create():
             spark.conf.set("spark.sql.session.timeZone", "UTC")
         cases.append(dict(name=name, table=table, snapshot=snapshot,
                           metadata_location=baseline["metadata_location"] if baseline else metadata_location(table),
-                          columns=["id"], predicate=None, where="", planned_files=None,
-                          time_zone=zone, rows=select(table, ["id"], snapshot, None, "+00:00", "")))
+                          columns=["COUNT(*)"] if compact_rows else ["id"], predicate=None, where="", planned_files=None,
+                          time_zone=zone, rows=select(table, ["COUNT(*)"] if compact_rows else ["id"], snapshot, None, "+00:00", "")))
         runtime_cases.append(dict(name=name, key=key, sql_type=sql_type, zone=zone, snapshot=snapshot,
                                   values_sql=session_values_sql or values_sql, opens=opens,
                                   rows=sorted(str(row.id) for row in rows), spark_values_sql=values_sql, fallback=fallback, reference="Spark"))
@@ -454,6 +457,12 @@ def create():
     for key in range(12):
         spark.sql(f"INSERT INTO fixture.checks.runtime_manifests VALUES ({key},{key})")
     assert spark.sql("SELECT COUNT(*) FROM fixture.checks.runtime_manifests.manifests").first()[0] == 12
+    runtime("runtime_m2_metrics", "m2_metrics", "k", "BIGINT", "(42L,1),(199L,2)", [3,2],
+            session_values_sql="(42,1),(199,2)", compact_rows=True)
+    runtime("runtime_m2_no_metrics", "m2_no_metrics", "k", "BIGINT", "(42L,1)", None,
+            session_values_sql="(42,1)", fallback="no comparable file metrics")
+    files = spark.sql("SELECT COUNT(*) FROM fixture.checks.m2_no_metrics.data_files").first()[0]
+    runtime_cases[-1]["opens"] = [files,files]
     runtime("runtime_manifests", "runtime_manifests", "k", "INT", "(1,1),(10,1),(2,2)", [12,2])
     runtime_cases[-1]["manifest_opens"] = [12,2]
 

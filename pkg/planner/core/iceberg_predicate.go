@@ -372,7 +372,11 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 		info += ", file filter:" + f.String()
 	}
 	if filter := scan.IcebergJoinFilter; filter != nil {
-		info += ", runtime partition filter for " + filter.Column.Name.O + " from HashJoin(Build)"
+		stage := "partition"
+		if scan.IcebergScan.RuntimePartitionType(int(filter.Column.ID)) == nil {
+			stage = "file metrics"
+		}
+		info += ", runtime " + stage + " filter for " + filter.Column.Name.O + " from HashJoin(Build)"
 	}
 	if estimate := scan.IcebergEstimate; estimate != nil {
 		source := "snapshot"
@@ -557,6 +561,9 @@ func (p *PhysicalHashJoin) icebergJoinRuntimeTarget() (base.PhysicalPlan, *expre
 			continue
 		}
 		typ := scan.IcebergScan.RuntimePartitionType(int(col.ID))
+		if typ == nil {
+			typ = scan.IcebergScan.MetricsIntegerField(int(col.ID))
+		}
 		if typ != nil && icebergJoinKeyCompatible(cond, typ, left[i].RetType, right[i].RetType, &col.FieldType) {
 			return build, left[i], scan, col, typ, i
 		}
