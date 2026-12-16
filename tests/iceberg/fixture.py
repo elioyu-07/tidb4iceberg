@@ -15,6 +15,7 @@
 import argparse
 import csv
 from datetime import datetime, timezone
+from itertools import islice
 import json
 import os
 import sqlite3
@@ -512,6 +513,13 @@ def create():
     runtime("runtime_large_buckets_dense", "runtime_bloom_probe", "k", "INT",
             ",".join(f"({k},1)" for k in range(4097)), [8,8], compact_rows=True,
             fallback="high candidate coverage")
+    evolved_transform = spark._jvm.org.apache.iceberg.transforms.Transforms.bucket(16)
+    evolved_bound = evolved_transform.bind(spark._jvm.org.apache.iceberg.types.Types.IntegerType.get())
+    matched_bucket = evolved_bound.apply(8)
+    evolved_keys = list(islice((k for k in range(100000) if evolved_bound.apply(k) == matched_bucket), 4097))
+    assert len(evolved_keys) == 4097 and 8 in evolved_keys and 3 not in evolved_keys and 5 not in evolved_keys
+    runtime("runtime_large_buckets_evolved", "bucket_parts", "customer_id", "INT",
+            ",".join(f"({k},1)" for k in evolved_keys), [4,2], compact_rows=True)
     # Exact projection oracle: filter the native Build by the same bucket's
     # fixture keys before TOGGLE testing, while retaining all JOIN matches.
     bucket_matches = [k for k in beyond_budget if k < 240]
