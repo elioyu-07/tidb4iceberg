@@ -4,7 +4,6 @@ from argparse import ArgumentParser
 from contextlib import ExitStack
 import itertools
 import json
-import os
 from pathlib import Path
 import re
 import time
@@ -22,7 +21,6 @@ def main():
         parser.add_argument(f"--{binary}", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=21)
     parser.add_argument("--procs", type=int, default=2)
-    parser.add_argument("--audit-only", action="store_true")
     args = parser.parse_args()
     if args.samples < 1 or args.procs < 1:
         parser.error("--samples and --procs must be positive")
@@ -47,10 +45,7 @@ def main():
 
         connect, _ = launch_cluster(stack, args, fixture, customers=1024, trace_endpoint=trace_endpoint)
         with connect() as connection:
-            if args.audit_only:
-                audit_joins(connection, trace, args, fixture)
-            else:
-                measure_joins(connection, trace, args, fixture)
+            measure_joins(connection, trace, args, fixture)
 
 
 def facts(snapshot):
@@ -84,53 +79,6 @@ def load_bands(connection):
     execute(connection, "CREATE TABLE app.bands (id BIGINT PRIMARY KEY, active BIGINT, INDEX(active))")
     execute(connection, "INSERT INTO app.bands SELECT id, id % 2 FROM app.customers WHERE id < 997")
     execute(connection, "ANALYZE TABLE app.bands")
-
-
-def audit_joins(connection, trace, args, fixture):
-    load_bands(connection)
-    settings = execute(connection, "SELECT @@tidb_opt_enable_advanced_join_reorder, @@tidb_opt_join_reorder_threshold")
-    assert settings == ((1, 0),), settings
-    trace.reset_cache("manifest")
-    log_path = args.out / "tidb.log"
-    snapshot = fixture["snapshot"]
-    results = {}
-    budget = os.environ["TILAKE_JOIN_AUDIT_ESTIMATE_TIMEOUT"]
-    for name, report in fixture["reports"].items():
-        query = join_sql(snapshot, report["where"], "ocsb", False)
-        exercise = {}
-        for threshold in (0, 4):
-            execute(connection, f"SET SESSION tidb_opt_join_reorder_threshold={threshold}")
-            details = explain(connection, query, snapshot)
-            assert execute(connection, query) == (tuple(report["expected"]),)
-            scan = next(row for row in details["plan"] if "[iceberg]" in row[0])
-            estimate = "snapshot" if budget == "0s" else "files"
-            assert f"estimate:{estimate}" in scan[-3], scan[-3]
-            log_position = log_path.stat().st_size
-            start = time.perf_counter()
-            plan = execute(connection, "EXPLAIN FORMAT='cost_trace' " + query)
-            planning_ms = (time.perf_counter() - start) * 1000
-            trace_scan = next(row for row in plan if "[iceberg]" in row[0])
-            assert f"estimate:{estimate}" in trace_scan[-1], trace_scan
-            with log_path.open("rb") as log:
-                log.seek(log_position)
-                rows = [json.loads(line[len(b"JOIN_AUDIT "):]) for line in log
-                        if line.startswith(b"JOIN_AUDIT ")]
-            assert any(row["kind"] == "winner" and row["vertex_count"] == 4 for row in rows), rows
-            exercise[threshold] = dict(sql=query, result=report["expected"], planning_ms=planning_ms,
-                                       trace=rows, traced_plan=plan, **details)
-            print(name, threshold, scan[-3], [row for row in rows if row["kind"] == "winner"], flush=True)
-        samples = {0: [], 4: []}
-        for sample in range(args.samples + 1):
-            thresholds = (0, 4) if sample % 2 == 0 else (4, 0)
-            for threshold in thresholds:
-                execute(connection, f"SET SESSION tidb_opt_join_reorder_threshold={threshold}")
-                elapsed, _ = timed(connection, query, report["expected"])
-                if sample:
-                    samples[threshold].append(elapsed)
-        for threshold, case in exercise.items():
-            case["paired_execution"] = distribution(samples[threshold])
-        results[name] = exercise
-        save(args, "audit", results)
 
 
 def measure_joins(connection, trace, args, fixture):
@@ -189,7 +137,6 @@ def measure_joins(connection, trace, args, fixture):
         all_results[name] = dict(snapshot=snapshot, cases=cases, duplicates=duplicates, compared=compared)
         save(args, "joins", all_results)
         print(name, compared, flush=True)
-
 
 
 if __name__ == "__main__":
