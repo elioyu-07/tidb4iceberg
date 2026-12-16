@@ -515,7 +515,7 @@ func (s *icebergRuntimeStats) String() string {
 	info := fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d, plan_time: %s, planned_data_bytes: %d, readers: %d",
 		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow, execdetails.FormatDuration(s.planTime), s.plannedDataBytes, s.readConcurrency)
 	info += fmt.Sprintf(", planned_unique_data_files: %d, planned_scan_bytes: %d", s.plannedUniqueDataFiles, s.plannedScanBytes)
-	info += fmt.Sprintf(", manifest_list_opens: %d, manifest_opens: %d, manifest_bytes: %d, footer_reads: %d, footer_bytes: %d, footer_time: %s", s.layers.ManifestListOpens, s.layers.ManifestOpens, s.layers.ManifestBytes, s.layers.FooterReads, s.layers.FooterBytes, execdetails.FormatDuration(s.layers.FooterTime))
+	info += fmt.Sprintf(", manifest_list_opens: %d, manifest_opens: %d, manifest_bytes: %d, footer_reads: %d, footer_bytes: %d, footer_time: %s, footer_cache_hits: %d", s.layers.ManifestListOpens, s.layers.ManifestOpens, s.layers.ManifestBytes, s.layers.FooterReads, s.layers.FooterBytes, execdetails.FormatDuration(s.layers.FooterTime), s.layers.FooterCacheHits)
 	info += fmt.Sprintf(", footer_profiled_files: %d, row_groups_total: %d, row_groups_touched: %d", s.layers.FooterProfiledFiles, s.layers.RowGroupsTotal, s.layers.RowGroupsTouched)
 	if s.metadataCount {
 		info += ", metadata_count: true"
@@ -554,6 +554,7 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.layers.FooterReads += n.layers.FooterReads
 	s.layers.FooterBytes += n.layers.FooterBytes
 	s.layers.FooterTime += n.layers.FooterTime
+	s.layers.FooterCacheHits += n.layers.FooterCacheHits
 	s.layers.FooterProfiledFiles += n.layers.FooterProfiledFiles
 	s.layers.RowGroupsTotal += n.layers.RowGroupsTotal
 	s.layers.RowGroupsTouched += n.layers.RowGroupsTouched

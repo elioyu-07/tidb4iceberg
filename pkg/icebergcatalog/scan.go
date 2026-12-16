@@ -43,6 +43,7 @@ import (
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	"github.com/apache/iceberg-go/table"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/pingcap/tidb/pkg/config"
@@ -213,6 +214,9 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFil
 		return nil, err
 	}
 	fsys.stats = stats
+	if config.GetGlobalConfig().Iceberg.FooterCache {
+		fsys.cacheScope = identityDigest([]string{s.PrivilegeKey, s.Config.PrivilegeDB, s.Config.CatalogName, s.Config.URI, s.Config.DataRoot}, 32)
+	}
 	if snap := s.Snapshot(); snap != nil {
 		fsys.manifestList = snap.ManifestList
 	}
@@ -469,6 +473,9 @@ type rootedIcebergIO struct {
 	dataPaths         map[string]int64
 	manifestList      string
 	readPhase         atomic.Bool
+	cacheScope        string
+	readFooterObject  func(string, string, int64, int64) ([]byte, error)
+	endpointScope     string
 	openedData        sync.Map
 }
 
@@ -491,12 +498,38 @@ func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIceber
 	if err != nil {
 		return nil, nil, scanError(ctx, "configure S3 for", err)
 	}
-	bucket, err := s3blob.OpenBucketV2(ctx, s3.NewFromConfig(awsCfg), root.Host, nil)
+	client := s3.NewFromConfig(awsCfg)
+	bucket, err := s3blob.OpenBucketV2(ctx, client, root.Host, nil)
 	if err != nil {
 		return nil, nil, scanError(ctx, "open S3 for", err)
 	}
 	blob := blobfs.New(ctx, bucket, blobfs.DefaultObjectLocationExtractor(root.Host, "s3"))
-	return &rootedIcebergIO{root: root, open: blob.Open, s3Context: ctx}, bucket, nil
+	fsys := &rootedIcebergIO{root: root, open: blob.Open, s3Context: ctx}
+	if config.GetGlobalConfig().Iceberg.FooterCache {
+		fsys.endpointScope = identityDigest([]string{awsCfg.Region, aws.ToString(client.Options().BaseEndpoint)}, 32)
+		fsys.readFooterObject = func(location, etag string, offset, length int64) ([]byte, error) {
+			_, key, ok := strings.Cut(location, root.Scheme+"://"+root.Host+"/")
+			if !ok {
+				return nil, errIcebergPath
+			}
+			v, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(root.Host), Key: aws.String(key), IfMatch: aws.String(etag),
+				Range: aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))})
+			if err != nil {
+				return nil, err
+			}
+			defer v.Body.Close()
+			if aws.ToString(v.ETag) != etag || aws.ToInt64(v.ContentLength) != length ||
+				!strings.HasPrefix(aws.ToString(v.ContentRange), fmt.Sprintf("bytes %d-%d/", offset, offset+length-1)) {
+				return nil, errors.New("Iceberg footer validator or range mismatch")
+			}
+			raw, err := io.ReadAll(io.LimitReader(v.Body, length+1))
+			if err != nil || int64(len(raw)) != length {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return raw, nil
+		}
+	}
+	return fsys, bucket, nil
 }
 
 func locationInDataRoot(root *url.URL, location string) (*url.URL, error) {
@@ -556,8 +589,19 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	isData := false
-	var size int64
+	size, isData := fsys.dataPaths[location]
+	var footerKey parquetFooterKey
+	if isData && fsys.cacheScope != "" && fsys.readFooterObject != nil {
+		// The blob driver escapes unusual keys before issuing S3 requests.
+		// Only use conditional range GET on paths with the same raw encoding.
+		if reader, ok := file.(interface{ As(any) bool }); ok && !strings.Contains(location, "../") && !strings.ContainsFunc(location, func(r rune) bool { return r < 32 }) {
+			var object s3.GetObjectOutput
+			if reader.As(&object) && object.ETag != nil && *object.ETag != "" && aws.ToInt64(object.ContentLength) == size {
+				footerKey = parquetFooterKey{scope: fsys.cacheScope, endpoint: fsys.endpointScope, location: location,
+					validator: *object.ETag, version: aws.ToString(object.VersionId), size: size}
+			}
+		}
+	}
 	meta := scanObjectOther
 	if fsys.stats != nil {
 		fsys.stats.opens.Add(1)
@@ -575,7 +619,7 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 			}
 			fsys.stats.metaOpens[meta].Add(1)
 		}
-		if size, isData = fsys.dataPaths[location]; isData {
+		if isData {
 			if _, seen := fsys.openedData.LoadOrStore(location, struct{}{}); !seen {
 				fsys.stats.dataOpened.Add(1)
 			}
@@ -584,7 +628,7 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 	if fsys.stats == nil && fsys.s3Context == nil {
 		return file, nil
 	}
-	return &icebergScanFile{File: file, stats: fsys.stats, s3Context: fsys.s3Context, isData: isData, size: size, objectKind: meta, path: location}, nil
+	return &icebergScanFile{File: file, stats: fsys.stats, s3Context: fsys.s3Context, isData: isData, size: size, objectKind: meta, path: location, footerKey: footerKey, readFooterObject: fsys.readFooterObject}, nil
 }
 
 func (*rootedIcebergIO) Remove(string) error { return errors.New("Iceberg data-root is read-only") }
@@ -617,6 +661,7 @@ type ScanStats struct {
 	footerReads      atomic.Int64
 	footerBytes      atomic.Int64
 	footerNanos      atomic.Int64
+	footerCacheHits  atomic.Int64
 	ProfileRowGroups bool     // diagnostic only; decode already-read footer bytes, never fetch twice
 	groupProfiles    sync.Map // path -> *groupReadProfile
 }
@@ -636,13 +681,14 @@ type ScanLayers struct {
 	ManifestListOpens, ManifestOpens, ManifestBytes       int64
 	FooterReads, FooterBytes                              int64
 	FooterTime                                            time.Duration
+	FooterCacheHits                                       int64
 }
 
 // Layers returns the planning and Parquet footer counters for this scan.
 func (s *ScanStats) Layers() ScanLayers {
 	out := ScanLayers{ManifestListOpens: s.metaOpens[scanObjectManifestList].Load(), ManifestOpens: s.metaOpens[scanObjectManifest].Load(),
 		ManifestBytes: s.metaBytes[scanObjectManifestList].Load() + s.metaBytes[scanObjectManifest].Load(), FooterReads: s.footerReads.Load(),
-		FooterBytes: s.footerBytes.Load(), FooterTime: time.Duration(s.footerNanos.Load())}
+		FooterBytes: s.footerBytes.Load(), FooterTime: time.Duration(s.footerNanos.Load()), FooterCacheHits: s.footerCacheHits.Load()}
 	s.groupProfiles.Range(func(_, value any) bool {
 		p := value.(*groupReadProfile)
 		out.FooterProfiledFiles++
@@ -734,14 +780,16 @@ func (s *ScanStats) ArrowBytes() int64 { return s.allocated.Load() }
 
 type icebergScanFile struct {
 	icebergio.File
-	stats       *ScanStats
-	s3Context   context.Context
-	isData      bool
-	size        int64
-	objectKind  scanObjectKind
-	path        string
-	plainFooter atomic.Bool
-	footerStart atomic.Int64
+	stats            *ScanStats
+	s3Context        context.Context
+	isData           bool
+	size             int64
+	objectKind       scanObjectKind
+	path             string
+	plainFooter      atomic.Bool
+	footerStart      atomic.Int64
+	footerKey        parquetFooterKey
+	readFooterObject func(string, string, int64, int64) ([]byte, error)
 }
 
 func (f *icebergScanFile) Read(p []byte) (int, error) {
@@ -771,17 +819,43 @@ func (f *icebergScanFile) ReadAt(p []byte, offset int64) (int, error) {
 	}
 	var start time.Time
 	lower := f.footerStart.Load()
-	if f.stats != nil && f.isData && (offset >= f.size-8 || lower > 0 && offset >= lower) {
+	if (f.stats != nil || f.footerKey.validator != "") && f.isData && (offset >= f.size-8 || lower > 0 && offset >= lower) {
 		start = time.Now()
 	}
-	n, err := f.File.ReadAt(p, offset)
+	var n int
+	var err error
+	if f.s3Context != nil && f.s3Context.Err() != nil {
+		return 0, f.s3Context.Err()
+	}
+	footerRange := f.footerKey.validator != "" && (offset == f.size-8 && len(p) == 8 || f.plainFooter.Load() && lower > 0 && offset == lower && int64(len(p)) == f.size-8-lower && len(p) <= maxFooterCacheEntry)
+	if footerRange {
+		key := f.footerKey
+		key.offset, key.length = offset, len(p)
+		raw, hit := parquetFooters.get(key)
+		if hit {
+			if f.stats != nil {
+				f.stats.footerCacheHits.Add(1)
+			}
+		} else {
+			raw, err = f.readFooterObject(key.location, key.validator, offset, int64(len(p)))
+			if err == nil && (offset != f.size-8 || len(raw) == 8 && bytes.Equal(raw[4:], []byte("PAR1"))) {
+				parquetFooters.put(key, raw)
+			}
+		}
+		if err == nil {
+			n = copy(p, raw)
+		}
+	} else {
+		n, err = f.File.ReadAt(p, offset)
+	}
+
 	if !start.IsZero() && n > 0 {
 		if offset == f.size-8 && n == 8 && (bytes.Equal(p[4:8], []byte("PAR1")) || bytes.Equal(p[4:8], []byte("PARE"))) {
 			f.plainFooter.Store(bytes.Equal(p[4:8], []byte("PAR1")))
 			lower = max(0, f.size-8-int64(binary.LittleEndian.Uint32(p[:4])))
 			f.footerStart.Store(lower)
 		}
-		if lower > 0 && offset >= lower {
+		if f.stats != nil && lower > 0 && offset >= lower {
 			f.stats.footerReads.Add(1)
 			f.stats.footerBytes.Add(int64(n))
 			f.stats.footerNanos.Add(time.Since(start).Nanoseconds())

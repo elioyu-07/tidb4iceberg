@@ -268,7 +268,7 @@ def runtime_scan_stats(plan):
     result = {}
     for name in ("files", "opens", "read_bytes", "data_files_opened", "data_read_bytes", "build_keys", "matched_partitions", "dropped_tasks",
                  "manifest_list_opens", "manifest_opens", "manifest_bytes", "footer_reads", "footer_bytes",
-                 "footer_profiled_files", "row_groups_total", "row_groups_touched"):
+                 "footer_profiled_files", "row_groups_total", "row_groups_touched", "footer_cache_hits"):
         value = re.search(rf"\b{name}: (\d+)", scan)
         if value:
             result[name] = int(value[1])
@@ -413,6 +413,37 @@ def profile_metadata(client, output, runtime_cases, output_dir, trace):
     print("Captured cold/warm manifest and footer profiles with isolated proxy controls",flush=True)
 
 
+def check_footer_cache(client, output, trace, output_dir):
+    if trace is None:
+        raise ValueError("footer cache test requires trace")
+    query = "SELECT SUM(id) FROM reporting.exports.runtime_manifests"
+    plans=[]
+    for i in range(2):
+        stamp=trace.mark()
+        plan=read_query_results(client, output, "EXPLAIN ANALYZE " + query)
+        plans.append(dict(stats=runtime_scan_stats(plan), requests=trace.since(stamp), plan=plan))
+    cold,warm=plans
+    if (cold["stats"].get("footer_cache_hits") != 0 or warm["stats"].get("footer_cache_hits",0) <= 0
+            or len(warm["requests"]) >= len(cold["requests"])):
+        raise RuntimeError(f"footer cache must avoid authenticated data-range requests on repeat: {plans}")
+    check_results(client, output, query, ["66"])
+    check_results(client, output, "CREATE USER 'footer_reader'@'%'", [])
+    check_results(client, output, "GRANT SELECT ON reporting.exports.runtime_manifests TO 'footer_reader'@'%'", [])
+    for phase in ("granted", "revoked"):
+        if phase == "revoked":
+            check_results(client, output, "REVOKE SELECT ON reporting.exports.runtime_manifests FROM 'footer_reader'@'%'", [])
+        stamp=trace.mark()
+        probe=subprocess.run(trace.mysql + ["-u", "footer_reader", "-e", query],
+                             capture_output=True,text=True,timeout=15)
+        if phase == "granted":
+            if probe.returncode != 0 or probe.stdout.strip() != "66":
+                raise RuntimeError("granted footer-reader query did not return expected rows")
+        elif probe.returncode == 0 or "1142" not in probe.stderr or trace.since(stamp):
+            raise RuntimeError("revoked footer-reader query reached storage or returned rows")
+    (output_dir/"footer-cache-live.json").write_text(json.dumps(plans,indent=2)+"\n")
+    print(f"TiDB footer cache: actual storage requests {len(cold['requests'])} -> {len(warm['requests'])}",flush=True)
+
+
 def check_optimizer_gate(client, output, runtime_cases, output_dir):
     if not runtime_cases:
         return
@@ -469,7 +500,7 @@ def check_optimizer_gate(client, output, runtime_cases, output_dir):
 
 
 def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root, pruning_cases,
-                   runtime_cases, output_dir, compare_config=None, trace=None, profile=False):
+                   runtime_cases, output_dir, compare_config=None, trace=None, profile=False, footer_cache=False):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -598,6 +629,8 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
             ["3"],
         )
 
+    if footer_cache:
+        check_footer_cache(client, output, trace, output_dir)
     check_runtime_cases(client, output, runtime_cases, output_dir, trace)
     check_optimizer_gate(client, output, runtime_cases, output_dir)
     if profile:
@@ -701,6 +734,7 @@ def run(args, output_dir):
         secondary_url = start_catalog(True)
         (output_dir / "tidb.toml").write_text(
             "enable-telemetry = false\n"
+            f"[iceberg]\nfooter-cache = {str(args.footer_cache).lower()}\n"
             "[iceberg.auth-profiles.reporting]\n"
             f"uri = {json.dumps(catalog_url)}\n"
             f"token-file = {json.dumps(str(token_file))}\n"
@@ -781,6 +815,8 @@ def run(args, output_dir):
             return subprocess.run(mysql + ["-e", "SELECT 1"], timeout=3, capture_output=True).returncode == 0
 
         wait_for(mysql_ready, [pd, kv, tidb])
+        if trace is not None:
+            trace.mysql = mysql[:]
         logs = stack.enter_context((output_dir / "mysql.log").open("wb"))
         compare_config = None
         if args.compare_tidb:
@@ -790,7 +826,7 @@ def run(args, output_dir):
                                   full_rows={name: [str(row[0]) for row in cases_by_name[name]["rows"]] for name in runtime_names})
         exercise_mysql(
             stack, mysql, logs, cases, [responses[case["name"]] for case in cases],
-            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir, compare_config, trace, args.profile_metadata,
+            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir, compare_config, trace, args.profile_metadata, args.footer_cache,
         )
 
 
@@ -799,12 +835,13 @@ def main():
     parser.add_argument("--fixture-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--bin-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--rustfs", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--footer-cache", action="store_true", help="enable TiDB S3 footer cache in this isolated test")
     parser.add_argument("--profile-metadata", action="store_true", help="profile repeated same-snapshot manifest and footer I/O")
     parser.add_argument("--trace-object-reads", action="store_true", help="cross-check TiDB scan counters at the S3 HTTP boundary")
     parser.add_argument("--compare-tidb", action="store_true", help="also validate the TiDB side of the external comparison runner")
     parser.add_argument("--mysql", default="mysql", help="MySQL-compatible command-line client")
     args = parser.parse_args()
-    if args.profile_metadata and not args.trace_object_reads:
+    if (args.profile_metadata or args.footer_cache) and not args.trace_object_reads:
         parser.error("--profile-metadata requires --trace-object-reads")
     output_dir = Path(tempfile.mkdtemp(prefix="tidb-iceberg-smoke-"))
     try:

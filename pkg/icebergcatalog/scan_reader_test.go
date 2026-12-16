@@ -162,3 +162,33 @@ func TestIcebergRuntimePruningSavings(t *testing.T) {
 	ratio, _, _ = s.RuntimePruningSavings(id, 2, 1, true)
 	require.Zero(t, ratio)
 }
+
+func TestIcebergFooterCacheIsolationAndBudget(t *testing.T) {
+	cache := &parquetFooterCache{maxBytes: 1024, maxEntries: 2}
+	key := parquetFooterKey{scope: "catalog-a", endpoint: "s3-a", location: "s3://b/a/f.parquet", validator: "etag-a", size: 42, offset: 34, length: 8}
+	original := []byte("0000PAR1")
+	cache.put(key, original)
+	original[0] = 'x'
+	got, ok := cache.get(key)
+	require.True(t, ok)
+	require.Equal(t, []byte("0000PAR1"), got)
+	for _, change := range []func(*parquetFooterKey){
+		func(k *parquetFooterKey) { k.scope = "catalog-b" }, func(k *parquetFooterKey) { k.endpoint = "s3-b" },
+		func(k *parquetFooterKey) { k.validator = "etag-b" }, func(k *parquetFooterKey) { k.version = "v2" },
+		func(k *parquetFooterKey) { k.validator = "" },
+	} {
+		other := key
+		change(&other)
+		_, ok = cache.get(other)
+		require.False(t, ok)
+	}
+	for i := 0; i < 8; i++ {
+		other := key
+		other.offset = int64(i)
+		cache.put(other, []byte("0000PAR1"))
+	}
+	require.LessOrEqual(t, cache.bytes, 1024)
+	require.LessOrEqual(t, len(cache.entries), 2)
+	_, ok = cache.get(key)
+	require.False(t, ok)
+}

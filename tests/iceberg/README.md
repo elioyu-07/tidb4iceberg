@@ -313,3 +313,14 @@ cold storage. Check actual upstream requests as well as latency. Footer
 warm scans had the strongest request savings in the many-small-file fixture;
 consider them first, but require a reliable object validator and a
 cross-authorization revalidation design before production use.
+
+To opt in to the bounded S3 Parquet footer cache, set
+`[iceberg].footer-cache = true` on a TiDB test instance. It defaults to off.
+Every data-file open still reaches S3 with the current request identity. A
+footer cache lookup is keyed by catalog access scope, S3 endpoint, object,
+size, version (when provided), and ETag from that successful open. A cache
+miss fetches the exact range with an ETag conditional request. Local files
+and objects without a usable validator bypass it. It does not cache S3
+credentials, open handles, or data pages. Each process is limited to 16 MiB
+and 1,024 cache entries including the key-charge approximation. Official
+read-only data objects should still be immutable as required by Iceberg.
