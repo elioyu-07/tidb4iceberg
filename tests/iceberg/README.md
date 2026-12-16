@@ -193,9 +193,10 @@ The command starts an isolated loopback cluster and an HTTPS REST Catalog. It co
 
 TiDB can skip Iceberg files before opening Parquet when a local, inner hash
 join builds on TiKV rows and probes an Iceberg table. The build side must
-produce a complete set of equality keys. TiDB plans static filters once,
-projects the runtime keys through each retained file's partition spec and
-reads the remaining tasks with their original byte ranges and delete files.
+produce a complete set of equality keys. TiDB plans the file tasks once. It
+uses small, stable signed-integer identity key sets to skip data manifests
+during planning. For other eligible keys it filters the planned tasks by
+partition spec, then reads them with their original ranges and delete files.
 A bucket collision or same-prefix key is only a file candidate; SQL still
 checks every JOIN predicate.
 
@@ -218,7 +219,9 @@ build/probe direction for an A/B comparison. `EXPLAIN ANALYZE` reports:
 - `data_files_opened`: distinct data paths actually opened; `data_read_bytes`:
   bytes delivered to the data reader (not HTTP retries or wire overhead).
 - `runtime_pruning`, `build_keys`, `matched_partitions`, `dropped_tasks`,
-  `build_wait`, and a fallback reason if applicable. Key values are not shown.
+  `build_wait`, and a fallback reason if applicable. `runtime_stage: manifest planning`
+  marks early pruning; `dropped_tasks` counts late drops, not tasks never planned.
+  Key values are not shown.
 
 Generate the fixture with `--stage-smoke-s3`, then run `readonly_smoke.py`
 with a TiDB/PD/TiKV `--bin-dir` and `--rustfs`. It writes full on/off plans,
@@ -229,14 +232,17 @@ For the repeated I/O and concurrent point-read benchmark, see
 ### OceanBase V5.0.1 comparison
 
 `oceanbase_join_compare.py --help` captures same-fixture SQL results and plans
-for a join-only filter, an explicit lake filter, and a full baseline. Populate
+for a join-only filter, an explicit lake filter, and a full baseline that scans
+the Iceberg data column without any JOIN or filtering. TiDB runs the static
+variant with runtime pruning off. If the engine does not push an explicit
+predicate into Iceberg, treat it as a SQL-only control. Populate
 read-only lab endpoint mappings for `tidb` and `oceanbase`, each with `host`,
 `port`, `user`, optional `password_env` and `tls_ca`, and a `cases` object
 keyed by the fixture case name with `lake`, `dimension`, and `snapshot`.
 Provision each external table using that fixture's immutable snapshot metadata
 and fill `dimension(k,grp)` using the corresponding `values_sql` in
-`runtime-cases.json`. If the target cannot pin the source or apply the same
-string equality, leave the comparison unverified rather than change the SQL
+`runtime-cases.json` beside `cases.json`. If the target cannot pin the source
+or apply the same string equality, leave the comparison unverified rather than change the SQL
 meaning. Clear or document caches; do not reuse a window with another query.
 Reconcile the recorded query windows with object-store GET/range traces,
 counting distinct **data** paths and bytes separately from metadata and deletes.

@@ -147,17 +147,18 @@ type OpenedScan struct {
 // I/O session. Runtime pruning can discard whole tasks, never recreate them
 // or detach their delete-file associations.
 type plannedScan struct {
-	ctx          context.Context
-	fsys         *rootedIcebergIO
-	pinned       *table.Table
-	scan         *table.Scan
-	options      []table.ScanOption
-	closer       io.Closer
-	tasks        []table.FileScanTask
-	planningTime time.Duration
+	ctx            context.Context
+	fsys           *rootedIcebergIO
+	pinned         *table.Table
+	scan           *table.Scan
+	options        []table.ScanOption
+	planOnlyFilter bool
+	closer         io.Closer
+	tasks          []table.FileScanTask
+	planningTime   time.Duration
 }
 
-func (s *ScanSource) plan(ctx context.Context, fields []string, filter iceberg.BooleanExpression, batchSize int, stats *ScanStats) (*plannedScan, error) {
+func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFilter iceberg.BooleanExpression, batchSize int, stats *ScanStats) (*plannedScan, error) {
 	if stats != nil {
 		stats.started = time.Now()
 		ctx = compute.WithAllocator(ctx, &scanAllocator{stats: stats})
@@ -170,7 +171,14 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter iceberg.B
 	pinned := s.pinnedTable(fsys)
 	options := []table.ScanOption{table.WithSelectedFields(fields...), table.WithRowFilter(filter),
 		table.WithArrowBatchSize(batchSize), table.WithSnapshotID(s.snapshotID), table.WithScanPlanningMode(table.ScanPlanningLocal)}
-	scan := pinned.Scan(append(slices.Clone(options), table.WithMaxConcurrency(2))...)
+	planningOptions := append(slices.Clone(options), table.WithMaxConcurrency(2))
+	if earlyFilter != nil {
+		if filter != nil {
+			earlyFilter = iceberg.NewAnd(filter, earlyFilter)
+		}
+		planningOptions = append(planningOptions, table.WithRowFilter(earlyFilter))
+	}
+	scan := pinned.Scan(planningOptions...)
 	started := time.Now()
 	tasks, err := scan.PlanFiles(ctx)
 	if err != nil {
@@ -178,7 +186,7 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter iceberg.B
 		_ = closer.Close()
 		return nil, scanError(ctx, "plan", err)
 	}
-	return &plannedScan{ctx: ctx, fsys: fsys, pinned: pinned, scan: scan, options: options, closer: closer, tasks: tasks, planningTime: time.Since(started)}, nil
+	return &plannedScan{ctx: ctx, fsys: fsys, pinned: pinned, scan: scan, options: options, planOnlyFilter: earlyFilter != nil, closer: closer, tasks: tasks, planningTime: time.Since(started)}, nil
 }
 
 // Open plans static filters once, then opens only the retained tasks.
@@ -189,15 +197,21 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 }
 
 // OpenWithRuntimeFilter applies a completed runtime filter before opening data.
-// It does not install a runtime row predicate: the SQL join is authoritative.
+// Keep task residuals intact; the SQL join remains authoritative.
 func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string, filter iceberg.BooleanExpression,
 	batchSize int, stats *ScanStats, tryMetadataCount bool, runtimeFilter *RuntimePartitionFilter,
 ) (*OpenedScan, error) {
-	p, err := s.plan(ctx, fields, filter, batchSize, stats)
+	earlyFilter := s.identityRuntimePlanningFilter(runtimeFilter)
+	p, err := s.plan(ctx, fields, filter, earlyFilter, batchSize, stats)
 	if err != nil {
 		return nil, err
 	}
-	if runtimeFilter != nil {
+	if earlyFilter != nil {
+		if stats != nil {
+			stats.RuntimePlanning = true
+			stats.RuntimePartitions = s.countIdentityRuntimePartitions(p.tasks, runtimeFilter.FieldID)
+		}
+	} else if runtimeFilter != nil {
 		p.tasks = s.pruneRuntimeTasks(ctx, p.tasks, runtimeFilter, stats)
 	}
 	if err := ctx.Err(); err != nil {
@@ -252,7 +266,9 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	if len(tasks) != 0 {
 		workers, releaseReaders = icebergFileReaders.reserve(concurrency, min(maxIcebergReaderAllowance, runtime.GOMAXPROCS(0)))
 	}
-	if workers != 2 {
+	// The reader consumes existing tasks and their residuals. Only the
+	// planner is given the additional manifest pruning predicate.
+	if workers != 2 || p.planOnlyFilter {
 		_ = scan.Close()
 		scan = p.pinned.Scan(append(p.options, table.WithMaxConcurrency(workers))...)
 	}
@@ -471,6 +487,7 @@ type ScanStats struct {
 	PlannedDataBytes    int64
 	PlanTime            time.Duration
 	ReadConcurrency     int
+	RuntimePlanning     bool
 	RuntimePartitions   int
 	RuntimeFallback     string
 	RuntimeDroppedTasks int

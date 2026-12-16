@@ -361,7 +361,7 @@ func (e *icebergScanExec) Close() error {
 		coll.RegisterStats(e.ID(), &icebergRuntimeStats{
 			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
-			partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
+			runtimePlanning: e.stats.RuntimePlanning, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
 			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes,
 			readConcurrency: e.stats.ReadConcurrency, metadataCount: e.metadataCount != nil,
 		})
@@ -501,6 +501,7 @@ type icebergRuntimeStats struct {
 	metadataCount                         bool
 	files, opens, bytesRead, peakArrow    int64
 	runtimeStatus, runtimeFallback        string
+	runtimePlanning                       bool
 	runtimeKeys, partitions, droppedTasks int
 	dataFiles, dataBytes                  int64
 	buildWait                             time.Duration
@@ -516,6 +517,9 @@ func (s *icebergRuntimeStats) String() string {
 	if s.runtimeStatus != "" {
 		info += fmt.Sprintf(", runtime_pruning: %s, build_keys: %d, matched_partitions: %d, dropped_tasks: %d, build_wait: %s",
 			s.runtimeStatus, s.runtimeKeys, s.partitions, s.droppedTasks, execdetails.FormatDuration(s.buildWait))
+		if s.runtimePlanning {
+			info += ", runtime_stage: manifest planning"
+		}
 		if s.runtimeFallback != "" {
 			info += ", fallback: " + s.runtimeFallback
 		}
@@ -542,6 +546,7 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.runtimeKeys += n.runtimeKeys
 	s.partitions += n.partitions
 	s.droppedTasks += n.droppedTasks
+	s.runtimePlanning = s.runtimePlanning || n.runtimePlanning
 	if n.runtimeStatus != "" {
 		s.runtimeStatus, s.runtimeFallback = n.runtimeStatus, n.runtimeFallback
 	}

@@ -362,6 +362,20 @@ def create():
                                   values_sql=session_values_sql or values_sql, opens=opens,
                                   rows=sorted(str(row.id) for row in rows), spark_values_sql=values_sql, fallback=fallback, reference="Spark"))
 
+    spark.sql("CREATE TABLE fixture.checks.runtime_manifests (id BIGINT, k INT) USING iceberg "
+              "PARTITIONED BY (k) TBLPROPERTIES ('commit.manifest-merge.enabled'='false', "
+              "'write.metadata.metrics.default'='none')")
+    for key in range(12):
+        spark.sql(f"INSERT INTO fixture.checks.runtime_manifests VALUES ({key},{key})")
+    assert spark.sql("SELECT COUNT(*) FROM fixture.checks.runtime_manifests.manifests").first()[0] == 12
+    runtime("runtime_manifests", "runtime_manifests", "k", "INT", "(1,1),(10,1),(2,2)", [12,2])
+    runtime_cases[-1]["manifest_opens"] = [12,2]
+
+    spark.sql("CREATE TABLE fixture.checks.runtime_cost_probe (id BIGINT, k INT) USING iceberg PARTITIONED BY (k)")
+    spark.sql("INSERT INTO fixture.checks.runtime_cost_probe SELECT id, 8 FROM range(0,4096)")
+    assert spark.sql("SELECT COUNT(*) FROM fixture.checks.runtime_cost_probe.data_files").first()[0] == 1
+    runtime("runtime_cost_probe", "runtime_cost_probe", "k", "INT", "(17,1)", [1,0])
+
     runtime("runtime_int_bucket", "bucket_parts", "customer_id", "INT", "(8,1),(8,1),(5,2),(NULL,1)", [4,2])
     runtime("runtime_int_truncate", "truncate_parts", "amount", "INT", "(-1,1),(-1,1),(10,2)", [7,2])
     runtime("runtime_long_min", "truncate_limits", "amount", "BIGINT",

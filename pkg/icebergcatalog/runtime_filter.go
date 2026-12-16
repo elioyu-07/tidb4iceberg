@@ -55,6 +55,94 @@ func (s *ScanSource) RuntimePartitionType(fieldID int) iceberg.Type {
 	return nil
 }
 
+// identityRuntimePlanningFilter restores early manifest pruning for the original
+// signed-integer case. Keep it narrow: a stable source type and an identity
+// field in every retained spec, with no other transforms on that source.
+func (s *ScanSource) identityRuntimePlanningFilter(f *RuntimePartitionFilter) iceberg.BooleanExpression {
+	const maxKeys = 128
+	if f == nil || len(f.Keys) == 0 || len(f.Keys) > maxKeys {
+		return nil
+	}
+	typ := s.RuntimePartitionType(f.FieldID)
+	if typ != (iceberg.Int32Type{}) && typ != (iceberg.Int64Type{}) {
+		return nil
+	}
+	historical, safe := s.runtimeHistoricalTypes(f.FieldID, typ)
+	if !safe || len(historical) != 1 {
+		return nil
+	}
+	for _, spec := range s.Table.Metadata().PartitionSpecs() {
+		fields := spec.FieldsBySourceID(f.FieldID)
+		if len(fields) != 1 || len(fields[0].SourceIDs) != 1 {
+			return nil
+		}
+		if _, identity := fields[0].Transform.(iceberg.IdentityTransform); !identity {
+			return nil
+		}
+	}
+	schema := s.Table.Schema()
+	if s.snapshotID != 0 {
+		var err error
+		schema, err = s.Table.Scan(table.WithSnapshotID(s.snapshotID)).Projection()
+		if err != nil {
+			return nil
+		}
+	}
+	field, found := schema.FindFieldByID(f.FieldID)
+	if !found {
+		return nil
+	}
+	for _, key := range f.Keys {
+		if key.Type() != typ {
+			return nil
+		}
+	}
+	ref := iceberg.Reference(field.Name)
+	// The manifest evaluator reduces a bound IN set to its extrema. Use
+	// exact disjuncts for small sparse sets so a manifest between two keys
+	// can still be skipped. Keep larger predicates compact like the baseline.
+	const maxExactDisjuncts = 16
+	if len(f.Keys) <= maxExactDisjuncts {
+		var expr iceberg.BooleanExpression = iceberg.AlwaysFalse{}
+		for _, key := range f.Keys {
+			expr = iceberg.NewOr(expr, iceberg.LiteralPredicate(iceberg.OpEQ, ref, key))
+		}
+		return expr
+	}
+	return iceberg.SetPredicate(iceberg.OpIn, ref, f.Keys)
+}
+
+// countIdentityRuntimePartitions describes the planned work without trying to
+// estimate how many tasks a separate unfiltered planning pass would produce.
+func (s *ScanSource) countIdentityRuntimePartitions(tasks []table.FileScanTask, fieldID int) int {
+	specs := make(map[int32]int)
+	for _, spec := range s.Table.Metadata().PartitionSpecs() {
+		if fields := spec.FieldsBySourceID(fieldID); len(fields) == 1 {
+			specs[int32(spec.ID())] = fields[0].FieldID
+		}
+	}
+	matched := make(map[runtimePartitionMatch]struct{})
+	for _, task := range tasks {
+		specID := task.File.SpecID()
+		id, ok := specs[specID]
+		if !ok {
+			continue
+		}
+		raw := task.File.Partition()[id]
+		var key int64
+		switch v := raw.(type) {
+		case int32:
+			key = int64(v)
+		case int64:
+			key = v
+		default:
+			continue
+		}
+		matched[runtimePartitionMatch{specID: specID, value: runtimePartitionValue{number: key}}] = struct{}{}
+	}
+	return len(matched)
+}
+
 func runtimeTransformSupported(field iceberg.PartitionField, typ iceberg.Type) bool {
 	if len(field.SourceIDs) != 1 {
 		return false

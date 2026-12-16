@@ -149,11 +149,11 @@ def check_partition_pruning(client, output, case):
 def runtime_scan_stats(plan):
     scan, = (line for line in plan if "[iceberg]" in line and "iceberg: {" in line)
     result = {}
-    for name in ("files", "data_files_opened", "data_read_bytes", "build_keys", "matched_partitions", "dropped_tasks"):
+    for name in ("files", "opens", "read_bytes", "data_files_opened", "data_read_bytes", "build_keys", "matched_partitions", "dropped_tasks"):
         value = re.search(rf"\b{name}: (\d+)", scan)
         if value:
             result[name] = int(value[1])
-    for name in ("runtime_pruning", "fallback", "build_wait"):
+    for name in ("runtime_pruning", "fallback", "build_wait", "runtime_stage"):
         value = re.search(rf"\b{name}: ([^,}}]+)", scan)
         if value:
             result[name] = value[1]
@@ -198,6 +198,14 @@ def check_runtime_cases(client, output, runtime_cases, output_dir):
             raise RuntimeError(f"{name}: enabling runtime pruning changed the physical plan")
         if opens != case["opens"]:
             raise RuntimeError(f"{name}: expected file opens {case['opens']}, got {opens}: {result}")
+        if planned := case.get("manifest_opens"):
+            metrics = [result[mode]["stats"] for mode in ("OFF", "ON")]
+            # This case has neither delete files nor other file opens:
+            # the difference is manifest lists + data manifest reads.
+            manifests = [m["opens"] - m["data_files_opened"] - 1 for m in metrics]
+            if manifests != planned or on_stats.get("runtime_stage") != "manifest planning":
+                raise RuntimeError(f"{name}: wanted data-manifest opens {planned}, got {manifests}")
+            print(f"{name}: data-manifest opens {manifests[0]} -> {manifests[1]}", flush=True)
         results[name] = result
         (output_dir / "runtime-results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
         print(f"{name}: actual data files opened {opens[0]} -> {opens[1]}, matches {reference}", flush=True)
@@ -227,25 +235,40 @@ def check_optimizer_gate(client, output, runtime_cases, output_dir):
     if sparse_stats.get("runtime_pruning") != "applied" or sparse_stats["data_files_opened"] != 2:
         raise RuntimeError(f"unhinted sparse JOIN did not prune: {sparse_plan}")
 
-    # On the same bucket table, repeat the test without hints on a dense
-    # dimension. It matches every key and must retain all four data files.
+    if "runtime_cost_probe" not in by_name:
+        return
+    # 640 actual TiKV build rows versus a single small Iceberg candidate
+    # containing 4096 rows: keep the same unhinted HashJoin orientation but
+    # reject the extra wait. Analyze the native table so the estimate is real.
     check_results(client, output, "CREATE TABLE test.runtime_cost_dense (k INT)", [])
     check_results(client, output, "INSERT INTO test.runtime_cost_dense VALUES " + ",".join(
-        ["(3)", "(5)", "(8)"] + [f"({key})" for key in range(100,600)]), [])
+        f"({key})" for key in range(640)), [])
     check_results(client, output, "ANALYZE TABLE test.runtime_cost_dense", [])
-    dense = ("SELECT o.id FROM reporting.exports.runtime_int_bucket o "
-             "JOIN test.runtime_cost_dense d ON o.customer_id=d.k ORDER BY o.id")
-    check_results(client, output, dense, ["1", "2", "3", "4", "5"])
-    dense_plan = read_query_results(client, output, "EXPLAIN ANALYZE " + dense)
-    dense_stats = runtime_scan_stats(dense_plan)
-    if dense_stats["data_files_opened"] != 4 or dense_stats.get("runtime_pruning") == "applied":
-        raise RuntimeError(f"unhinted dense JOIN should not prune: {dense_plan}")
+    dense = ("SELECT COUNT(*), SUM(o.id) FROM reporting.exports.runtime_cost_probe o "
+             "JOIN test.runtime_cost_dense d ON o.k=d.k")
+    measured = {}
+    for mode in ("OFF", "ON"):
+        check_results(client, output, f"SET tidb_iceberg_dynamic_pruning={mode}", [])
+        check_results(client, output, dense, ["4096\t8386560"])
+        plan = read_query_results(client, output, "EXPLAIN " + dense)
+        analyzed = read_query_results(client, output, "EXPLAIN ANALYZE " + dense)
+        measured[mode] = dict(plan=plan, analyzed=analyzed, stats=runtime_scan_stats(analyzed))
+    dense_stats = measured["ON"]["stats"]
+    off_plan, on_plan = (measured[mode]["plan"] for mode in ("OFF", "ON"))
+    if (on_plan != off_plan or not any("TableReader_" in line and "(Build)" in line for line in on_plan)
+            or not any("runtime partition filter for k from HashJoin(Build)" in line for line in on_plan)
+            or any("[iceberg](Build)" in line for line in on_plan)
+            or dense_stats["data_files_opened"] != 1 or dense_stats.get("build_wait") != "0s"
+            or dense_stats.get("fallback") != "small candidate scan"):
+        raise RuntimeError(f"unhinted low-benefit JOIN did not take the cost fallback: {measured}")
     (output_dir / "optimizer-results.json").write_text(json.dumps(
-        dict(sparse=sparse_plan, dense=dense_plan), indent=2) + "\n")
+        dict(sparse=sparse_plan, dense=measured), indent=2) + "\n")
     print(f"unhinted optimizer: sparse={sparse_stats}, dense={dense_stats}", flush=True)
+    check_results(client, output, "SET tidb_iceberg_dynamic_pruning=ON", [])
 
 
-def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root, pruning_cases, runtime_cases, output_dir):
+def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root, pruning_cases,
+                   runtime_cases, output_dir, compare_config=None):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -367,6 +390,17 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
 
     check_runtime_cases(client, output, runtime_cases, output_dir)
     check_optimizer_gate(client, output, runtime_cases, output_dir)
+    if compare_config is not None:
+        from oceanbase_join_compare import CASES, collect
+        fixtures = {case["name"]: case for case in runtime_cases}
+        for name in CASES:
+            dim = f"test.dim_{name}"
+            case = fixtures[name]
+            check_results(client, output, f"CREATE TABLE {dim} (k {case['sql_type']}, grp INT)", [])
+            check_results(client, output, f"INSERT INTO {dim} VALUES {case['values_sql']}", [])
+            compare_config["cases"][name]["dimension"] = dim
+        collect("tidb", compare_config, fixtures, list(CASES), output_dir, compare_config["full_rows"])
+        print("TiDB side of the OceanBase comparison: full, static and JOIN-only controls match Spark", flush=True)
 
 def run(args, output_dir):
     cases_by_name = {case["name"]: case for case in json.loads((args.fixture_dir / "cases.json").read_text())}
@@ -535,9 +569,15 @@ def run(args, output_dir):
 
         wait_for(mysql_ready, [pd, kv, tidb])
         logs = stack.enter_context((output_dir / "mysql.log").open("wb"))
+        compare_config = None
+        if args.compare_tidb:
+            compare_config = dict(host="127.0.0.1", port=sql_port, user="root",
+                                  cases={name: dict(lake=f"reporting.exports.{name}", snapshot=cases_by_name[name]["snapshot"])
+                                         for name in runtime_names},
+                                  full_rows={name: [str(row[0]) for row in cases_by_name[name]["rows"]] for name in runtime_names})
         exercise_mysql(
             stack, mysql, logs, cases, [responses[case["name"]] for case in cases],
-            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir,
+            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir, compare_config,
         )
 
 
@@ -546,6 +586,7 @@ def main():
     parser.add_argument("--fixture-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--bin-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--rustfs", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--compare-tidb", action="store_true", help="also validate the TiDB side of the external comparison runner")
     parser.add_argument("--mysql", default="mysql", help="MySQL-compatible command-line client")
     args = parser.parse_args()
     output_dir = Path(tempfile.mkdtemp(prefix="tidb-iceberg-smoke-"))
