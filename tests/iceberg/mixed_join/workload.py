@@ -16,27 +16,30 @@ REPORTS = {
 MIXED_REPORT = "three_full"
 
 
-def report_sql(name, orders, customers, stores, hint=None):
+def report_sql(name, orders, customers, stores, hint=None, order=None):
     include_store, condition = REPORTS[name]
     select = "SELECT" + (f" /*+ {hint} */" if hint else "")
-    sql = (
-        f"{select} COUNT(*), SUM(o.id), SUM(OCTET_LENGTH(o.payload)) "
-        f"FROM {orders} AS o JOIN {customers} AS c ON o.customer_id = c.id"
-    )
-    if include_store:
-        sql += f" JOIN {stores} AS s ON o.store_id = s.id"
+    sql = f"{select} COUNT(*), SUM(o.id), SUM(OCTET_LENGTH(o.payload)) FROM {orders} AS o"
+    # STRAIGHT_JOIN selects a concrete order without depending on whether a
+    # LEADING hint can resolve an external catalog alias.
+    if include_store and order is not None:
+        joins = {
+            "customers": f"{customers} AS c ON o.customer_id = c.id",
+            "stores": f"{stores} AS s ON o.store_id = s.id",
+        }
+        for source in order:
+            sql += " STRAIGHT_JOIN " + joins[source]
+    else:
+        sql += f" JOIN {customers} AS c ON o.customer_id = c.id"
+        if include_store:
+            sql += f" JOIN {stores} AS s ON o.store_id = s.id"
     if condition:
         sql += f" WHERE {condition}"
     return sql
 
 
 def plan_hints(name):
-    if REPORTS[name][0]:
-        return {
-            "customers_first": "LEADING(app.c, lake_bench.o, app.s)",
-            "stores_first": "LEADING(app.s, lake_bench.o, app.c)",
-        }
     return {
         "build_customers": "HASH_JOIN_BUILD(app.c)",
-        "build_orders": "HASH_JOIN_BUILD(lake_bench.o)",
+        "merge": "MERGE_JOIN(app.c)",
     }

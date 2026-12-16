@@ -221,12 +221,45 @@ def explain(connection, query, snapshot):
     if f"snapshot:{snapshot}" not in scan[-3]:
         raise AssertionError(f"Iceberg plan uses unexpected snapshot: {scan!r}")
     io = {}
-    for key in ("files", "opens", "read_bytes", "readers"):
+    for key in ("files", "opens", "read_bytes", "readers", "data_files_opened", "data_read_bytes"):
         value = re.search(rf"\b{key}:\s*(\d+)", scan[5])
         if not value:
             raise AssertionError(f"Missing Iceberg {key} in {scan!r}")
         io[key] = int(value[1])
-    return dict(plan=plan, warnings=warnings, iceberg=io)
+    return dict(plan=plan, warnings=warnings, iceberg=io, operators=operator_rows(plan))
+
+
+def operator_rows(plan):
+    return [dict(operator=row[0], estimated=float(row[1]), actual=int(row[2]),
+                 detail=row[-3], task=row[3]) for row in plan]
+
+
+def plan_shape(plan):
+    # Strip volatile IDs, actual timing, and estimates, but retain child
+    # positions, access objects and build/probe direction.
+    return tuple((re.sub(r"_\d+", "", row[0]), row[3], row[4],
+                  re.sub(r"(?<=_)\d+", "", row[-3])) for row in plan)
+
+
+def usable_plan_labels(cases):
+    candidates, seen = [], set()
+    for label, case in cases.items():
+        shape = plan_shape(case["plan"])
+        eligible = label == "default" or not case["warnings"] and shape not in seen
+        case["usable_candidate"] = eligible
+        if eligible:
+            seen.add(shape)
+            candidates.append(label)
+    return candidates
+
+
+def plan_comparison(cases, candidates, threshold):
+    if "p95_ms" not in cases["default"]:
+        return dict(best_candidate=None, p95_ratio=None, meets_target=None, compared=candidates)
+    best = min(candidates, key=lambda label: cases[label]["p95_ms"])
+    ratio = cases["default"]["p95_ms"] / max(cases[best]["p95_ms"], 1e-9)
+    return dict(best_candidate=best, p95_ratio=ratio,
+                meets_target=ratio <= threshold if len(candidates) >= 2 else None, compared=candidates)
 
 
 def benchmark_plans(connection, queries, variants, args, fixture, results, save):
@@ -236,16 +269,25 @@ def benchmark_plans(connection, queries, variants, args, fixture, results, save)
         cases = {label: dict(sql=query, **explain(connection, query, fixture["snapshot"]))
                  for label, query in candidates.items()}
         samples = {label: [] for label in candidates}
-        for iteration in range(args.warmups + args.samples):
-            labels = list(candidates)
-            offset = iteration % len(labels)
-            for label in labels[offset:] + labels[:offset]:
-                elapsed, _ = timed(connection, candidates[label], expected)
-                if iteration >= args.warmups:
-                    samples[label].append(elapsed)
-        results["plans"][name] = {label: {**cases[label], **distribution(samples[label])} for label in cases}
-        print(name, {label: (case["iceberg"]["files"], round(case["p50_ms"], 2))
-                     for label, case in results["plans"][name].items()}, flush=True)
+        for label, case in cases.items():
+            case["rows"] = execute(connection, candidates[label])
+            if case["rows"] != (tuple(expected),):
+                raise AssertionError(f"{name} {label}: result differs from Spark")
+        # Record distinct, warning-free plans only. The default is always timed.
+        labels = usable_plan_labels(cases)
+        if not args.plan_check_only:
+            for iteration in range(args.warmups + args.samples):
+                offset = iteration % len(labels)
+                for label in labels[offset:] + labels[:offset]:
+                    elapsed, _ = timed(connection, candidates[label], expected)
+                    if iteration >= args.warmups:
+                        samples[label].append(elapsed)
+        for label, case in cases.items():
+            case.update(distribution(samples[label]) or {})
+        compared = plan_comparison(cases, labels, args.plan_p95_ratio)
+        results["plans"][name] = cases
+        results.setdefault("plan_comparisons", {})[name] = compared
+        print(name, compared, flush=True)
         save()
 
 
@@ -383,22 +425,37 @@ def main():
                         help="select a report for the plan comparison, repeat to select more")
     parser.add_argument("--default-plan-only", action="store_true",
                         help="measure the unhinted plans when rerunning against an optimizer change")
+    parser.add_argument("--plan-check-only", action="store_true", help="capture plans and validate results without timing")
+    parser.add_argument("--plan-p95-ratio", type=float, default=1.25, help="default p95 target relative to measured best plan")
+    parser.add_argument("--enforce-plan-target", action="store_true", help="exit nonzero when the measured target is missed")
     parser.add_argument("--tidb-gomemlimit", help="optional Go soft heap limit for constrained test hosts")
     parser.add_argument("--runtime-pruning-ab", action="store_true", help="benchmark runtime pruning with the same SQL and physical plan")
     args = parser.parse_args()
     if min(args.samples, args.seconds, args.points_per_second, args.procs) < 1 or args.warmups < 0:
         parser.error("invalid timing or CPU options")
+    if not math.isfinite(args.plan_p95_ratio) or args.plan_p95_ratio < 1:
+        parser.error("invalid default-plan ratio")
+    if args.enforce_plan_target and (args.plan_check_only or args.default_plan_only or args.phase == "mixed" or args.runtime_pruning_ab):
+        parser.error("target enforcement requires measured candidate plans")
     fixture = json.loads((args.fixture / "fixture.json").read_text())
     orders = f"lake_bench.bench.orders FOR VERSION AS OF {fixture['snapshot']}"
 
-    def sql(name, hint=None):
-        return report_sql(name, orders, "app.customers", "app.stores", hint)
+    def sql(name, hint=None, order=None):
+        return report_sql(name, orders, "app.customers", "app.stores", hint, order)
 
     selected = dict.fromkeys(args.cases or REPORTS)
     queries = {name: sql(name) for name in selected}
-    variants = {name: ({} if args.default_plan_only else
-                       {label: sql(name, hint) for label, hint in plan_hints(name).items()})
-                for name in selected}
+    variants = {}
+    for name in selected:
+        if args.default_plan_only:
+            variants[name] = {}
+        elif REPORTS[name][0]:
+            variants[name] = {
+                "customers_first": sql(name, order=("customers", "stores")),
+                "stores_first": sql(name, order=("stores", "customers")),
+            }
+        else:
+            variants[name] = {label: sql(name, hint) for label, hint in plan_hints(name).items()}
     args.out.mkdir(parents=True)
     results = dict(
         snapshot=fixture["snapshot"], rows=fixture["rows"], files=fixture["files"],
@@ -412,7 +469,7 @@ def main():
     def save():
         destination = args.out / "results.json"
         temporary = destination.with_suffix(".tmp")
-        temporary.write_text(json.dumps(results, indent=2) + "\n")
+        temporary.write_text(json.dumps(results, indent=2, default=str) + "\n")
         temporary.replace(destination)
 
     with ExitStack() as stack:
@@ -436,6 +493,11 @@ def main():
                     save()
         if args.runtime_pruning_ab:
             runtime_benchmark(connect, tidb_pid, args, fixture, orders, results, save)
+    if args.enforce_plan_target:
+        failures = [name for name, comparison in results["plan_comparisons"].items()
+                    if comparison["meets_target"] is not True or len(comparison["compared"]) < 2]
+        if failures:
+            raise SystemExit(f"Default plan target was not demonstrated: {', '.join(failures)}; see results.json")
     print(f"PASS: every SQL result matched Spark. {args.out / 'results.json'}", flush=True)
 
 

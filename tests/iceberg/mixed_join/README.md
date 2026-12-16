@@ -79,3 +79,20 @@ TiKV point reads. The report includes sampled TiDB RSS (Linux `/proc`); it is
 not a cluster memory total. `--tidb-gomemlimit` can cap the benchmark's Go heap
 softly on constrained machines; record it with the result and do not compare
 runs with different limits as if they used identical settings.
+
+### Default-plan regression (M1)
+
+Use `--phase plans --case three_day --case three_store --case three_full
+--case two_day` to cover the historical three-way date estimate (4 estimated
+versus 62,500 actual rows on the original baseline), selective builds, full
+coverage, and the two-table control. Each plan and its per-operator estimate
+and actual output are retained. The runner excludes duplicate shapes and
+hinted plans that emit warnings from the measured candidate set; results
+from every SQL variant are still checked against Spark.
+
+Use `--plan-check-only` for a correctness/plan run. For controlled timing,
+use repeated samples and `--enforce-plan-target` to fail if no distinct
+candidate was tested or if the default exceeds `--plan-p95-ratio` times the
+best measured candidate (default 1.25). The best measured candidate is not
+a proof of the globally best plan. Do not use a short or shared-host run as
+a performance gate.
