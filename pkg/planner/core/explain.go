@@ -739,6 +739,9 @@ func (p *PhysicalHashJoin) explainInfo(normalized bool) string {
 			buffer.WriteString(runtimeFilter.ExplainInfo(true))
 		}
 	}
+	if !normalized {
+		buffer.WriteString(p.explainIcebergJoinSavings())
+	}
 	return buffer.String()
 }
 

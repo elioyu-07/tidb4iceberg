@@ -932,6 +932,14 @@ func (p *PhysicalHashJoin) GetPlanCostVer1(taskType property.TaskType, option *o
 	}
 	p.PlanCost += p.GetCost(getCardinality(p.Children()[0], costFlag), getCardinality(p.Children()[1], costFlag),
 		taskType == property.MppTaskType, costFlag, option.GetTracer())
+	if taskType == property.RootTaskType {
+		if scan, ratio, filesSaved, wait := p.icebergJoinSavings(); scan != nil {
+			rows, bytes, _ := scan.icebergCostInputs()
+			vars := p.SCtx().GetSessionVars()
+			net := vars.GetNetworkFactor(scan.Table)
+			p.PlanCost -= max(0, ratio*(rows*vars.GetCPUFactor()+bytes*net)+filesSaved*vars.GetConcurrencyFactor()-wait*net)
+		}
+	}
 	p.PlanCostInit = true
 	return p.PlanCost, nil
 }

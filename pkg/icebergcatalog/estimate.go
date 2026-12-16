@@ -45,6 +45,9 @@ type ScanEstimate struct {
 	FromFiles          bool
 	// PartitionNDV is the distinct non-null identity-partition value count by Iceberg field ID.
 	PartitionNDV map[int64]int64
+	// MaxIdentityPartitionBytes is the largest candidate byte total for one key.
+	MaxIdentityPartitionBytes map[int64]int64
+	MaxIdentityPartitionFiles map[int64]int64
 	// IntegerNDVUpper is an upper bound from complete file bounds,
 	// not a histogram or a sum assumed to count distinct values exactly.
 	IntegerNDVUpper   map[int64]int64
@@ -107,7 +110,7 @@ func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanEx
 	}
 	estimate := summarizeIcebergTasks(tasks)
 	if len(partitionFields) != 0 {
-		estimate.PartitionNDV = countIdentityPartitionValues(tasks, partitionFields)
+		estimate.PartitionNDV, estimate.MaxIdentityPartitionBytes, estimate.MaxIdentityPartitionFiles = countIdentityPartitionValues(tasks, partitionFields)
 	}
 	estimate.FilterCoversFiles = filter != nil
 	if len(joinColumns) != 0 {
@@ -333,12 +336,19 @@ func (s *ScanSource) integerIdentityPartitions(columns map[int64]struct{}) map[i
 	return fields
 }
 
-func countIdentityPartitionValues(tasks []table.FileScanTask, fields map[int64]map[int32]int) map[int64]int64 {
-	values := make(map[int64]map[int64]struct{}, len(fields))
+func countIdentityPartitionValues(tasks []table.FileScanTask, fields map[int64]map[int32]int) (map[int64]int64, map[int64]int64, map[int64]int64) {
+	type partitionSize struct{ bytes, files int64 }
+	values := make(map[int64]map[int64]partitionSize, len(fields))
 	for id := range fields {
-		values[id] = make(map[int64]struct{})
+		values[id] = make(map[int64]partitionSize)
 	}
+	seen := make(map[string]struct{}, len(tasks))
 	for _, task := range tasks {
+		path := task.File.FilePath()
+		if _, duplicate := seen[path]; duplicate {
+			continue
+		}
+		seen[path] = struct{}{}
 		if len(values) == 0 {
 			break
 		}
@@ -351,23 +361,44 @@ func countIdentityPartitionValues(tasks []table.FileScanTask, fields map[int64]m
 				delete(values, id)
 				continue
 			}
+			var key int64
 			switch value := value.(type) {
 			case int32:
-				distinct[int64(value)] = struct{}{}
+				key = int64(value)
 			case int64:
-				distinct[value] = struct{}{}
+				key = value
 			case nil:
 				// Null keys do not match an equality join.
+				continue
 			default:
 				delete(values, id)
+				continue
 			}
+			entry := distinct[key]
+			entry.bytes = addIcebergEstimate(entry.bytes, task.File.FileSizeBytes())
+			entry.files++
+			distinct[key] = entry
 		}
 	}
 	counts := make(map[int64]int64, len(values))
+	maxBytes := make(map[int64]int64, len(values))
+	maxFiles := make(map[int64]int64, len(values))
 	for id, distinct := range values {
 		counts[id] = int64(len(distinct))
+		var maximum int64
+		for _, value := range distinct {
+			if value.bytes < 0 {
+				maximum = -1
+				break
+			}
+			maximum = max(maximum, value.bytes)
+			maxFiles[id] = max(maxFiles[id], value.files)
+		}
+		if maximum > 0 {
+			maxBytes[id] = maximum
+		}
 	}
-	return counts
+	return counts, maxBytes, maxFiles
 }
 
 // RuntimePruningFallback decides whether to avoid the build wait for a known
@@ -390,10 +421,39 @@ func (s *ScanEstimate) RuntimePruningFallback(fieldID int64, buildRows, buildNDV
 	}
 	if ndv := s.PartitionNDV[fieldID]; ndv >= 4 {
 		coverage := min(1, buildNDV/float64(ndv))
+		// With enough estimated distinct keys to span every known partition,
+		// there is no reliable reason to serialize build before probe.
+		if coverage >= 1 {
+			return "high estimated partition coverage"
+		}
 		avoidedBytes := float64(s.Bytes) * (1 - coverage)
 		if coverage >= .9 && avoidedBytes < buildRows*bytesPerBuildRow {
 			return "low estimated benefit"
 		}
 	}
 	return ""
+}
+
+// RuntimePruningSavings estimates a conservative saving for small, reliably
+// estimated key sets on integer identity-partitioned scans. Charge the most
+// expensive partition for every prospective key; a skewed partition must not
+// be priced as an average. This discounts only data-read cost, not metadata.
+func (s *ScanEstimate) RuntimePruningSavings(fieldID int64, buildRows, buildNDV float64, reliable bool) (byteFraction, filesSaved, waitBytes float64) {
+	if s == nil || !s.FromFiles || !reliable || s.Bytes <= 0 || s.ScanBytes <= 0 || s.Files < 2 ||
+		buildRows <= 0 || buildNDV <= 0 || buildNDV > buildRows || buildRows > 4096 || math.IsNaN(buildRows) || math.IsNaN(buildNDV) {
+		return 0, 0, 0
+	}
+	ndv, maxBytes := s.PartitionNDV[fieldID], s.MaxIdentityPartitionBytes[fieldID]
+	keys := math.Ceil(buildNDV)
+	if ndv < 2 || maxBytes <= 0 || s.MaxIdentityPartitionFiles[fieldID] <= 0 || keys >= float64(ndv) || keys > 128 {
+		return 0, 0, 0
+	}
+	// Limit weighting until real measurements calibrate the cross-engine cost.
+	ratio := min(.75, 1-float64(maxBytes)*keys/float64(s.Bytes))
+	if ratio < .20 {
+		return 0, 0, 0
+	}
+	// The build can no longer overlap the initial probe read. Account for its
+	// serial wait and key handling using a byte-equivalent penalty.
+	return ratio, max(0, float64(s.Files)-float64(s.MaxIdentityPartitionFiles[fieldID])*keys), buildRows*128 + keys*64
 }

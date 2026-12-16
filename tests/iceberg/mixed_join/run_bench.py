@@ -410,6 +410,50 @@ def runtime_benchmark(connect, tidb_pid, args, fixture, orders, results, save):
             save()
 
 
+def check_runtime_candidate_cost(connection, orders, snapshot, on_case=None):
+    """Check CBO cost, correctness and I/O separately from short timing."""
+    execute(connection, "CREATE TABLE app.plan_sparse (id BIGINT PRIMARY KEY, grp INT NOT NULL)")
+    execute(connection, "INSERT INTO app.plan_sparse VALUES (0,1),(1,2),(2,2),(3,2)")
+    execute(connection, "CREATE TABLE app.plan_dense (id BIGINT PRIMARY KEY)")
+    execute(connection, "INSERT INTO app.plan_dense SELECT id FROM app.customers WHERE id<640")
+    execute(connection, "CREATE TABLE app.plan_unknown (id BIGINT PRIMARY KEY, grp INT NOT NULL)")
+    execute(connection, "INSERT INTO app.plan_unknown VALUES (0,1),(1,2),(2,2),(3,2)")
+    execute(connection, "ANALYZE TABLE app.plan_sparse, app.plan_dense")
+    reports = {}
+    for scenario, dim, extra in (("sparse", "plan_sparse", "WHERE d.grp=1"),
+                                 ("dense", "plan_dense", ""),
+                                 ("unknown", "plan_unknown", "WHERE d.grp=1")):
+        sql = (f"SELECT COUNT(*), SUM(o.id) FROM {orders} o "
+               f"JOIN app.{dim} d ON o.store_id=d.id {extra}")
+        modes = {}
+        for mode in ("OFF", "ON"):
+            execute(connection, f"SET tidb_iceberg_dynamic_pruning={mode}")
+            analyzed = runtime_explain(connection, sql, snapshot)
+            trace = execute(connection, "EXPLAIN FORMAT='cost_trace' " + sql)
+            modes[mode] = {**analyzed, "trace": trace, "rows": execute(connection, sql)}
+        reports[scenario] = modes
+        if on_case is not None:
+            on_case(reports)
+        off, on = modes["OFF"], modes["ON"]
+        # The first execution may hydrate an evicted histogram. Ignore only
+        # the stats-loading annotation, not the physical tree or its filters.
+        def shape(plan):
+            return [tuple(re.sub(r", stats:partial\[[^]]*\]", "", str(cell))
+                          for cell in line) for line in plan]
+        if off["rows"] != on["rows"] or shape(off["plan"]) != shape(on["plan"]):
+            raise AssertionError(f"{scenario}: ON/OFF plan or result differs")
+        marker = "iceberg candidate pruning:"
+        if scenario == "sparse":
+            if marker not in str(on["plan"]) or on["stats"]["data_files_opened"] >= off["stats"]["data_files_opened"]:
+                raise AssertionError(f"sparse: no modeled saving or no I/O improvement: {modes}")
+        elif marker in str(on["plan"]):
+            raise AssertionError(f"{scenario}: cost model credited an uncertain saving")
+        if scenario == "dense" and (on["stats"].get("fallback") != "high estimated partition coverage"
+                                    or on["stats"].get("build_wait") != "0s"):
+            raise AssertionError(f"dense: expected TiKV build to skip extra wait: {modes}")
+    return reports
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fixture", "out", "pd", "tikv", "tidb", "rustfs"):
@@ -425,6 +469,7 @@ def main():
                         help="select a report for the plan comparison, repeat to select more")
     parser.add_argument("--default-plan-only", action="store_true",
                         help="measure the unhinted plans when rerunning against an optimizer change")
+    parser.add_argument("--check-runtime-candidate-cost", action="store_true", help="exercise sparse, dense and unknown-statistics CBO cases")
     parser.add_argument("--plan-check-only", action="store_true", help="capture plans and validate results without timing")
     parser.add_argument("--plan-p95-ratio", type=float, default=1.25, help="default p95 target relative to measured best plan")
     parser.add_argument("--enforce-plan-target", action="store_true", help="exit nonzero when the measured target is missed")
@@ -482,6 +527,11 @@ def main():
             save()
             if not args.runtime_pruning_ab and args.phase in ("all", "plans"):
                 benchmark_plans(connection, queries, variants, args, fixture, results, save)
+            if args.check_runtime_candidate_cost:
+                def save_runtime_case(data):
+                    results["runtime_candidate_cost"] = data
+                    save()
+                check_runtime_candidate_cost(connection, orders, fixture["snapshot"], save_runtime_case)
             if not args.runtime_pruning_ab and args.phase in ("all", "mixed"):
                 query, expected = sql(MIXED_REPORT), fixture["expected"][MIXED_REPORT]
                 timed(connection, query, expected)

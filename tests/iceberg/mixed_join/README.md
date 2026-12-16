@@ -96,3 +96,11 @@ candidate was tested or if the default exceeds `--plan-p95-ratio` times the
 best measured candidate (default 1.25). The best measured candidate is not
 a proof of the globally best plan. Do not use a short or shared-host run as
 a performance gate.
+
+Add `--check-runtime-candidate-cost` to verify cost integration without a
+large load. It tests an analyzed selective dimension, an analyzed dense
+one, and a dimension without usable statistics. It records estimated savings
+from the JOIN plan alongside actual opens and build wait. The cost model
+currently credits only small integer identity-pruning cases with complete
+partition statistics. Use the same standalone runtime toggle to verify
+results; the toggle intentionally does not alter the selected JOIN plan.

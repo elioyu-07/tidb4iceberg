@@ -643,7 +643,25 @@ func (p *PhysicalHashJoin) GetPlanCostVer2(taskType property.TaskType, option *o
 		startCost := costusage.NewCostVer2(option, cpuFactor,
 			10*3*cpuFactor.Value, // 10rows * 3func * cpuFactor
 			func() string { return fmt.Sprintf("cpu(10*3*%v)", cpuFactor) })
-		p.PlanCostVer2 = costusage.SumCostVer2(startCost, buildChildCost, probeChildCost, buildHashCost, buildFilterCost,
+		var runtimeCost costusage.CostVer2
+		if scan, ratio, filesSaved, wait := p.icebergJoinSavings(); scan != nil {
+			rows, bytes, _ := scan.icebergCostInputs()
+			netFactor := getTaskNetFactorVer2(scan, taskType)
+			// Discount data-dependent reads and opens, not fixed metadata I/O.
+			dataCost := costusage.SumCostVer2(
+				netCostVer2(option, 1, bytes, netFactor),
+				scanCostVer2(option, rows, max(bytes/max(rows, 1), 2), getTaskScanFactorVer2(scan, kv.TiKV, taskType)))
+			requestFactor := getTaskRequestFactorVer2(scan, taskType)
+			saved := ratio*dataCost.GetCost() + filesSaved*requestFactor.Value
+			waitTerm := netCostVer2(option, 1, wait, netFactor)
+			waitCost := waitTerm.GetCost()
+			if saved > waitCost {
+				runtimeCost = costusage.NewCostVer2(option, netFactor, waitCost-saved, func() string {
+					return fmt.Sprintf("icebergRuntimePruning(savedBytes=%.0f,savedFiles=%.0f,waitBytes=%.0f)", bytes*ratio, filesSaved, wait)
+				})
+			}
+		}
+		p.PlanCostVer2 = costusage.SumCostVer2(startCost, buildChildCost, probeChildCost, buildHashCost, buildFilterCost, runtimeCost,
 			costusage.DivCostVer2(costusage.SumCostVer2(probeFilterCost, probeHashCost), tidbConcurrency))
 	}
 	p.PlanCostInit = true

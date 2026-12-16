@@ -92,7 +92,7 @@ func TestIcebergRuntimePartitionProjection(t *testing.T) {
 func TestIcebergJoinCostFallback(t *testing.T) {
 	const fieldID = 20
 	est := &ScanEstimate{Files: 8, Bytes: 32 << 10, PartitionNDV: map[int64]int64{fieldID: 8}}
-	require.Equal(t, "low estimated benefit", est.RuntimePruningFallback(fieldID, 500, 8, true))
+	require.Equal(t, "high estimated partition coverage", est.RuntimePruningFallback(fieldID, 500, 8, true))
 	require.Empty(t, est.RuntimePruningFallback(fieldID, 500, 1, true))
 	est.Files = 1
 	require.Equal(t, "small candidate scan", est.RuntimePruningFallback(fieldID, 500, 8, true))
@@ -144,4 +144,21 @@ func TestIcebergIntegerDistinctUpper(t *testing.T) {
 	require.Equal(t, map[int64]int64{id: 16}, estimateIntegerNDV([]table.FileScanTask{a, a, b, n}, fields, 300))
 	require.Empty(t, estimateIntegerNDV([]table.FileScanTask{a, file("unknown", 0, 0, true, false)}, fields, 200))
 	require.Equal(t, map[int64]int64{id: 100}, estimateIntegerNDV([]table.FileScanTask{file("wide", math.MinInt64, math.MaxInt64, false, false)}, fields, 100))
+}
+
+func TestIcebergRuntimePruningSavings(t *testing.T) {
+	const id = 1
+	s := &ScanEstimate{FromFiles: true, Bytes: 10000, ScanBytes: 10000, Files: 8,
+		PartitionNDV: map[int64]int64{id: 4}, MaxIdentityPartitionBytes: map[int64]int64{id: 2500}, MaxIdentityPartitionFiles: map[int64]int64{id: 2}}
+	ratio, files, wait := s.RuntimePruningSavings(id, 2, 1, true)
+	require.Equal(t, .75, ratio)
+	require.EqualValues(t, 6, files)
+	require.EqualValues(t, 320, wait)
+	ratio, _, _ = s.RuntimePruningSavings(id, 4, 4, true)
+	require.Zero(t, ratio)
+	ratio, _, _ = s.RuntimePruningSavings(id, 2, 1, false)
+	require.Zero(t, ratio)
+	s.MaxIdentityPartitionBytes[id] = 9500
+	ratio, _, _ = s.RuntimePruningSavings(id, 2, 1, true)
+	require.Zero(t, ratio)
 }
