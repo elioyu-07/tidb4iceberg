@@ -97,6 +97,40 @@ func TestIcebergRuntimePartitionProjection(t *testing.T) {
 	require.Nil(t, projected)
 }
 
+func TestIcebergLargeBucketProjectionAcrossSpecs(t *testing.T) {
+	oldBucket := iceberg.BucketTransform{NumBuckets: 8}
+	newBucket := iceberg.BucketTransform{NumBuckets: 16}
+	projected := &RuntimeBucketProjection{narrow: true, fieldID: 1, buckets: map[int32]runtimeBucketSpec{
+		1: {fieldID: 1000, transform: oldBucket},
+		2: {fieldID: 1001, transform: newBucket},
+	}}
+	wantNew := make(map[runtimePartitionValue]struct{})
+	var keys int
+	for i := range int32(50000) {
+		value := iceberg.Optional[iceberg.Literal]{Val: iceberg.NewLiteral(i), Valid: true}
+		if oldBucket.Apply(value).Val.Any() != int32(0) {
+			continue
+		}
+		require.True(t, projected.Add(int64(i)))
+		wantNew[runtimePartitionValue{number: int64(newBucket.Apply(value).Val.Any().(int32))}] = struct{}{}
+		keys++
+		if keys == 4097 {
+			break
+		}
+	}
+	require.Equal(t, 4097, keys)
+	filter := projected.Filter()
+	require.Equal(t, map[runtimePartitionValue]struct{}{{number: 0}: {}}, filter.projected[1].values)
+	require.Equal(t, wantNew, filter.projected[2].values)
+	require.NotContains(t, filter.projected, int32(3))
+
+	projected.Reset()
+	require.Nil(t, projected.Filter().projected)
+	require.NotEmpty(t, filter.projected[1].values)
+	projected.ops = maxRuntimeProjections
+	require.False(t, projected.Add(1))
+}
+
 func TestIcebergJoinCostFallback(t *testing.T) {
 	const fieldID = 20
 	est := &ScanEstimate{Files: 8, Bytes: 32 << 10, PartitionNDV: map[int64]int64{fieldID: 8}}
