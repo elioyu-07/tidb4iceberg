@@ -14,6 +14,7 @@
 
 import argparse
 import csv
+from datetime import datetime, timezone
 import json
 import os
 import sqlite3
@@ -84,6 +85,73 @@ def metadata_location(table):
             (table,),
         ).fetchone()
         return location
+
+
+def create_timestamp_history():
+    table = "timestamp_orders"
+    qualified = f"fixture.checks.{table}"
+
+    def metadata():
+        location = metadata_location(table)
+        return location, json.loads(Path(unquote(urlsplit(location).path)).read_text())
+
+    def utc_literal(millis):
+        seconds, fraction = divmod(millis, 1000)
+        return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") + f".{fraction:03d}"
+
+    spark.sql(f"CREATE TABLE {qualified} (id BIGINT, label STRING) USING iceberg")
+    spark.sql(f"INSERT INTO {qualified} VALUES (1, 'first')")
+    _, first = metadata()
+    first_id = first["current-snapshot-id"]
+    first_ms = first["snapshot-log"][-1]["timestamp-ms"]
+
+    spark.sql(f"ALTER TABLE {qualified} RENAME COLUMN label TO status")
+    spark.sql(f"INSERT INTO {qualified} VALUES (2, 'second')")
+    _, second = metadata()
+    second_id = second["current-snapshot-id"]
+    second_ms = second["snapshot-log"][-1]["timestamp-ms"]
+
+    spark.sql(f"CALL fixture.system.rollback_to_snapshot('checks.{table}', {first_id})").collect()
+    rollback_location, rollback = metadata()
+    rollback_ms = rollback["snapshot-log"][-1]["timestamp-ms"]
+    assert rollback["current-snapshot-id"] == first_id
+    assert first_ms < second_ms < rollback_ms
+
+    cases = []
+    for name, millis, column, snapshot, expected in (
+        ("first_commit", first_ms, "label", first_id, ["1 first"]),
+        ("before_second_commit", second_ms - 1, "label", first_id, ["1 first"]),
+        ("second_commit", second_ms, "status", second_id, ["1 first", "2 second"]),
+        ("before_rollback", rollback_ms - 1, "status", second_id, ["1 first", "2 second"]),
+        ("rollback", rollback_ms, "label", first_id, ["1 first"]),
+    ):
+        rows = spark.sql(
+            f"SELECT id, {column} FROM {qualified} TIMESTAMP AS OF '{utc_literal(millis)}' ORDER BY id"
+        ).collect()
+        rows = [f"{row.id} {row[column]}" for row in rows]
+        assert rows == expected, name
+        cases.append(dict(name=name, millis=millis, column=column, snapshot=snapshot, rows=rows))
+
+    # Use the rollback metadata to exercise commits whose history entries have
+    # the same millisecond. Spark's Iceberg implementation uses the last entry.
+    tie = Path(unquote(urlsplit(rollback_location).path)).with_name("timestamp-tie.metadata.json")
+    rollback["snapshot-log"][-1]["timestamp-ms"] = second_ms
+    tie.write_text(json.dumps(rollback))
+
+    jvm = spark.sparkContext._jvm
+    iceberg_table = jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, qualified)
+    # Keep the old data files because the pre-expiration fixture still reads them.
+    iceberg_table.expireSnapshots().expireSnapshotId(second_id).cleanExpiredFiles(False).commit()
+    expired_location, expired = metadata()
+    assert all(entry["snapshot-id"] != second_id for entry in expired["snapshot-log"])
+    assert all(snapshot["snapshot-id"] != second_id for snapshot in expired["snapshots"])
+
+    (root / "timestamp-history.json").write_text(json.dumps(dict(
+        metadata_location=rollback_location,
+        expired_location=expired_location,
+        tie_location=tie.as_uri(),
+        cases=cases,
+    ), indent=2) + "\n")
 
 
 def create():
@@ -449,6 +517,7 @@ def create():
     runtime_cases[-1].update(rows=["1", "2"], reference="unfiltered SQL semantics")
 
     (root / "runtime-cases.json").write_text(json.dumps(runtime_cases, indent=2) + "\n")
+    create_timestamp_history()
     (root / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
     if opts.stage_smoke_s3:
         stage_smoke(cases)

@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
@@ -87,6 +88,36 @@ func TestIcebergSparkParity(t *testing.T) {
 		tables[tc.Name] = loadResponse{Location: tc.MetadataLocation, Metadata: metadata}
 		history[tc.Table] = "history_" + tc.Table
 		tables[history[tc.Table]] = tables[tc.Name]
+	}
+
+	var timestampHistory struct {
+		MetadataLocation string `json:"metadata_location"`
+		ExpiredLocation  string `json:"expired_location"`
+		TieLocation      string `json:"tie_location"`
+		Cases            []struct {
+			Name     string
+			Millis   int64
+			Column   string
+			Snapshot int64
+			Rows     []string
+		}
+	}
+	data, err = os.ReadFile(filepath.Join(dir, "timestamp-history.json"))
+	if err == nil {
+		require.NoError(t, json.Unmarshal(data, &timestampHistory))
+		for name, location := range map[string]string{
+			"time_history": timestampHistory.MetadataLocation,
+			"time_expired": timestampHistory.ExpiredLocation,
+			"time_tie":     timestampHistory.TieLocation,
+		} {
+			path, err := url.Parse(location)
+			require.NoError(t, err)
+			metadata, err := os.ReadFile(path.Path)
+			require.NoError(t, err)
+			tables[name] = loadResponse{Location: location, Metadata: metadata}
+		}
+	} else {
+		require.ErrorIs(t, err, os.ErrNotExist)
 	}
 
 	const tablePath = "/v1/namespaces/checks/tables/"
@@ -256,6 +287,65 @@ func TestIcebergSparkParity(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("timestamp_history", func(t *testing.T) {
+		if _, ok := tables["time_history"]; !ok {
+			t.Skip("regenerate Spark fixtures for timestamp history")
+		}
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+		tk.MustExec("set time_zone = '+00:00'")
+		const historyTable = qualifier + "time_history"
+		atClause := func(instant time.Time, layout string) string {
+			return " FOR TIMESTAMP AS OF '" + instant.Format(layout) + "'"
+		}
+		query := func(column, table string, instant time.Time, layout string) string {
+			return "SELECT id, " + column + " FROM " + table + atClause(instant, layout) + " ORDER BY id"
+		}
+		for _, tc := range timestampHistory.Cases {
+			t.Run(tc.Name, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+				tk.MustExec("set time_zone = '+00:00'")
+				instant := time.UnixMilli(tc.Millis).UTC()
+				tk.MustQuery(query(tc.Column, historyTable, instant, "2006-01-02 15:04:05.000")).Check(testkit.Rows(tc.Rows...))
+				tableAtTime := historyTable + atClause(instant, time.RFC3339Nano)
+				require.Contains(t, tk.MustQuery("EXPLAIN SELECT id FROM "+tableAtTime).String(),
+					fmt.Sprintf("snapshot:%d", tc.Snapshot))
+				for _, show := range []string{"SHOW ICEBERG FILES FROM ", "SHOW ICEBERG PARTITIONS FROM "} {
+					byID := fmt.Sprintf("%s FOR VERSION AS OF %d", historyTable, tc.Snapshot)
+					require.ElementsMatch(t, tk.MustQuery(show+byID).Rows(), tk.MustQuery(show+tableAtTime).Rows())
+				}
+			})
+		}
+		require.Len(t, timestampHistory.Cases, 5)
+		first := time.UnixMilli(timestampHistory.Cases[0].Millis).UTC()
+		second := time.UnixMilli(timestampHistory.Cases[2].Millis).UTC()
+		rollback := time.UnixMilli(timestampHistory.Cases[4].Millis).UTC()
+		tk.MustQuery("SELECT a.label, b.status FROM " + historyTable + atClause(first, time.RFC3339Nano) +
+			" a JOIN " + historyTable + atClause(second, time.RFC3339Nano) + " b ON a.id < b.id").Check(testkit.Rows("first second"))
+		tk.MustQuery(query("label", qualifier+"time_tie", second, time.RFC3339Nano)).Check(testkit.Rows("1 first"))
+		tk.MustContainErrMsg(query("label", qualifier+"time_expired", second, time.RFC3339Nano), "no retained Iceberg snapshot")
+		tk.MustQuery(query("label", qualifier+"time_expired", rollback, time.RFC3339Nano)).Check(testkit.Rows("1 first"))
+		tk.MustContainErrMsg(query("label", historyTable, first.Add(-time.Microsecond), time.RFC3339Nano), "no retained Iceberg snapshot")
+		tk.MustContainErrMsg("SELECT id FROM "+historyTable+" FOR TIMESTAMP AS OF '2026-02-30 12:00:00'", "invalid Iceberg timestamp")
+
+		tk.MustExec("SET time_zone = '+08:00'")
+		local := second.In(time.FixedZone("UTC+08:00", 8*60*60))
+		tk.MustQuery(query("status", historyTable, local, "2006-01-02 15:04:05.000")).Check(testkit.Rows("1 first", "2 second"))
+		tk.MustQuery(query("status", historyTable, second, time.RFC3339Nano)).Check(testkit.Rows("1 first", "2 second"))
+		tk.MustExec("SET time_zone = 'America/New_York'")
+		tk.MustContainErrMsg("SELECT id FROM "+historyTable+" FOR TIMESTAMP AS OF '2026-03-08 02:30:00'", "invalid Iceberg timestamp")
+
+		tk.MustExec("CREATE USER 'timestamp_reader'@'%'")
+		reader := testkit.NewTestKit(t, store)
+		require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "timestamp_reader", Hostname: "localhost"}, nil, nil, nil))
+		reader.MustGetErrCode(query("status", historyTable, second, time.RFC3339Nano), mysql.ErrTableaccessDenied)
+		reader.MustGetErrCode("SHOW ICEBERG FILES FROM "+historyTable+atClause(second, time.RFC3339Nano), mysql.ErrTableaccessDenied)
+		tk.MustExec("GRANT SELECT ON " + historyTable + " TO 'timestamp_reader'@'%'")
+		reader.MustQuery(query("status", historyTable, second, time.RFC3339Nano)).Check(testkit.Rows("1 first", "2 second"))
+		tk.MustExec("DROP USER 'timestamp_reader'@'%'")
+	})
 
 	t.Run("nested_scalar_reads", func(t *testing.T) {
 		if _, ok := tables["nested_current"]; !ok {

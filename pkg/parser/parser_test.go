@@ -7328,6 +7328,10 @@ func TestExternalTableVersions(t *testing.T) {
 		{"select v.id from orders for /* version */ version as of '20261214012301' v", true, "SELECT `v`.`id` FROM `orders` FOR VERSION AS OF '20261214012301' AS `v`"},
 		{"select version(), snapshots from version for update", true, "SELECT VERSION(),`snapshots` FROM `version` FOR UPDATE"},
 		{"select * from orders for version as of null", false, ""},
+		{"select o.id from lake.sales.orders for /* history */ timestamp as of '2026-12-15 18:00:00.123' o", true, "SELECT `o`.`id` FROM `lake`.`sales`.`orders` FOR TIMESTAMP AS OF '2026-12-15 18:00:00.123' AS `o`"},
+		{"show iceberg files from lake.sales.orders for timestamp as of '2026-12-15T18:00:00+08:00'", true, "SHOW ICEBERG FILES FROM `lake`.`sales`.`orders` FOR TIMESTAMP AS OF '2026-12-15T18:00:00+08:00'"},
+		{"show iceberg partitions from lake.sales.orders for timestamp as of '2026-12-15T10:00:00Z'", true, "SHOW ICEBERG PARTITIONS FROM `lake`.`sales`.`orders` FOR TIMESTAMP AS OF '2026-12-15T10:00:00Z'"},
+		{"select * from lake.sales.orders for timestamp as of 1760000000", false, ""},
 	}, false)
 }
 

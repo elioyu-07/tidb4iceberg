@@ -342,17 +342,28 @@ func (n *TableName) restoreIndexHints(ctx *format.RestoreCtx) error {
 	return nil
 }
 
-// TableVersion is the literal in a FOR VERSION AS OF clause.
+// TableVersion selects an external table snapshot by ID, tag, or timestamp.
 type TableVersion struct {
-	Value  string
-	Quoted bool
+	Value     string
+	Quoted    bool
+	Timestamp bool
+}
+
+// Clause returns the SQL clause that introduces this selector.
+func (v *TableVersion) Clause() string {
+	if v.Timestamp {
+		return "FOR TIMESTAMP AS OF"
+	}
+	return "FOR VERSION AS OF"
 }
 
 func (n *TableName) restoreVersion(ctx *format.RestoreCtx) {
 	if n.Version == nil {
 		return
 	}
-	ctx.WriteKeyWord(" FOR VERSION AS OF ")
+	ctx.WritePlain(" ")
+	ctx.WriteKeyWord(n.Version.Clause())
+	ctx.WritePlain(" ")
 	if n.Version.Quoted {
 		ctx.WriteString(n.Version.Value)
 	} else {

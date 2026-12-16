@@ -363,6 +363,15 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
             f'FOR VERSION AS OF {case["snapshot"]} ORDER BY id'
         )
         check_results(client, output, historical, ["\t".join(row) for row in case["rows"]])
+    previous_ms = responses[0]["metadata"]["snapshot-log"][-1]["timestamp-ms"]
+    seconds, fraction = divmod(previous_ms, 1000)
+    previous_time = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    historical_table = f"reporting.checks.v2_pos FOR TIMESTAMP AS OF '{previous_time}.{fraction:03d}Z'"
+    check_results(client, output, f"SELECT id, category FROM {historical_table} ORDER BY id",
+                  ["\t".join(row) for row in cases[0]["rows"]])
+    check_results(client, output,
+                  f"SELECT o.id FROM {historical_table} o JOIN test.native_orders n ON o.id=n.id ORDER BY o.id",
+                  ["2", "3"])
     check_results(
         client, output, "EXECUTE orders USING @min_id",
         [row[0] for row in cases[1]["rows"] if int(row[0]) >= 2],
@@ -595,7 +604,8 @@ def main():
     except (Exception, KeyboardInterrupt):
         print(f"Smoke test logs: {output_dir}", flush=True)
         raise
-    print(f"PASS: named Iceberg Catalog discovery and grants, TiKV JOIN, token rotation, historical reads, and prepared snapshot refresh ({output_dir})")
+    print(f"PASS: named Iceberg Catalog discovery and grants, TiKV JOIN, token rotation, historical reads by ID and timestamp, "
+          f"and prepared snapshot refresh ({output_dir})")
 
 
 if __name__ == "__main__":
