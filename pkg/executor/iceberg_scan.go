@@ -94,7 +94,7 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 	e.runtimeKeys, e.buildWait = 0, 0
 	e.metadataCount = nil
 	e.skipScan = false
-	e.stats = &icebergcatalog.ScanStats{}
+	e.stats = &icebergcatalog.ScanStats{ProfileRowGroups: vars.StmtCtx.InExplainAnalyzeStmt}
 	if vars.StmtCtx.MemTracker != nil {
 		e.memTracker = memory.NewTracker(e.ID(), -1)
 		e.memTracker.AttachTo(vars.StmtCtx.MemTracker)
@@ -362,7 +362,7 @@ func (e *icebergScanExec) Close() error {
 			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
 			runtimePlanning: e.stats.RuntimePlanning, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
-			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes, plannedScanBytes: e.stats.PlannedScanBytes, plannedUniqueDataFiles: e.stats.PlannedUniqueDataFiles,
+			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes, plannedScanBytes: e.stats.PlannedScanBytes, layers: e.stats.Layers(), plannedUniqueDataFiles: e.stats.PlannedUniqueDataFiles,
 			readConcurrency: e.stats.ReadConcurrency, metadataCount: e.metadataCount != nil,
 		})
 	}
@@ -495,6 +495,7 @@ func withIcebergMetadataCount(agg, child exec.Executor, plan *plannercore.Physic
 }
 
 type icebergRuntimeStats struct {
+	layers                                   icebergcatalog.ScanLayers
 	firstIO, planTime                        time.Duration
 	plannedDataBytes                         int64
 	plannedScanBytes, plannedUniqueDataFiles int64
@@ -512,6 +513,8 @@ func (s *icebergRuntimeStats) String() string {
 	info := fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d, plan_time: %s, planned_data_bytes: %d, readers: %d",
 		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow, execdetails.FormatDuration(s.planTime), s.plannedDataBytes, s.readConcurrency)
 	info += fmt.Sprintf(", planned_unique_data_files: %d, planned_scan_bytes: %d", s.plannedUniqueDataFiles, s.plannedScanBytes)
+	info += fmt.Sprintf(", manifest_list_opens: %d, manifest_opens: %d, manifest_bytes: %d, footer_reads: %d, footer_bytes: %d, footer_time: %s", s.layers.ManifestListOpens, s.layers.ManifestOpens, s.layers.ManifestBytes, s.layers.FooterReads, s.layers.FooterBytes, execdetails.FormatDuration(s.layers.FooterTime))
+	info += fmt.Sprintf(", footer_profiled_files: %d, row_groups_total: %d, row_groups_touched: %d", s.layers.FooterProfiledFiles, s.layers.RowGroupsTotal, s.layers.RowGroupsTouched)
 	if s.metadataCount {
 		info += ", metadata_count: true"
 	}
@@ -538,6 +541,15 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.plannedDataBytes += n.plannedDataBytes
 	s.plannedScanBytes += n.plannedScanBytes
 	s.plannedUniqueDataFiles += n.plannedUniqueDataFiles
+	s.layers.ManifestListOpens += n.layers.ManifestListOpens
+	s.layers.ManifestOpens += n.layers.ManifestOpens
+	s.layers.ManifestBytes += n.layers.ManifestBytes
+	s.layers.FooterReads += n.layers.FooterReads
+	s.layers.FooterBytes += n.layers.FooterBytes
+	s.layers.FooterTime += n.layers.FooterTime
+	s.layers.FooterProfiledFiles += n.layers.FooterProfiledFiles
+	s.layers.RowGroupsTotal += n.layers.RowGroupsTotal
+	s.layers.RowGroupsTouched += n.layers.RowGroupsTouched
 	s.readConcurrency = max(s.readConcurrency, n.readConcurrency)
 	s.metadataCount = s.metadataCount && n.metadataCount
 	s.files += n.files

@@ -18,6 +18,7 @@ import argparse
 import contextlib
 from datetime import datetime, timezone
 from contextlib import closing
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -146,10 +147,72 @@ def check_partition_pruning(client, output, case):
     print(f"{case['name']}: scan tasks {full_files} -> {files}, file opens {full_opens} -> {opens}")
 
 
+class ReadTrace:
+    """Count actual TiDB S3 HTTP requests on loopback, without logging headers."""
+
+    def __init__(self, stack, upstream_port):
+        self.requests = []
+        self.lock = threading.Lock()
+        trace = self
+
+        class Proxy(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.relay()
+
+            def do_HEAD(self):
+                self.relay()
+
+            def relay(self):
+                upstream = HTTPConnection("127.0.0.1", upstream_port, timeout=20)
+                try:
+                    # Preserve the signed host and path for the test S3 backend.
+                    upstream.request(self.command, self.path, headers=dict(self.headers.items()))
+                    response = upstream.getresponse()
+                    self.send_response(response.status)
+                    for key, value in response.getheaders():
+                        if key.lower() not in ("transfer-encoding", "connection"):
+                            self.send_header(key, value)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    size = 0
+                    if self.command == "GET":
+                        while data := response.read(65536):
+                            self.wfile.write(data)
+                            size += len(data)
+                    with trace.lock:
+                        trace.requests.append(dict(method=self.command, object=urlsplit(self.path).path,
+                                                   byte_range=self.headers.get("Range"), size=size,
+                                                   status=response.status))
+                except (ConnectionError, TimeoutError):
+                    self.close_connection = True
+                finally:
+                    upstream.close()
+
+            def log_message(self, *_):
+                pass
+
+        http = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Proxy))
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        stack.callback(http.shutdown)
+        self.endpoint = f"http://127.0.0.1:{http.server_port}"
+
+    def mark(self):
+        with self.lock:
+            return len(self.requests)
+
+    def since(self, start):
+        with self.lock:
+            return self.requests[start:].copy()
+
+
 def runtime_scan_stats(plan):
     scan, = (line for line in plan if "[iceberg]" in line and "iceberg: {" in line)
     result = {}
-    for name in ("files", "opens", "read_bytes", "data_files_opened", "data_read_bytes", "build_keys", "matched_partitions", "dropped_tasks"):
+    for name in ("files", "opens", "read_bytes", "data_files_opened", "data_read_bytes", "build_keys", "matched_partitions", "dropped_tasks",
+                 "manifest_list_opens", "manifest_opens", "manifest_bytes", "footer_reads", "footer_bytes",
+                 "footer_profiled_files", "row_groups_total", "row_groups_touched"):
         value = re.search(rf"\b{name}: (\d+)", scan)
         if value:
             result[name] = int(value[1])
@@ -160,7 +223,7 @@ def runtime_scan_stats(plan):
     return result
 
 
-def check_runtime_cases(client, output, runtime_cases, output_dir):
+def check_runtime_cases(client, output, runtime_cases, output_dir, trace=None):
     results = {}
     for case in runtime_cases:
         name = case["name"]
@@ -184,8 +247,14 @@ def check_runtime_cases(client, output, runtime_cases, output_dir):
             if sorted(rows) != case["rows"]:
                 raise RuntimeError(f"{name} {mode}: JOIN multiset {sorted(rows)} != {reference} {case['rows']}")
             plan = read_query_results(client, output, "EXPLAIN " + statement)
+            marker = trace.mark() if trace is not None else None
             analyzed = read_query_results(client, output, "EXPLAIN ANALYZE " + statement)
-            result[mode] = dict(plan=plan, analyzed=analyzed, stats=runtime_scan_stats(analyzed), rows=rows)
+            requests = trace.since(marker) if trace is not None else []
+            probe = [line.split("\t")[2] for line in analyzed if "(Probe)" in line.split("\t")[0]]
+            entry = dict(plan=plan, analyzed=analyzed, stats=runtime_scan_stats(analyzed), rows=rows,
+                         iceberg_join_probe_rows=int(probe[0]) if len(probe) == 1 and probe[0].isdigit() else None,
+                         storage_requests=requests)
+            result[mode] = entry
         opens = [result[mode]["stats"]["data_files_opened"] for mode in ("OFF", "ON")]
         fallback = case.get("fallback")
         on_stats = result["ON"]["stats"]
@@ -202,9 +271,20 @@ def check_runtime_cases(client, output, runtime_cases, output_dir):
             metrics = [result[mode]["stats"] for mode in ("OFF", "ON")]
             # This case has neither delete files nor other file opens:
             # the difference is manifest lists + data manifest reads.
-            manifests = [m["opens"] - m["data_files_opened"] - 1 for m in metrics]
+            # Cross-check explicit classification against the independent
+            # probe's known object counts for this fixture.
+            manifests = [m.get("manifest_opens", m["opens"] - m["data_files_opened"] - 1) for m in metrics]
+            if all("manifest_opens" in m for m in metrics):
+                if manifests != [m["opens"] - m["data_files_opened"] - 1 for m in metrics]:
+                    raise RuntimeError(f"{name}: manifest counter does not reconcile")
             if manifests != planned or on_stats.get("runtime_stage") != "manifest planning":
                 raise RuntimeError(f"{name}: wanted data-manifest opens {planned}, got {manifests}")
+            if trace is not None:
+                for mode, data in result.items():
+                    gets = [r for r in data["storage_requests"] if r["method"] == "GET" and 200 <= r["status"] < 300]
+                    paths = {r["object"] for r in gets if r["object"].endswith(".parquet")}
+                    if len(paths) != data["stats"]["data_files_opened"] or not any(r["byte_range"] for r in gets):
+                        raise RuntimeError(f"{name} {mode}: independent GET/Range trace disagrees with data-file count")
             print(f"{name}: data-manifest opens {manifests[0]} -> {manifests[1]}", flush=True)
         results[name] = result
         (output_dir / "runtime-results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
@@ -268,7 +348,7 @@ def check_optimizer_gate(client, output, runtime_cases, output_dir):
 
 
 def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root, pruning_cases,
-                   runtime_cases, output_dir, compare_config=None):
+                   runtime_cases, output_dir, compare_config=None, trace=None):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -397,7 +477,7 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
             ["3"],
         )
 
-    check_runtime_cases(client, output, runtime_cases, output_dir)
+    check_runtime_cases(client, output, runtime_cases, output_dir, trace)
     check_optimizer_gate(client, output, runtime_cases, output_dir)
     if compare_config is not None:
         from oceanbase_join_compare import CASES, collect
@@ -550,6 +630,7 @@ def run(args, output_dir):
         for name, location in staged["metadata"].items():
             responses[name] = load_catalog_response(store, location, cases_by_name[name])
 
+        trace = ReadTrace(stack, s3_port) if args.trace_object_reads else None
         pd = start("pd-server", "--name=smoke", "--data-dir=pd", f"--client-urls={pd_url}",
                    f"--advertise-client-urls={pd_url}", f"--peer-urls={peer_url}",
                    f"--advertise-peer-urls={peer_url}", f"--initial-cluster=smoke={peer_url}",
@@ -569,7 +650,7 @@ def run(args, output_dir):
                      f"-status={sql_status}", "-config=tidb.toml", "-L=warn",
                      env=dict(os.environ, SSL_CERT_FILE=str(cert), AWS_REGION="us-east-1",
                               AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret,
-                              AWS_ENDPOINT_URL_S3=endpoint, AWS_EC2_METADATA_DISABLED="true"))
+                              AWS_ENDPOINT_URL_S3=trace.endpoint if trace else endpoint, AWS_EC2_METADATA_DISABLED="true"))
         mysql = [args.mysql, "--no-defaults", "--protocol=TCP", "-h", "127.0.0.1",
                  "-P", str(sql_port), "-u", "root", "-N", "-B", "--comments", "--default-character-set=utf8mb4"]
 
@@ -586,7 +667,7 @@ def run(args, output_dir):
                                   full_rows={name: [str(row[0]) for row in cases_by_name[name]["rows"]] for name in runtime_names})
         exercise_mysql(
             stack, mysql, logs, cases, [responses[case["name"]] for case in cases],
-            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir, compare_config,
+            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir, compare_config, trace,
         )
 
 
@@ -595,6 +676,7 @@ def main():
     parser.add_argument("--fixture-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--bin-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--rustfs", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--trace-object-reads", action="store_true", help="cross-check TiDB scan counters at the S3 HTTP boundary")
     parser.add_argument("--compare-tidb", action="store_true", help="also validate the TiDB side of the external comparison runner")
     parser.add_argument("--mysql", default="mysql", help="MySQL-compatible command-line client")
     args = parser.parse_args()

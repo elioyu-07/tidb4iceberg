@@ -263,3 +263,18 @@ Reconcile the recorded query windows with object-store GET/range traces,
 counting distinct **data** paths and bytes separately from metadata and deletes.
 Seeing a filter in `EXPLAIN` alone is not evidence that the engine avoided
 opening files. An OceanBase V5.0.1 Iceberg test endpoint is still required.
+
+### Layered scan I/O diagnostics
+
+`EXPLAIN ANALYZE` separates logical manifest-list/manifest opens and bytes,
+actual unique data paths read, and Parquet footer range calls/bytes/wait.
+`footer_profiled_files` is coverage for the row-group diagnostics. The
+`row_groups_touched` counter counts overlapping read ranges on profiled data
+files, not row groups decoded or skipped by a predicate. Unrecognized or
+oversized footers are not profiled. Only use full vs filtered differences
+when both scan the same set of files and have complete profiling coverage.
+
+Run `readonly_smoke.py --trace-object-reads ...` to compare those counters
+with real RustFS GET and Range requests on an isolated loopback cluster. The
+trace keeps object paths, response sizes and ranges, not auth headers. It also
+records the hash probe input rows separately from the scan I/O counters.

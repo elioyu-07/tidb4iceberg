@@ -15,8 +15,10 @@
 package icebergcatalog
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +38,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/iceberg-go"
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/io/gocloud/blobfs"
@@ -209,6 +212,9 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFil
 		return nil, err
 	}
 	fsys.stats = stats
+	if snap := s.Snapshot(); snap != nil {
+		fsys.manifestList = snap.ManifestList
+	}
 	pinned := s.pinnedTable(fsys)
 	options := []table.ScanOption{table.WithSelectedFields(fields...), table.WithRowFilter(filter),
 		table.WithArrowBatchSize(batchSize), table.WithSnapshotID(s.snapshotID), table.WithScanPlanningMode(table.ScanPlanningLocal)}
@@ -222,6 +228,7 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFil
 	scan := pinned.Scan(planningOptions...)
 	started := time.Now()
 	tasks, err := scan.PlanFiles(ctx)
+	fsys.readPhase.Store(true)
 	if err != nil {
 		_ = scan.Close()
 		_ = closer.Close()
@@ -319,7 +326,7 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 			stats.ReadConcurrency = workers
 		}
 		// Classify against the tasks, not the path suffix: deletes are also Parquet.
-		p.fsys.dataPaths = make(map[string]struct{}, len(tasks))
+		p.fsys.dataPaths = make(map[string]int64, len(tasks))
 		for _, task := range tasks {
 			location := task.File.FilePath()
 			if p.fsys.root.Scheme == "file" {
@@ -329,7 +336,7 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 				}
 				location = u.Path
 			}
-			p.fsys.dataPaths[location] = struct{}{}
+			p.fsys.dataPaths[location] = task.File.FileSizeBytes()
 		}
 	}
 	schema, records, err := scan.ReadTasks(p.ctx, tasks)
@@ -418,7 +425,9 @@ type rootedIcebergIO struct {
 	open              func(string) (icebergio.File, error)
 	stats             *ScanStats
 	estimateRemaining *atomic.Int64
-	dataPaths         map[string]struct{}
+	dataPaths         map[string]int64
+	manifestList      string
+	readPhase         atomic.Bool
 	openedData        sync.Map
 }
 
@@ -507,9 +516,25 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 		return nil, err
 	}
 	isData := false
+	var size int64
+	meta := scanObjectOther
 	if fsys.stats != nil {
 		fsys.stats.opens.Add(1)
-		if _, isData = fsys.dataPaths[location]; isData {
+		if !fsys.readPhase.Load() {
+			phasePath := fsys.manifestList
+			if fsys.root.Scheme == "file" {
+				if parsed, err := url.Parse(phasePath); err == nil {
+					phasePath = parsed.Path
+				}
+			}
+			if phasePath == location {
+				meta = scanObjectManifestList
+			} else {
+				meta = scanObjectManifest
+			}
+			fsys.stats.metaOpens[meta].Add(1)
+		}
+		if size, isData = fsys.dataPaths[location]; isData {
 			if _, seen := fsys.openedData.LoadOrStore(location, struct{}{}); !seen {
 				fsys.stats.dataOpened.Add(1)
 			}
@@ -518,7 +543,7 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 	if fsys.stats == nil && fsys.s3Context == nil {
 		return file, nil
 	}
-	return &icebergScanFile{File: file, stats: fsys.stats, s3Context: fsys.s3Context, isData: isData}, nil
+	return &icebergScanFile{File: file, stats: fsys.stats, s3Context: fsys.s3Context, isData: isData, size: size, objectKind: meta, path: location}, nil
 }
 
 func (*rootedIcebergIO) Remove(string) error { return errors.New("Iceberg data-root is read-only") }
@@ -536,14 +561,118 @@ type ScanStats struct {
 	RuntimeFallback        string
 	RuntimeDroppedTasks    int
 
-	started       time.Time
-	firstIO       atomic.Int64
-	opens         atomic.Int64
-	dataOpened    atomic.Int64
-	dataBytesRead atomic.Int64
-	bytesRead     atomic.Int64
-	allocated     atomic.Int64
-	peakAllocated atomic.Int64
+	started          time.Time
+	firstIO          atomic.Int64
+	opens            atomic.Int64
+	dataOpened       atomic.Int64
+	dataBytesRead    atomic.Int64
+	bytesRead        atomic.Int64
+	allocated        atomic.Int64
+	peakAllocated    atomic.Int64
+	metaOpens        [3]atomic.Int64
+	metaBytes        [3]atomic.Int64
+	footerReads      atomic.Int64
+	footerBytes      atomic.Int64
+	footerNanos      atomic.Int64
+	ProfileRowGroups bool     // diagnostic only; decode already-read footer bytes, never fetch twice
+	groupProfiles    sync.Map // path -> *groupReadProfile
+}
+
+type scanObjectKind int
+
+const (
+	scanObjectOther scanObjectKind = iota
+	scanObjectManifestList
+	scanObjectManifest
+)
+
+// ScanLayers profiles requests made through the file interface, not HTTP retry
+// attempts. Footer reads cover recognized Parquet footer ranges on data files.
+type ScanLayers struct {
+	FooterProfiledFiles, RowGroupsTotal, RowGroupsTouched int64
+	ManifestListOpens, ManifestOpens, ManifestBytes       int64
+	FooterReads, FooterBytes                              int64
+	FooterTime                                            time.Duration
+}
+
+// Layers returns the planning and Parquet footer counters for this scan.
+func (s *ScanStats) Layers() ScanLayers {
+	out := ScanLayers{ManifestListOpens: s.metaOpens[scanObjectManifestList].Load(), ManifestOpens: s.metaOpens[scanObjectManifest].Load(),
+		ManifestBytes: s.metaBytes[scanObjectManifestList].Load() + s.metaBytes[scanObjectManifest].Load(), FooterReads: s.footerReads.Load(),
+		FooterBytes: s.footerBytes.Load(), FooterTime: time.Duration(s.footerNanos.Load())}
+	s.groupProfiles.Range(func(_, value any) bool {
+		p := value.(*groupReadProfile)
+		out.FooterProfiledFiles++
+		out.RowGroupsTotal += int64(len(p.starts))
+		for i := range p.touched {
+			if p.touched[i].Load() {
+				out.RowGroupsTouched++
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// Diagnostic proxy: a compressed column range request overlapping a known
+// row group marks it as touched. This is not a count of decoded groups: a
+// read-ahead request or dictionary probe may touch a group never decoded.
+type groupReadProfile struct {
+	starts, ends []int64
+	touched      []atomic.Bool
+}
+
+func (s *ScanStats) profileFooter(path string, raw []byte, boundary int64) {
+	// Bound diagnostic overhead and do not parse an encrypted footer here.
+	if len(raw) > 4<<20 {
+		return
+	}
+	if _, exists := s.groupProfiles.Load(path); exists {
+		return
+	}
+	defer func() { // failures in optional diagnostics may not fail a scan
+		_ = recover()
+	}()
+	footer, err := metadata.NewFileMetaData(raw, nil)
+	if err != nil || footer.IsSetEncryptionAlgorithm() || footer.NumRowGroups() > 4096 {
+		return
+	}
+	profile := &groupReadProfile{}
+	for group := 0; group < footer.NumRowGroups(); group++ {
+		rg := footer.RowGroup(group)
+		start, end := boundary, int64(0)
+		for col := 0; col < rg.NumColumns(); col++ {
+			c, err := rg.ColumnChunk(col)
+			if err != nil || c.FilePath() != "" {
+				return
+			}
+			offset := c.DataPageOffset()
+			if c.HasDictionaryPage() {
+				offset = min(offset, c.DictionaryPageOffset())
+			}
+			length := c.TotalCompressedSize()
+			if offset < 4 || offset >= boundary || length <= 0 || length > boundary-offset {
+				return
+			}
+			start, end = min(start, offset), max(end, offset+length)
+		}
+		if start >= end || len(profile.ends) > 0 && start < profile.ends[len(profile.ends)-1] {
+			return
+		}
+		profile.starts = append(profile.starts, start)
+		profile.ends = append(profile.ends, end)
+	}
+	profile.touched = make([]atomic.Bool, len(profile.starts))
+	s.groupProfiles.LoadOrStore(path, profile)
+}
+
+func (p *groupReadProfile) mark(offset, length int64) {
+	i, _ := slices.BinarySearch(p.ends, offset)
+	for ; i < len(p.starts) && p.starts[i] < offset+length; i++ {
+		if p.ends[i] > offset {
+			p.touched[i].Store(true)
+		}
+	}
 }
 
 // Snapshot returns metrics collected once an executor closes the scan.
@@ -562,9 +691,14 @@ func (s *ScanStats) ArrowBytes() int64 { return s.allocated.Load() }
 
 type icebergScanFile struct {
 	icebergio.File
-	stats     *ScanStats
-	s3Context context.Context
-	isData    bool
+	stats       *ScanStats
+	s3Context   context.Context
+	isData      bool
+	size        int64
+	objectKind  scanObjectKind
+	path        string
+	plainFooter atomic.Bool
+	footerStart atomic.Int64
 }
 
 func (f *icebergScanFile) Read(p []byte) (int, error) {
@@ -577,6 +711,7 @@ func (f *icebergScanFile) Read(p []byte) (int, error) {
 	n, err := f.File.Read(p)
 	if f.stats != nil {
 		f.stats.bytesRead.Add(int64(n))
+		f.stats.metaBytes[f.objectKind].Add(int64(n))
 		if f.isData {
 			f.stats.dataBytesRead.Add(int64(n))
 		}
@@ -591,9 +726,34 @@ func (f *icebergScanFile) ReadAt(p []byte, offset int64) (int, error) {
 		}
 		defer icebergS3Operations.Release(1)
 	}
+	var start time.Time
+	lower := f.footerStart.Load()
+	if f.stats != nil && f.isData && (offset >= f.size-8 || lower > 0 && offset >= lower) {
+		start = time.Now()
+	}
 	n, err := f.File.ReadAt(p, offset)
+	if !start.IsZero() && n > 0 {
+		if offset == f.size-8 && n == 8 && (bytes.Equal(p[4:8], []byte("PAR1")) || bytes.Equal(p[4:8], []byte("PARE"))) {
+			f.plainFooter.Store(bytes.Equal(p[4:8], []byte("PAR1")))
+			lower = max(0, f.size-8-int64(binary.LittleEndian.Uint32(p[:4])))
+			f.footerStart.Store(lower)
+		}
+		if lower > 0 && offset >= lower {
+			f.stats.footerReads.Add(1)
+			f.stats.footerBytes.Add(int64(n))
+			f.stats.footerNanos.Add(time.Since(start).Nanoseconds())
+			if f.stats.ProfileRowGroups && f.plainFooter.Load() && offset == lower && int64(n) == f.size-8-lower {
+				f.stats.profileFooter(f.path, p[:n], lower)
+			}
+		}
+	} else if f.stats != nil && f.isData && f.stats.ProfileRowGroups && n > 0 {
+		if profile, ok := f.stats.groupProfiles.Load(f.path); ok {
+			profile.(*groupReadProfile).mark(offset, int64(n))
+		}
+	}
 	if f.stats != nil {
 		f.stats.bytesRead.Add(int64(n))
+		f.stats.metaBytes[f.objectKind].Add(int64(n))
 		if f.isData {
 			f.stats.dataBytesRead.Add(int64(n))
 		}

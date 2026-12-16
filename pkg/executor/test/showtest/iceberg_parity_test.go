@@ -278,6 +278,18 @@ func TestIcebergSparkParity(t *testing.T) {
 				if tc.CompareRowGroupIO {
 					full := tk.MustQuery(fmt.Sprintf("explain analyze select %s from %s", projection, alias)).String()
 					require.Contains(t, full, "files: 1,")
+					require.Contains(t, full, "footer_profiled_files: 1,")
+					require.Contains(t, plan, "footer_profiled_files: 1,")
+					touched := regexp.MustCompile(`row_groups_touched: (\d+)`)
+					groups := func(text string) int {
+						parts := touched.FindStringSubmatch(text)
+						require.Len(t, parts, 2)
+						n, err := strconv.Atoi(parts[1])
+						require.NoError(t, err)
+						return n
+					}
+					require.Positive(t, groups(plan))
+					require.Greater(t, groups(full), groups(plan))
 					readBytes := regexp.MustCompile(`read_bytes: ([0-9]+)`)
 					prunedRead := readBytes.FindStringSubmatch(plan)
 					fullRead := readBytes.FindStringSubmatch(full)
