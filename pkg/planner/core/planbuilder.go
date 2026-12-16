@@ -389,7 +389,7 @@ func (hch *handleColHelper) tailMap() map[int64][]util.HandleCols {
 func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	for i := range b.visitInfo {
 		v := &b.visitInfo[i]
-		if v.privilege == mysql.SelectPriv {
+		if v.privilege == mysql.SelectPriv && v.icebergKey == "" {
 			v.icebergKey = b.icebergSelectKeys[[2]string{v.db, v.table}]
 		}
 	}
@@ -4013,6 +4013,9 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 }
 
 func collectVisitInfoFromRevokeStmt(sctx base.PlanContext, vi []visitInfo, stmt *ast.RevokeStmt) ([]visitInfo, error) {
+	if stmt.Level.CatalogName != "" {
+		return vi, nil // The executor checks privileges against the Catalog scope.
+	}
 	// To use REVOKE, you must have the GRANT OPTION privilege,
 	// and you must have the privileges that you are granting.
 	dbName := stmt.Level.DBName
@@ -4083,6 +4086,9 @@ func appendVisitInfoIsRestrictedUser(visitInfo []visitInfo, sctx base.PlanContex
 }
 
 func collectVisitInfoFromGrantStmt(sctx base.PlanContext, vi []visitInfo, stmt *ast.GrantStmt) ([]visitInfo, error) {
+	if stmt.Level.CatalogName != "" {
+		return vi, nil // The executor checks privileges against the Catalog scope.
+	}
 	// To use GRANT, you must have the GRANT OPTION privilege,
 	// and you must have the privileges that you are granting.
 	dbName := stmt.Level.DBName

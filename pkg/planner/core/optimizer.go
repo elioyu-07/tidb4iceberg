@@ -238,6 +238,9 @@ func CheckTableLock(ctx tablelock.TableLockReadContext, is infoschema.InfoSchema
 
 	checker := lock.NewChecker(ctx, is)
 	for i := range vs {
+		if vs[i].icebergKey != "" {
+			continue
+		}
 		err := checker.CheckTableLock(vs[i].db, vs[i].table, vs[i].privilege, vs[i].alterWritable)
 		// if table with lock-write table dropped, we can access other table, such as `rename` operation
 		if err == lock.ErrLockedTableDropped {

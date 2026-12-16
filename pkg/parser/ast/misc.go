@@ -2958,9 +2958,10 @@ const (
 
 // GrantLevel is used for store the privilege scope.
 type GrantLevel struct {
-	Level     GrantLevelType
-	DBName    string
-	TableName string
+	Level       GrantLevelType
+	CatalogName string
+	DBName      string
+	TableName   string
 }
 
 // Restore implements Node interface.
@@ -2976,6 +2977,10 @@ func (n *GrantLevel) Restore(ctx *format.RestoreCtx) error {
 	case GrantLevelGlobal:
 		ctx.WritePlain("*.*")
 	case GrantLevelTable:
+		if n.CatalogName != "" {
+			ctx.WriteName(n.CatalogName)
+			ctx.WritePlain(".")
+		}
 		if n.DBName != "" {
 			ctx.WriteName(n.DBName)
 			ctx.WritePlain(".")

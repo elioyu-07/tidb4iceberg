@@ -2515,6 +2515,9 @@ func (er *expressionRewriter) collectPrivsForCount() {
 	// dbName -> tableName
 	tableNames := make(map[string]map[string]struct{})
 	for _, fieldName := range er.names {
+		if fieldName.Iceberg {
+			continue
+		}
 		tblName := &ast.TableName{
 			Name:   fieldName.OrigTblName,
 			Schema: fieldName.DBName,
@@ -2853,6 +2856,9 @@ func (b *PlanBuilder) appendColNamesToVisitInfo(columnVisited []*ast.ColumnName)
 }
 
 func (er *expressionRewriter) precollectColNames(fieldName *types.FieldName) {
+	if fieldName.Iceberg {
+		return
+	}
 	colName := &ast.ColumnName{
 		Name:   fieldName.OrigColName,
 		Table:  fieldName.OrigTblName,

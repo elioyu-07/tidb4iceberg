@@ -620,3 +620,84 @@ func TestIcebergAuthenticatedRegistrationSQL(t *testing.T) {
 	admin.MustExec(fmt.Sprintf(registration, "anonymous_orders", "public_lake"))
 	admin.MustQuery("select id from test.anonymous_orders order by id").Check(testkit.Rows("1", "2"))
 }
+
+func TestIcebergQualifiedCatalogSQL(t *testing.T) {
+	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
+	before, after := makeIcebergScanFixture(t, warehouse)
+	var current atomic.Pointer[table.Table]
+	current.Store(before)
+	startCatalog := func(load func() *table.Table) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/config":
+				fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+			case "/v1/namespaces":
+				fmt.Fprint(w, `{"namespaces":[["sales"],["hidden"]]}`)
+			case "/v1/namespaces/sales/tables":
+				fmt.Fprint(w, `{"identifiers":[{"namespace":["sales"],"name":"orders"}]}`)
+			case "/v1/namespaces/hidden/tables":
+				fmt.Fprint(w, `{"identifiers":[]}`)
+			case "/v1/namespaces/sales/tables/orders":
+				writeCreatedTable(w, load(), nil)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	a := startCatalog(current.Load)
+	b := startCatalog(func() *table.Table { return after })
+	store := createStoreWithIcebergCatalogs(t,
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("lake_a"), URI: a.URL, DataRoot: warehouse},
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("lake_b"), URI: b.URL, DataRoot: warehouse},
+		// The same backing Catalog also needs its own authorization.
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("lake_c"), URI: a.URL, DataRoot: warehouse},
+	)
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	admin.MustExec("create database sales")
+	admin.MustExec("create table sales.orders (id bigint primary key)")
+	admin.MustExec("insert into sales.orders values (1),(2),(3)")
+	admin.MustExec("create user lake_reader")
+	admin.MustExec("create role lake_role")
+	admin.MustExec("grant lake_role to lake_reader")
+	admin.MustExec("set default role lake_role to lake_reader")
+	admin.MustExec("grant select on sales.* to lake_reader")
+
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "lake_reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustGetErrCode("select * from lake_a.sales.orders", mysql.ErrTableaccessDenied)
+	reader.MustQuery("show databases from lake_a").Check(testkit.Rows())
+	admin.MustExec("grant select on lake_a.sales.orders to lake_role")
+	reader.MustQuery("show databases in lake_a like 'sa%'").Check(testkit.Rows("sales"))
+	reader.MustQuery("show full tables from lake_a.sales").Check(testkit.Rows("orders BASE TABLE"))
+	reader.MustQuery("show tables from lake_b.sales").Check(testkit.Rows())
+	reader.MustGetErrCode("select * from lake_b.sales.orders", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("select * from lake_c.sales.orders", mysql.ErrTableaccessDenied)
+	require.NotEmpty(t, reader.MustQuery("desc lake_a.sales.orders").Rows())
+	require.NotEmpty(t, reader.MustQuery("show snapshots from lake_a.sales.orders").Rows())
+	require.NotEmpty(t, reader.MustQuery("show iceberg files from lake_a.sales.orders").Rows())
+	require.NotEmpty(t, reader.MustQuery("show iceberg partitions from lake_a.sales.orders").Rows())
+	reader.MustQuery(fmt.Sprintf("select count(*) from lake_a.sales.orders for version as of %d", before.CurrentSnapshot().SnapshotID)).
+		Check(testkit.Rows("2"))
+	admin.MustExec("grant select on lake_b.sales.orders to lake_reader")
+	const join = "select a.title, b.id, n.id from lake_a.sales.orders a right join lake_b.sales.orders b " +
+		"on a.id=b.id join sales.orders n on b.id=n.id order by b.id"
+	reader.MustQuery(join).Check(testkit.Rows("red 1 1", "<nil> 2 2", "<nil> 3 3"))
+	reader.MustExec("prepare qualified_stmt from 'select id from lake_a.sales.orders where id > ? order by id'")
+	reader.MustExec("set @min_id=1")
+	reader.MustQuery("execute qualified_stmt using @min_id").Check(testkit.Rows("2"))
+	current.Store(after)
+	reader.MustQuery("execute qualified_stmt using @min_id").Check(testkit.Rows("2", "3"))
+	admin.MustExec("revoke select on lake_a.sales.orders from lake_role")
+	reader.MustGetErrCode(join, mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("execute qualified_stmt using @min_id", mysql.ErrTableaccessDenied)
+	reader.MustQuery("select count(*) from lake_b.sales.orders").Check(testkit.Rows("3"))
+	admin.MustExec("grant select on lake_a.sales.orders to lake_role")
+	replacementWarehouse := warehouse + "/replacement"
+	replacement, _ := makeIcebergScanFixture(t, replacementWarehouse)
+	current.Store(replacement)
+	reader.MustGetErrCode("select * from lake_a.sales.orders", mysql.ErrTableaccessDenied)
+}

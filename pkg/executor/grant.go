@@ -869,10 +869,13 @@ func getTargetSchemaName(sctx sessionctx.Context, dbName string, is infoschema.I
 
 // icebergGrantLevel resolves the grant or revoke once for all grantees.
 func icebergGrantLevel(ctx context.Context, sctx sessionctx.Context, level *ast.GrantLevel, privs []*ast.PrivElem, withGrant bool) (*ast.GrantLevel, error) {
+	if level.CatalogName != "" {
+		return qualifiedIcebergGrant(ctx, sctx, level, privs, withGrant)
+	}
 	if level.Level != ast.GrantLevelTable {
 		return nil, nil
 	}
-	if strings.HasPrefix(level.TableName, privilege.IcebergTableGrantPrefix) {
+	if strings.HasPrefix(level.DBName, privilege.IcebergCatalogGrantDBPrefix) || strings.HasPrefix(level.TableName, privilege.IcebergTableGrantPrefix) {
 		return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(level.DBName, level.TableName)
 	}
 	db := level.DBName
@@ -919,6 +922,35 @@ func icebergGrantLevel(ctx context.Context, sctx sessionctx.Context, level *ast.
 	resolved.DBName = db
 	resolved.TableName = key
 	return &resolved, nil
+}
+
+func qualifiedIcebergGrant(ctx context.Context, sctx sessionctx.Context, level *ast.GrantLevel, privs []*ast.PrivElem, withGrant bool) (*ast.GrantLevel, error) {
+	if level.Level != ast.GrantLevelTable || withGrant || len(privs) != 1 || privs[0].Priv != mysql.SelectPriv || len(privs[0].Cols) != 0 {
+		return nil, errors.New("Iceberg table grants support table-level SELECT only")
+	}
+	is := sctx.GetDomainInfoSchema().(infoschema.InfoSchema)
+	cfg, err := icebergcatalog.Qualified(is, model.NewCIStr(level.CatalogName), level.DBName)
+	if err != nil {
+		return nil, err
+	}
+	db := icebergcatalog.GrantDB(cfg)
+	vars := sctx.GetSessionVars()
+	if pm := privilege.GetPrivilegeManager(sctx); pm != nil &&
+		(!pm.RequestVerification(vars.ActiveRoles, db, "", "", mysql.GrantPriv) ||
+			!pm.RequestIcebergSelect(vars.ActiveRoles, db, level.TableName, "")) {
+		user, host := auth.GetUserAndHostName(vars.User)
+		return nil, exeerrors.ErrDBaccessDenied.GenWithStackByArgs(user, host, level.DBName)
+	}
+	ctx, catalog, closeCatalog, err := icebergcatalog.Open(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer closeCatalog()
+	tbl, err := catalog.Resolve(ctx, model.NewCIStr(level.TableName))
+	if err != nil {
+		return nil, err
+	}
+	return &ast.GrantLevel{Level: ast.GrantLevelTable, DBName: db, TableName: catalog.PrivilegeKey(tbl)}, nil
 }
 
 // getTargetSchemaAndTable finds the schema and table by dbName and tableName.

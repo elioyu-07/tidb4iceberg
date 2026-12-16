@@ -31,9 +31,18 @@ type TableNameW struct {
 	TableInfo *model.TableInfo
 	// ExternalPrivilegeKey identifies an Iceberg table for SELECT checks.
 	ExternalPrivilegeKey string
+	ExternalPrivilegeDB  string
 	IcebergScan          any
 	IcebergMetadata      any // Pinned source for SHOW ICEBERG metadata.
 	Snapshots            []Snapshot
+}
+
+// PrivilegeDB returns the privilege scope of an external table.
+func (t *TableNameW) PrivilegeDB() string {
+	if t.ExternalPrivilegeDB != "" {
+		return t.ExternalPrivilegeDB
+	}
+	return t.Schema.O
 }
 
 // Snapshot is a retained external table version displayed by SHOW SNAPSHOTS.

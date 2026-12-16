@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -95,6 +96,36 @@ func managedConfig(catalog *metamodel.IcebergCatalogInfo, mapping *metamodel.Ice
 		cfg.MappingID = mapping.ID
 	}
 	return cfg
+}
+
+// Qualified resolves a SQL Catalog name and its exact remote namespace.
+func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (config.IcebergCatalog, error) {
+	for _, info := range is.IcebergCatalogs() {
+		if info.Name.L != name.L {
+			continue
+		}
+		cfg := managedConfig(info, nil)
+		cfg.CatalogSourceID = info.SourceIdentity()
+		if namespace != "" {
+			if !config.ValidIcebergIdentifier(namespace) {
+				return config.IcebergCatalog{}, errors.New("invalid Iceberg namespace")
+			}
+			cfg.Schema = namespace
+			cfg.Namespace = []string{namespace}
+			cfg.PrivilegeDB = privilege.IcebergCatalogGrantDBPrefix +
+				identityDigest([]string{strconv.FormatInt(cfg.CatalogSourceID, 10), namespace}, 32)
+		}
+		return cfg, nil
+	}
+	return config.IcebergCatalog{}, fmt.Errorf("Iceberg Catalog %q does not exist", name.O)
+}
+
+// GrantDB returns the database scope used by privilege checks.
+func GrantDB(cfg config.IcebergCatalog) string {
+	if cfg.PrivilegeDB != "" {
+		return cfg.PrivilegeDB
+	}
+	return cfg.Schema
 }
 
 // ValidateManagedCatalog checks a candidate connection and the mapped namespaces
@@ -232,6 +263,22 @@ func catalogError(ctx context.Context, operation string) error {
 	return fmt.Errorf("Iceberg REST Catalog %s failed", operation)
 }
 
+// Namespaces lists the top-level namespaces addressable in SQL.
+func (c *Catalog) Namespaces(ctx context.Context) ([]string, error) {
+	raw, err := c.rest.ListNamespaces(ctx, nil)
+	if err != nil {
+		return nil, catalogError(ctx, "list namespaces")
+	}
+	var names []string
+	for _, ident := range raw {
+		if len(ident) == 1 && config.ValidIcebergIdentifier(ident[0]) {
+			names = append(names, ident[0])
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names), nil
+}
+
 // Names lists tables visible in this namespace, retaining the Catalog's spelling.
 func (c *Catalog) Names(ctx context.Context) ([]model.CIStr, error) {
 	names := make([]model.CIStr, 0, 20)
@@ -300,15 +347,21 @@ func (c *Catalog) Load(ctx context.Context, name model.CIStr) (*table.Table, err
 
 // PrivilegeKey binds a table grant to the configured catalog and Iceberg UUID.
 func (c *Catalog) PrivilegeKey(tbl *table.Table) string {
+	if c.cfg.PrivilegeDB != "" {
+		identity := []string{c.cfg.PrivilegeDB, tbl.Metadata().TableUUID().String()}
+		return privilege.IcebergTableGrantPrefix + identityDigest(identity, 32)
+	}
 	identity := append([]string{c.cfg.URI, c.cfg.Warehouse}, c.cfg.Namespace...)
 	identity = append(identity, tbl.Metadata().TableUUID().String())
-	encoded, _ := json.Marshal(identity)
-	digest := sha256.Sum256(encoded)
-	encoding := base32.StdEncoding.WithPadding(base32.NoPadding)
 	if c.cfg.MappingID != 0 {
 		// Leave room for the binding prefix in mysql.tables_priv.Table_name.
-		return privilege.IcebergMappingGrantPrefix(c.cfg.MappingID) + encoding.EncodeToString(digest[:20])
+		return privilege.IcebergMappingGrantPrefix(c.cfg.MappingID) + identityDigest(identity, 20)
 	}
-	// Native table checks reject keys in this reserved privilege namespace.
-	return privilege.IcebergTableGrantPrefix + encoding.EncodeToString(digest[:])
+	return privilege.IcebergTableGrantPrefix + identityDigest(identity, 32)
+}
+
+func identityDigest(identity []string, bytes int) string {
+	encoded, _ := json.Marshal(identity)
+	digest := sha256.Sum256(encoded)
+	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(digest[:bytes])
 }

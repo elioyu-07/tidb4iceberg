@@ -1384,6 +1384,7 @@ import (
 	TableLock                              "Table name and lock type"
 	TableLockList                          "Table lock list"
 	TableName                              "Table name"
+	ReadTableName                          "Table name for a read operation"
 	TableNameOptWild                       "Table name with optional wildcard"
 	TableNameList                          "Table name list"
 	TableNameListOpt                       "Table name list opt"
@@ -5581,7 +5582,7 @@ ExplainSym:
 |	"DESC"
 
 ExplainStmt:
-	ExplainSym TableName
+	ExplainSym ReadTableName
 	{
 		$$ = &ast.ExplainStmt{
 			Stmt: &ast.ShowStmt{
@@ -5590,7 +5591,7 @@ ExplainStmt:
 			},
 		}
 	}
-|	ExplainSym TableName ColumnName
+|	ExplainSym ReadTableName ColumnName
 	{
 		$$ = &ast.ExplainStmt{
 			Stmt: &ast.ShowStmt{
@@ -9173,6 +9174,13 @@ TableName:
 		$$ = &ast.TableName{Schema: model.NewCIStr("*"), Name: model.NewCIStr($3)}
 	}
 
+ReadTableName:
+	TableName
+|	Identifier '.' Identifier '.' Identifier
+	{
+		$$ = &ast.TableName{Catalog: model.NewCIStr($1), Schema: model.NewCIStr($3), Name: model.NewCIStr($5)}
+	}
+
 TableNameList:
 	TableName
 	{
@@ -9997,7 +10005,7 @@ TableRef:
 |	JoinTable
 
 TableFactor:
-	TableName PartitionNameListOpt TableAsNameOpt AsOfClauseOpt IndexHintListOpt TableSampleOpt
+	ReadTableName PartitionNameListOpt TableAsNameOpt AsOfClauseOpt IndexHintListOpt TableSampleOpt
 	{
 		tn := $1.(*ast.TableName)
 		tn.PartitionNames = $2.([]model.CIStr)
@@ -10010,7 +10018,7 @@ TableFactor:
 		}
 		$$ = &ast.TableSource{Source: tn, AsName: $3.(model.CIStr)}
 	}
-|	TableName forVersion asof TableVersion TableAsNameOpt
+|	ReadTableName forVersion asof TableVersion TableAsNameOpt
 	{
 		tn := $1.(*ast.TableName)
 		tn.Version = $4.(*ast.TableVersion)
@@ -11650,17 +11658,17 @@ ShowStmt:
 		}
 		$$ = stmt
 	}
-|	showSnapshots "FROM" TableName
+|	showSnapshots "FROM" ReadTableName
 	{
 		$$ = &ast.ShowStmt{Tp: ast.ShowSnapshots, Table: $3.(*ast.TableName)}
 	}
-|	showIcebergFiles "FROM" TableName IcebergShowVersionOpt
+|	showIcebergFiles "FROM" ReadTableName IcebergShowVersionOpt
 	{
 		tn := $3.(*ast.TableName)
 		tn.Version = $4.(*ast.TableVersion)
 		$$ = &ast.ShowStmt{Tp: ast.ShowIcebergFiles, Table: tn}
 	}
-|	showIcebergPartitions "FROM" TableName IcebergShowVersionOpt
+|	showIcebergPartitions "FROM" ReadTableName IcebergShowVersionOpt
 	{
 		tn := $3.(*ast.TableName)
 		tn.Version = $4.(*ast.TableVersion)
@@ -11996,6 +12004,10 @@ ShowTargetFilterable:
 	{
 		$$ = &ast.ShowStmt{Tp: ast.ShowDatabases}
 	}
+|	"DATABASES" FromOrIn Identifier
+	{
+		$$ = &ast.ShowStmt{Tp: ast.ShowDatabases, CatalogName: $3}
+	}
 |	"CONFIG"
 	{
 		$$ = &ast.ShowStmt{Tp: ast.ShowConfig}
@@ -12011,6 +12023,10 @@ ShowTargetFilterable:
 			DBName: $3,
 			Full:   $1.(bool),
 		}
+	}
+|	OptFull "TABLES" FromOrIn Identifier '.' Identifier
+	{
+		$$ = &ast.ShowStmt{Tp: ast.ShowTables, CatalogName: $4, DBName: $6, Full: $1.(bool)}
 	}
 |	"OPEN" "TABLES" ShowDatabaseNameOpt
 	{
@@ -12284,7 +12300,7 @@ ShowDatabaseNameOpt:
 	}
 
 ShowTableAliasOpt:
-	FromOrIn TableName
+	FromOrIn ReadTableName
 	{
 		$$ = $2.(*ast.TableName)
 	}
@@ -14932,6 +14948,10 @@ PrivLevel:
 			DBName:    $1,
 			TableName: $3,
 		}
+	}
+|	Identifier '.' Identifier '.' Identifier
+	{
+		$$ = &ast.GrantLevel{Level: ast.GrantLevelTable, CatalogName: $1, DBName: $3, TableName: $5}
 	}
 |	Identifier
 	{

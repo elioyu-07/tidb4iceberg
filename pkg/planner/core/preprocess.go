@@ -263,7 +263,7 @@ type preprocessor struct {
 	*PreprocessorReturn
 	err error
 
-	icebergTables map[[2]string]*icebergcatalog.ScanSource
+	icebergTables map[[3]string]*icebergcatalog.ScanSource
 	resolveCtx    *resolve.Context
 	root          ast.Node
 }
@@ -1165,7 +1165,9 @@ func isTableAliasDuplicate(node ast.ResultSetNode, tableAliases map[string]any) 
 		tabName := ts.AsName
 		if tabName.L == "" {
 			if tableNode, ok := ts.Source.(*ast.TableName); ok {
-				if tableNode.Schema.L != "" {
+				if tableNode.Catalog.L != "" {
+					tabName = pmodel.NewCIStr(fmt.Sprintf("%s.%s.%s", tableNode.Catalog.L, tableNode.Schema.O, tableNode.Name.L))
+				} else if tableNode.Schema.L != "" {
 					tabName = pmodel.NewCIStr(fmt.Sprintf("%s.%s", tableNode.Schema.L, tableNode.Name.L))
 				} else {
 					tabName = tableNode.Name
@@ -1677,6 +1679,15 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		tn.Schema = pmodel.NewCIStr(currentDB)
 	}
 
+	if tn.Catalog.L != "" {
+		var cfg config.IcebergCatalog
+		cfg, p.err = icebergcatalog.Qualified(p.ensureInfoSchema(), tn.Catalog, tn.Schema.O)
+		if p.err == nil {
+			p.err = p.resolveIcebergTable(tn, cfg, nil)
+		}
+		return
+	}
+
 	if create, ok := p.root.(*ast.CreateTableStmt); ok && create.Table == tn && len(create.IcebergOptions) > 0 {
 		return
 	}
@@ -1813,7 +1824,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 				return icebergcatalog.ErrReadOnly
 			}
 			key := icebergcatalog.RegisteredPrivilegeKey(registration.ID)
-			if err := p.checkIcebergSelect(tn, key); err != nil {
+			if err := p.checkIcebergSelect(tn, tn.Schema.O, key); err != nil {
 				return err
 			}
 			p.resolveCtx.AddTableName(&resolve.TableNameW{TableName: tn, TableInfo: registration, ExternalPrivilegeKey: key})
@@ -1825,7 +1836,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		return icebergcatalog.ErrReadOnly
 	}
 
-	cacheKey := [2]string{tn.Schema.L, tn.Name.L}
+	cacheKey := [3]string{tn.Catalog.L, tn.Schema.O, tn.Name.L}
 	source := p.icebergTables[cacheKey]
 	if source == nil {
 		var err error
@@ -1835,13 +1846,15 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		}
 		if scanTable {
 			if p.icebergTables == nil {
-				p.icebergTables = make(map[[2]string]*icebergcatalog.ScanSource)
+				p.icebergTables = make(map[[3]string]*icebergcatalog.ScanSource)
 			}
 			p.icebergTables[cacheKey] = source
 		}
 	}
 
-	resolved := &resolve.TableNameW{TableName: tn, ExternalPrivilegeKey: source.PrivilegeKey}
+	resolved := &resolve.TableNameW{
+		TableName: tn, ExternalPrivilegeKey: source.PrivilegeKey, ExternalPrivilegeDB: source.Config.PrivilegeDB,
+	}
 	if showSnapshots {
 		resolved.Snapshots = icebergSnapshots(source)
 		p.resolveCtx.AddTableName(resolved)
@@ -1874,9 +1887,9 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	return nil
 }
 
-func (p *preprocessor) checkIcebergSelect(tn *ast.TableName, key string) error {
+func (p *preprocessor) checkIcebergSelect(tn *ast.TableName, db, key string) error {
 	vars := p.sctx.GetSessionVars()
-	if pm := privilege.GetPrivilegeManager(p.sctx); pm != nil && !pm.RequestIcebergSelect(vars.ActiveRoles, tn.Schema.O, tn.Name.O, key) {
+	if pm := privilege.GetPrivilegeManager(p.sctx); pm != nil && !pm.RequestIcebergSelect(vars.ActiveRoles, db, tn.Name.O, key) {
 		user, host := auth.GetUserAndHostName(vars.User)
 		return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, tn.Name.O)
 	}
@@ -1887,7 +1900,7 @@ func (p *preprocessor) loadIcebergTable(tn *ast.TableName, cfg config.IcebergCat
 	source := &icebergcatalog.ScanSource{Config: cfg}
 	if registration != nil {
 		source.PrivilegeKey = icebergcatalog.RegisteredPrivilegeKey(registration.ID)
-		if err := p.checkIcebergSelect(tn, source.PrivilegeKey); err != nil {
+		if err := p.checkIcebergSelect(tn, tn.Schema.O, source.PrivilegeKey); err != nil {
 			return nil, err
 		}
 		var err error
@@ -1895,6 +1908,7 @@ func (p *preprocessor) loadIcebergTable(tn *ast.TableName, cfg config.IcebergCat
 		if err != nil {
 			return nil, err
 		}
+		source.Config.Schema = tn.Schema.O
 	} else {
 		ctx, catalog, closeCatalog, err := icebergcatalog.Open(p.ctx, cfg)
 		if err != nil {
@@ -1906,7 +1920,7 @@ func (p *preprocessor) loadIcebergTable(tn *ast.TableName, cfg config.IcebergCat
 			source.PrivilegeKey = catalog.PrivilegeKey(source.Table)
 		}
 		// With an empty table key, only database or global SELECT can disclose a lookup error.
-		if accessErr := p.checkIcebergSelect(tn, source.PrivilegeKey); accessErr != nil {
+		if accessErr := p.checkIcebergSelect(tn, icebergcatalog.GrantDB(cfg), source.PrivilegeKey); accessErr != nil {
 			return nil, accessErr
 		}
 		if err != nil {

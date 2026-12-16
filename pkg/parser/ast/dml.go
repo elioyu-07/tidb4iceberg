@@ -275,8 +275,9 @@ func (n *Join) Accept(v Visitor) (Node, bool) {
 type TableName struct {
 	node
 
-	Schema model.CIStr
-	Name   model.CIStr
+	Catalog model.CIStr
+	Schema  model.CIStr
+	Name    model.CIStr
 
 	IndexHints     []*IndexHint
 	PartitionNames []model.CIStr
@@ -297,6 +298,10 @@ func (*TableName) resultSet() {}
 // Restore implements Node interface.
 func (n *TableName) restoreName(ctx *format.RestoreCtx) {
 	if !ctx.Flags.HasWithoutSchemaNameFlag() {
+		if n.Catalog.L != "" {
+			ctx.WriteName(n.Catalog.O)
+			ctx.WritePlain(".")
+		}
 		// restore db name
 		if n.Schema.String() != "" {
 			ctx.WriteName(n.Schema.String())
@@ -3171,7 +3176,7 @@ type ShowStmt struct {
 	Column            *ColumnName // Used for `desc table column`.
 	IndexName         model.CIStr
 	ResourceGroupName string // used for showing resource group
-	CatalogName       string // Used for SHOW CREATE CATALOG.
+	CatalogName       string // Used for Catalog and namespace discovery.
 	Flag              int    // Some flag parsed from sql, such as FULL.
 	Full              bool
 	User              *auth.UserIdentity   // Used for show grants/create user.
@@ -3446,12 +3451,23 @@ func (n *ShowStmt) Restore(ctx *format.RestoreCtx) error {
 			ctx.WriteKeyWord("CONFIG")
 		case ShowDatabases:
 			ctx.WriteKeyWord("DATABASES")
+			if n.CatalogName != "" {
+				ctx.WriteKeyWord(" IN ")
+				ctx.WriteName(n.CatalogName)
+			}
 		case ShowCharset:
 			ctx.WriteKeyWord("CHARSET")
 		case ShowTables:
 			restoreOptFull()
 			ctx.WriteKeyWord("TABLES")
-			restoreShowDatabaseNameOpt()
+			if n.CatalogName != "" {
+				ctx.WriteKeyWord(" IN ")
+				ctx.WriteName(n.CatalogName)
+				ctx.WritePlain(".")
+				ctx.WriteName(n.DBName)
+			} else {
+				restoreShowDatabaseNameOpt()
+			}
 		case ShowOpenTables:
 			ctx.WriteKeyWord("OPEN TABLES")
 			restoreShowDatabaseNameOpt()

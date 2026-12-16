@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/types"
@@ -1637,14 +1638,18 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 		return true
 	}
 
-	for _, r := range roleList {
-		dbRecord := p.matchDB(r.Username, r.Hostname, db)
-		if dbRecord != nil {
-			dbPriv |= dbRecord.Privileges
+	// A SQL-managed Iceberg namespace accepts global privileges and its
+	// UUID-bound table grants. Local database wildcard grants cannot cover it.
+	if !strings.HasPrefix(db, privilege.IcebergCatalogGrantDBPrefix) {
+		for _, r := range roleList {
+			dbRecord := p.matchDB(r.Username, r.Hostname, db)
+			if dbRecord != nil {
+				dbPriv |= dbRecord.Privileges
+			}
 		}
-	}
-	if dbPriv&priv > 0 {
-		return true
+		if dbPriv&priv > 0 {
+			return true
+		}
 	}
 
 	for _, r := range roleList {

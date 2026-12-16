@@ -37,10 +37,12 @@ type IcebergCatalog struct {
 	AuthProfiles map[string]IcebergCatalogAuthProfile `toml:"auth-profiles" json:"auth-profiles"`
 
 	// CatalogName and TokenFile are populated when resolving a named Catalog's namespace.
-	CatalogName string `toml:"-" json:"-"`
-	TokenFile   string `toml:"-" json:"-"`
-	AuthProfile string `toml:"-" json:"-"`
-	MappingID   int64  `toml:"-" json:"-"`
+	CatalogName     string `toml:"-" json:"-"`
+	TokenFile       string `toml:"-" json:"-"`
+	AuthProfile     string `toml:"-" json:"-"`
+	MappingID       int64  `toml:"-" json:"-"`
+	CatalogSourceID int64  `toml:"-" json:"-"`
+	PrivilegeDB     string `toml:"-" json:"-"`
 }
 
 // IcebergCatalogAuthProfile binds a deployment-managed credential to one REST URL.

@@ -1525,6 +1525,7 @@ func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression
 		ColName:     colName,
 		OrigColName: origColName,
 		DBName:      dbName,
+		Iceberg:     isCol && name.Iceberg,
 	}
 	return newName
 }
@@ -1532,6 +1533,7 @@ func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression
 // buildProjectionField builds the field object according to SelectField in projection.
 func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPlan, field *ast.SelectField, expr expression.Expression) (*expression.Column, *types.FieldName, error) {
 	var origTblName, tblName, origColName, colName, dbName pmodel.CIStr
+	var icebergSource bool
 	innerNode := getInnerFromParenthesesAndUnaryPlus(field.Expr)
 	col, isCol := expr.(*expression.Column)
 	// For correlated columns (e.g., from LATERAL joins), use the AST column name
@@ -1549,6 +1551,7 @@ func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPl
 			name = p.OutputNames()[idx]
 		}
 		colName, origColName, tblName, origTblName, dbName = b.buildProjectionFieldNameFromColumns(field, colNameField, name)
+		icebergSource = name.Iceberg
 	} else if colNameField, ok := innerNode.(*ast.ColumnNameExpr); ok && !isCol {
 		if _, isCorCol := expr.(*expression.CorrelatedColumn); isCorCol {
 			// Correlated column reference (e.g., `t.a` in LATERAL subquery).
@@ -1582,6 +1585,7 @@ func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPl
 		ColName:     colName,
 		OrigColName: origColName,
 		DBName:      dbName,
+		Iceberg:     icebergSource,
 	}
 	if isCol {
 		return col, name, nil
@@ -5074,12 +5078,22 @@ func (b *PlanBuilder) buildDataSourceFromCTEMerge(ctx context.Context, cte *ast.
 
 func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, asName *pmodel.CIStr) (base.LogicalPlan, error) {
 	if resolved := b.resolveCtx.GetTableName(tn); resolved != nil && resolved.IcebergScan != nil {
-		if b.icebergSelectKeys == nil {
-			b.icebergSelectKeys = make(map[[2]string]string)
+		source := resolved.IcebergScan.(*icebergcatalog.ScanSource)
+		if tn.Catalog.L != "" {
+			user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+			b.visitInfo = append(b.visitInfo, visitInfo{
+				privilege: mysql.SelectPriv, db: resolved.PrivilegeDB(), table: resolved.TableInfo.Name.O,
+				icebergKey: resolved.ExternalPrivilegeKey,
+				err:        plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, tn.Name.O),
+			})
+		} else {
+			if b.icebergSelectKeys == nil {
+				b.icebergSelectKeys = make(map[[2]string]string)
+			}
+			b.icebergSelectKeys[[2]string{tn.Schema.L, resolved.TableInfo.Name.L}] = resolved.ExternalPrivilegeKey
 		}
-		b.icebergSelectKeys[[2]string{tn.Schema.L, resolved.TableInfo.Name.L}] = resolved.ExternalPrivilegeKey
 		b.optFlag |= rule.FlagPredicateSimplification
-		return b.buildMemTable(ctx, tn.Schema, resolved.TableInfo, resolved.IcebergScan.(*icebergcatalog.ScanSource))
+		return b.buildMemTable(ctx, tn.Schema, resolved.TableInfo, source)
 	}
 	b.optFlag |= rule.FlagPredicateSimplification
 	dbName := tn.Schema
@@ -5516,6 +5530,7 @@ func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, ta
 			ColName:     col.Name,
 			OrigTblName: tableInfo.Name,
 			OrigColName: col.Name,
+			Iceberg:     external != nil && external.Config.PrivilegeDB != "",
 		})
 		// NOTE: Rewrite the expression if memory table supports generated columns in the future
 		newCol := &expression.Column{
