@@ -459,6 +459,10 @@ def create():
     assert spark.sql("SELECT COUNT(*) FROM fixture.checks.runtime_manifests.manifests").first()[0] == 12
     runtime("runtime_m2_metrics", "m2_metrics", "k", "BIGINT", "(42L,1),(199L,2)", [3,2],
             session_values_sql="(42,1),(199,2)", compact_rows=True)
+    # Includes 199 in the Build to retain all three files; mixed 42/90 row
+    # groups in the first file can still be discarded without losing deletes.
+    runtime("runtime_m2_rowgroups", "m2_metrics", "k", "BIGINT", "(42L,1),(199L,1)", [3,3],
+            session_values_sql="(42,1),(199,1)", compact_rows=True, fallback="high candidate coverage")
     runtime("runtime_m2_no_metrics", "m2_no_metrics", "k", "BIGINT", "(42L,1)", None,
             session_values_sql="(42,1)", fallback="no comparable file metrics")
     files = spark.sql("SELECT COUNT(*) FROM fixture.checks.m2_no_metrics.data_files").first()[0]

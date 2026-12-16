@@ -290,3 +290,10 @@ A local inner hash JOIN can also use a complete signed integer build-key set
 against min/max for a **non-partitioned** Iceberg field. An unknown, invalid
 or incomparable file metric cannot remove data. Older schemas with a
 missing field or different physical type use the normal SQL path.
+
+For up to 32 complete non-partitioned integer build keys, retained tasks
+can apply the runtime set as a Parquet row-group and row predicate. It is
+combined with the original static predicate; TiDB still checks the JOIN.
+The reader's original row-position tracking keeps position deletes correct.
+`runtime_row_group_filter: true` describes eligibility, not proof of I/O
+savings; use the same-file A/B row-group range and byte measurements.

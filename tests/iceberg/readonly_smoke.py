@@ -216,7 +216,7 @@ def runtime_scan_stats(plan):
         value = re.search(rf"\b{name}: (\d+)", scan)
         if value:
             result[name] = int(value[1])
-    for name in ("runtime_pruning", "fallback", "build_wait", "runtime_stage"):
+    for name in ("runtime_pruning", "fallback", "build_wait", "runtime_stage", "runtime_row_group_filter"):
         value = re.search(rf"\b{name}: ([^,}}]+)", scan)
         if value:
             result[name] = value[1]
@@ -273,6 +273,14 @@ def check_runtime_cases(client, output, runtime_cases, output_dir, trace=None):
             raise RuntimeError(f"{name}: enabling runtime pruning changed the physical plan")
         if opens != case["opens"]:
             raise RuntimeError(f"{name}: expected file opens {case['opens']}, got {opens}: {result}")
+        if name == "runtime_m2_rowgroups":
+            off_stats = result["OFF"]["stats"]
+            if (on_stats.get("runtime_row_group_filter") != "true"
+                    or on_stats["footer_profiled_files"] != on_stats["data_files_opened"]
+                    or off_stats["footer_profiled_files"] != off_stats["data_files_opened"]
+                    or on_stats["row_groups_touched"] >= off_stats["row_groups_touched"]
+                    or on_stats["data_read_bytes"] >= off_stats["data_read_bytes"]):
+                raise RuntimeError(f"{name}: expected the same files but fewer row-group ranges and bytes: {off_stats} -> {on_stats}")
         if name == "runtime_m2_metrics":
             off_stats = result["OFF"]["stats"]
             if on_stats.get("runtime_stage") != "file metrics" or on_stats["data_read_bytes"] >= off_stats["data_read_bytes"]:

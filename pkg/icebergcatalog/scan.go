@@ -197,6 +197,7 @@ type plannedScan struct {
 	scan           *table.Scan
 	options        []table.ScanOption
 	planOnlyFilter bool
+	taskRowFilter  bool
 	closer         io.Closer
 	tasks          []table.FileScanTask
 	planningTime   time.Duration
@@ -262,6 +263,11 @@ func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string,
 	} else if runtimeFilter != nil {
 		if typ := s.MetricsIntegerField(runtimeFilter.FieldID); typ != nil {
 			p.tasks = pruneIntegerMetricTasks(ctx, p.tasks, runtimeFilter.FieldID, typ, runtimeFilter.Keys, stats)
+			if s.applyRuntimeTaskFilter(p, filter, runtimeFilter) && stats != nil {
+				stats.RuntimeRowGroups = true
+				// A file-level fallback does not prevent useful pruning at
+				// the row-group level: report both the stage and file reason.
+			}
 		} else {
 			p.tasks = s.pruneRuntimeTasks(ctx, p.tasks, runtimeFilter, stats)
 		}
@@ -272,6 +278,37 @@ func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string,
 		return nil, err
 	}
 	return p.read(stats, tryMetadataCount, filter != nil)
+}
+
+// applyRuntimeTaskFilter uses iceberg-go's task residual interface, which
+// passes the expression to its Parquet stats evaluator and row evaluator.
+// Keeping its own cursor for original positions preserves v2 position deletes.
+func (s *ScanSource) applyRuntimeTaskFilter(plan *plannedScan, static iceberg.BooleanExpression, filter *RuntimePartitionFilter) bool {
+	if len(filter.Keys) == 0 || len(filter.Keys) > 32 || len(plan.tasks) == 0 {
+		return false
+	}
+	schema, err := s.Table.Scan(table.WithSnapshotID(s.snapshotID)).Projection()
+	if err != nil {
+		return false
+	}
+	field, ok := schema.FindFieldByID(filter.FieldID)
+	if !ok {
+		return false
+	}
+	dynamic := iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference(field.Name), filter.Keys)
+	// Use the original static expression rather than combining already-bound
+	// task residuals with an unbound new predicate. The original predicate is
+	// always equivalent to its partition-simplified form on matching files.
+	if static != nil {
+		dynamic = iceberg.NewAnd(static, dynamic)
+	}
+	tasks := slices.Clone(plan.tasks)
+	for i := range tasks {
+		tasks[i].Residual = dynamic
+	}
+	plan.tasks = tasks
+	plan.taskRowFilter = true
+	return true
 }
 
 func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter bool) (*OpenedScan, error) {
@@ -293,7 +330,7 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 		stats.PlannedUniqueDataFiles = estimate.Files
 		stats.PlannedScanBytes = estimate.ScanBytes
 	}
-	if tryMetadataCount {
+	if tryMetadataCount && !p.taskRowFilter {
 		if count, exact := countIcebergTasks(tasks, hasStaticFilter); exact {
 			return &OpenedScan{MetadataCount: &count, Close: closeScan}, nil
 		}
@@ -562,6 +599,7 @@ type ScanStats struct {
 	ReadConcurrency        int
 	RuntimePlanning        bool
 	RuntimeFileMetrics     bool
+	RuntimeRowGroups       bool
 	RuntimePartitions      int
 	RuntimeFallback        string
 	RuntimeDroppedTasks    int
