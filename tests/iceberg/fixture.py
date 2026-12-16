@@ -432,7 +432,7 @@ def create():
         ]
         assert case["live_files"], case["name"]
 
-    def runtime(name, table, key, sql_type, values_sql, opens, *, zone="+00:00", baseline=None, session_values_sql=None, fallback=None, compact_rows=False):
+    def runtime(name, table, key, sql_type, values_sql, opens, *, zone="+00:00", baseline=None, session_values_sql=None, fallback=None, compact_rows=False, profile_exact_buckets=False):
         snapshot = latest(table) if baseline is None else baseline["snapshot"]
         # A real Spark JOIN gives the reference multiset, including duplicate build keys.
         spark.conf.set("spark.sql.session.timeZone", zone)
@@ -449,7 +449,8 @@ def create():
                           time_zone=zone, rows=select(table, ["COUNT(*)"] if compact_rows else ["id"], snapshot, None, "+00:00", "")))
         runtime_cases.append(dict(name=name, key=key, sql_type=sql_type, zone=zone, snapshot=snapshot,
                                   values_sql=session_values_sql or values_sql, opens=opens,
-                                  rows=sorted(str(row.id) for row in rows), spark_values_sql=values_sql, fallback=fallback, reference="Spark"))
+                                  rows=sorted(str(row.id) for row in rows), spark_values_sql=values_sql, fallback=fallback, reference="Spark",
+                                  profile_exact_buckets=profile_exact_buckets))
 
     spark.sql("CREATE TABLE fixture.checks.runtime_manifests (id BIGINT, k INT) USING iceberg "
               "PARTITIONED BY (k) TBLPROPERTIES ('commit.manifest-merge.enabled'='false', "
@@ -500,6 +501,25 @@ def create():
     concentrated = [k for k in range(2400) if bound.apply(k) == 0][:275]
     assert len(concentrated) == 275
     runtime("runtime_many", "runtime_many", "k", "INT", ",".join(f"({k},1)" for k in concentrated), [8,1])
+
+    # 4097 distinct keys in one bucket: the raw-key collector exceeds its
+    # limit, but the partition answer can be represented by a single bit.
+    spark.sql("CREATE TABLE fixture.checks.runtime_bloom_probe (id BIGINT, k INT) USING iceberg PARTITIONED BY (bucket(8,k))")
+    spark.sql("INSERT INTO fixture.checks.runtime_bloom_probe SELECT id,CAST(id AS INT) FROM range(0,240,1,1)")
+    beyond_budget = [k for k in range(50000) if bound.apply(k) == 0][:4097]
+    assert len(beyond_budget) == 4097
+    runtime("runtime_bloom_probe", "runtime_bloom_probe", "k", "INT",
+            ",".join(f"({k},1)" for k in beyond_budget), [8,8], compact_rows=True,
+            fallback="build key budget", profile_exact_buckets=True)
+    # Exact projection oracle: filter the native Build by the same bucket's
+    # fixture keys before TOGGLE testing, while retaining all JOIN matches.
+    bucket_matches = [k for k in beyond_budget if k < 240]
+    runtime("runtime_projected_oracle", "runtime_bloom_probe", "k", "INT",
+            ",".join(f"({k},1)" for k in bucket_matches), [8,1], compact_rows=True)
+    one_per_bucket = [next(k for k in range(240) if bound.apply(k)==bucket) for bucket in range(8)]
+    runtime("runtime_buckets_dense", "runtime_bloom_probe", "k", "INT",
+            ",".join(f"({k},1)" for k in one_per_bucket), [8,8], compact_rows=True,
+            fallback="high candidate coverage")
 
     for label, first, second in (("identity", "k", None), ("bucket", "bucket(16,k)", "bucket(32,k)"),
                                   ("truncate", "truncate(1,k)", "truncate(2,k)")):

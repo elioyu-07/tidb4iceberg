@@ -297,3 +297,10 @@ combined with the original static predicate; TiDB still checks the JOIN.
 The reader's original row-position tracking keeps position deletes correct.
 `runtime_row_group_filter: true` describes eligibility, not proof of I/O
 savings; use the same-file A/B row-group range and byte measurements.
+
+The large-key fixture contrasts a >4096-key build clustered in one Iceberg
+bucket against a reduced-key projection oracle and a key in every bucket.
+The oracle uses fixture knowledge to preserve the exact JOIN result. It is
+not a SQL rewrite that can be assumed correct on arbitrary data. For small
+bucket domains, an exact partition bitmap uses fewer bits and has no false
+positives; Bloom is not enabled merely because the raw key count is large.

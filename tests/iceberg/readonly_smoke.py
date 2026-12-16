@@ -304,10 +304,46 @@ def check_runtime_cases(client, output, runtime_cases, output_dir, trace=None):
                     if len(paths) != data["stats"]["data_files_opened"] or not any(r["byte_range"] for r in gets):
                         raise RuntimeError(f"{name} {mode}: independent GET/Range trace disagrees with data-file count")
             print(f"{name}: data-manifest opens {manifests[0]} -> {manifests[1]}", flush=True)
+        if case.get("profile_exact_buckets"):
+            # Counterfactual reference only: the join still uses its full
+            # key set. This explicit bucket test models a projected exact
+            # filter, not a Bloom implementation or production rewrite.
+            profile = read_query_results(client, output, "EXPLAIN ANALYZE " + statement)
+            result["profile"] = dict(actual_fallback=runtime_scan_stats(profile), expected_bucket_coverage=1,
+                                     total_buckets=8, exact_bitmap_bits=8,
+                                     note="Bucket projection verified by the Iceberg Java writer; no Bloom enabled")
         results[name] = result
         (output_dir / "runtime-results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
         print(f"{name}: actual data files opened {opens[0]} -> {opens[1]}, matches {reference}", flush=True)
     check_results(client, output, "SET time_zone='+00:00'", [])
+
+
+def profile_metadata(client, output, runtime_cases, output_dir, trace):
+    """Repeated snapshot reads, no new cache. The first observation is cold-ish
+    only for this connection; it may be warm in OS/S3. Never claim a cold disk."""
+    by_name = {c["name"]: c for c in runtime_cases}
+    report = {}
+    for name in ("runtime_manifests", "runtime_m2_rowgroups", "runtime_date_old"):
+        if name not in by_name:
+            continue
+        snapshot=by_name[name]["snapshot"]
+        sql=f"SELECT SUM(id) FROM reporting.exports.{name} FOR VERSION AS OF {snapshot}"
+        expected=read_query_results(client, output, sql)
+        samples=[]
+        for index in range(4):
+            stamp=trace.mark() if trace else None
+            started=time.perf_counter()
+            plan=read_query_results(client, output, "EXPLAIN ANALYZE " + sql)
+            elapsed=(time.perf_counter()-started)*1000
+            stats=runtime_scan_stats(plan)
+            scan=next(row for row in plan if "[iceberg]" in row and "iceberg: {" in row)
+            times={key: value for key,value in re.findall(r"(plan_time|footer_time): ([^,}]+)",scan)}
+            samples.append(dict(sample=index+1, elapsed_ms=elapsed, plan=plan, stats=stats, times=times,
+                                requests=trace.since(stamp) if trace else []))
+        check_results(client, output, sql, expected)
+        report[name]=dict(sql=sql, snapshot=snapshot, rows=expected, samples=samples)
+    (output_dir/"metadata-profile.json").write_text(json.dumps(report,indent=2)+"\n")
+    print("Captured repeated same-snapshot manifest/footer profile (no cross-statement cache)",flush=True)
 
 
 def check_optimizer_gate(client, output, runtime_cases, output_dir):
