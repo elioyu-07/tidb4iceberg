@@ -38,6 +38,7 @@ import (
 
 type icebergPredicateExtractor struct {
 	ctx       context.Context
+	source    *icebergcatalog.ScanSource
 	filter    iceberg.BooleanExpression
 	joinInput bool
 }
@@ -45,7 +46,7 @@ type icebergPredicateExtractor struct {
 func (e *icebergPredicateExtractor) Extract(_ base.PlanContext, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) []expression.Expression {
 	e.filter = nil
 	for _, pred := range predicates {
-		if filter, _ := icebergFilePredicate(schema, pred, func(idx int) string { return names[idx].OrigColName.O }); filter != nil {
+		if filter, _ := icebergFilePredicate(e.source, schema, pred, func(idx int) string { return names[idx].OrigColName.O }); filter != nil {
 			if e.filter == nil {
 				e.filter = filter
 			} else {
@@ -70,7 +71,7 @@ func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.S
 
 // icebergFilePredicate translates a SQL comparison. The second result reports
 // whether it was a DATE comparison eligible for metadata COUNT(*).
-func icebergFilePredicate(schema *expression.Schema, pred expression.Expression, columnName func(int) string) (iceberg.BooleanExpression, bool) {
+func icebergFilePredicate(source *icebergcatalog.ScanSource, schema *expression.Schema, pred expression.Expression, columnName func(int) string) (iceberg.BooleanExpression, bool) {
 	comparison, ok := pred.(*expression.ScalarFunction)
 	if !ok || len(comparison.GetArgs()) != 2 {
 		return nil, false
@@ -115,19 +116,78 @@ func icebergFilePredicate(schema *expression.Schema, pred expression.Expression,
 	if col.RetType.GetType() == mysql.TypeDate {
 		return icebergDatePredicate(op, ref, literal.Value), true
 	}
-	if op != ast.EQ || literal.Value.Kind() != types.KindInt64 {
+	if literal.Value.Kind() != types.KindInt64 {
 		return nil, false
 	}
 	value := literal.Value.GetInt64()
 	switch col.RetType.GetType() {
 	case mysql.TypeLong:
 		if value >= math.MinInt32 && value <= math.MaxInt32 {
-			return iceberg.EqualTo(ref, int32(value)), false
+			return icebergIntegerPredicate(source, int(col.ID), op, ref, int32(value), int32(math.MinInt32)), false
 		}
 	case mysql.TypeLonglong:
-		return iceberg.EqualTo(ref, value), false
+		return icebergIntegerPredicate(source, int(col.ID), op, ref, value, int64(math.MinInt64)), false
 	}
 	return nil, false
+}
+
+func icebergIntegerPredicate[T int32 | int64](source *icebergcatalog.ScanSource, fieldID int, op string, ref iceberg.UnboundTerm, value, minimum T) iceberg.BooleanExpression {
+	filter := icebergOrderedPredicate(op, ref, value)
+	if filter == nil || op == ast.EQ {
+		return filter
+	}
+
+	// Integer truncation rounds down. For widths that do not divide the
+	// signed minimum, the first partition value wraps into the positive range.
+	metadata := source.Table.Metadata()
+	hasTruncate := false
+	var wrapped int64
+	for _, spec := range metadata.PartitionSpecs() {
+		for _, field := range spec.FieldsBySourceID(fieldID) {
+			if truncate, ok := field.Transform.(iceberg.TruncateTransform); ok {
+				hasTruncate = true
+				width := int64(truncate.Width)
+				if int64(minimum) == math.MinInt32 && width > 1<<30 {
+					// That width can overflow the intermediate remainder sum.
+					return nil
+				}
+				wrapped = max(wrapped, -(int64(minimum) % width))
+			}
+		}
+	}
+	if !hasTruncate {
+		return nil
+	}
+	if wrapped == 0 {
+		return filter
+	}
+	if int64(minimum) == math.MinInt64 {
+		for _, schema := range metadata.Schemas() {
+			if typ, found := schema.FindTypeByID(fieldID); found && typ == (iceberg.Int32Type{}) {
+				// An older INT partition may have wrapped at a different boundary.
+				return nil
+			}
+		}
+	}
+
+	if op == ast.GT || op == ast.GE {
+		if int64(value) < int64(minimum)+wrapped {
+			return nil
+		}
+		return filter
+	}
+	// Retain every source value in the wrapped partition in the Iceberg
+	// filter. TiDB still applies the original SQL predicate after scanning.
+	// Skip the pushdown when that guard would substantially grow the filter.
+	const maxWrappedValues = 128
+	if wrapped > maxWrappedValues {
+		return nil
+	}
+	values := make([]T, wrapped)
+	for i := range values {
+		values[i] = minimum + T(i)
+	}
+	return iceberg.NewOr(filter, iceberg.IsIn(ref, values...))
 }
 
 func icebergDatePredicate(op string, ref iceberg.UnboundTerm, literal types.Datum) iceberg.BooleanExpression {
@@ -143,18 +203,21 @@ func icebergDatePredicate(op string, ref iceberg.UnboundTerm, literal types.Datu
 	if err != nil {
 		return nil
 	}
-	days := iceberg.Date(instant.Unix() / 86400)
+	return icebergOrderedPredicate(op, ref, iceberg.Date(instant.Unix()/86400))
+}
+
+func icebergOrderedPredicate[T iceberg.LiteralType](op string, ref iceberg.UnboundTerm, value T) iceberg.BooleanExpression {
 	switch op {
 	case ast.EQ:
-		return iceberg.EqualTo(ref, days)
+		return iceberg.EqualTo(ref, value)
 	case ast.LT:
-		return iceberg.LessThan(ref, days)
+		return iceberg.LessThan(ref, value)
 	case ast.LE:
-		return iceberg.LessThanEqual(ref, days)
+		return iceberg.LessThanEqual(ref, value)
 	case ast.GT:
-		return iceberg.GreaterThan(ref, days)
+		return iceberg.GreaterThan(ref, value)
 	case ast.GE:
-		return iceberg.GreaterThanEqual(ref, days)
+		return iceberg.GreaterThanEqual(ref, value)
 	}
 	return nil
 }
@@ -242,7 +305,7 @@ func (p *basePhysicalAgg) IcebergMetadataCountScan() *PhysicalMemTable {
 
 	var exact iceberg.BooleanExpression = iceberg.AlwaysTrue{}
 	for _, condition := range conditions {
-		filter, isDate := icebergFilePredicate(scan.Schema(), condition, func(idx int) string {
+		filter, isDate := icebergFilePredicate(scan.IcebergScan, scan.Schema(), condition, func(idx int) string {
 			return scan.Columns[idx].Name.O
 		})
 		if filter == nil || !isDate {

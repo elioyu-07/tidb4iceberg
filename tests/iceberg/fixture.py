@@ -92,10 +92,10 @@ def create():
 
     def record(name, table, columns, expected, predicate=None, time_zone="+00:00",
                *, where="", planned_files=None, compare_row_group_io=False,
-               metadata_count=None, split_count=False):
+               metadata_count=None, split_count=False, reference_where=None):
         snapshot = latest(table)
         expected = [[None if value is None else str(value) for value in row] for row in expected]
-        rows = select(table, columns, snapshot, predicate, time_zone, where)
+        rows = select(table, columns, snapshot, predicate, time_zone, reference_where or where)
         assert rows == sorted(expected, key=json.dumps), name
         cases.append(dict(
             name=name,
@@ -199,6 +199,54 @@ def create():
     record("count_partition_evolution", "date_parts", ["COUNT(*)"], [[2]],
            where="order_date >= DATE '2026-11-01' AND order_date < DATE '2026-12-05'",
            planned_files=2, metadata_count=True)
+    spark.sql("ALTER TABLE fixture.checks.date_parts REPLACE PARTITION FIELD months(order_date) "
+              "WITH years(order_date)")
+    spark.sql("ALTER TABLE fixture.checks.date_parts SET TBLPROPERTIES ('write.metadata.metrics.default'='none')")
+    spark.sql("INSERT INTO fixture.checks.date_parts VALUES "
+              "(8, DATE '2025-12-10'), (9, DATE '2026-12-10'), (10, DATE '2026-12-20'), (11, DATE '2027-01-01')")
+    assert spark.sql("SELECT DISTINCT spec_id FROM fixture.checks.date_parts.data_files").count() == 3
+    record("year_range_after_partition_evolution", "date_parts", ["id"], [[1], [5], [9]],
+           where=window, planned_files=3)
+
+    spark.sql("CREATE TABLE fixture.checks.bucket_parts (id BIGINT, customer_id INT) USING iceberg "
+              "PARTITIONED BY (bucket(8, customer_id)) "
+              "TBLPROPERTIES ('format-version'='2', 'write.metadata.metrics.default'='none')")
+    # 5 and 8 share an eight-way bucket, but separate after switching to 16.
+    spark.sql("INSERT INTO fixture.checks.bucket_parts VALUES (1, 8), (2, 5), (3, 3)")
+    spark.sql("ALTER TABLE fixture.checks.bucket_parts REPLACE PARTITION FIELD bucket(8, customer_id) "
+              "WITH bucket(16, customer_id)")
+    spark.sql("INSERT INTO fixture.checks.bucket_parts VALUES (4, 8), (5, 5)")
+    assert spark.sql("SELECT COUNT(*) FROM fixture.checks.bucket_parts.data_files").first()[0] == 4
+    record("bucket_equality_after_partition_evolution", "bucket_parts", ["id"], [[1], [4]],
+           where="customer_id = 8", planned_files=2)
+
+    spark.sql("CREATE TABLE fixture.checks.truncate_parts (id BIGINT, amount INT) USING iceberg "
+              "PARTITIONED BY (truncate(10, amount)) "
+              "TBLPROPERTIES ('format-version'='2', 'write.metadata.metrics.default'='none')")
+    spark.sql("INSERT INTO fixture.checks.truncate_parts VALUES "
+              "(1, -21), (2, -10), (3, -1), (4, 0), (5, 4), (6, 9), (7, 10)")
+    spark.sql("ALTER TABLE fixture.checks.truncate_parts REPLACE PARTITION FIELD truncate(10, amount) "
+              "WITH truncate(4, amount)")
+    spark.sql("INSERT INTO fixture.checks.truncate_parts VALUES (8, -1), (9, -4), (10, 1), (11, 10)")
+    assert spark.sql("SELECT COUNT(*) FROM fixture.checks.truncate_parts.data_files").first()[0] == 7
+    record("truncate_range_after_partition_evolution", "truncate_parts", ["id"], [[3], [4], [5], [8], [10]],
+           where="-1 <= amount AND amount < 5", planned_files=4)
+    record("truncate_exclusive_negative_boundary", "truncate_parts", ["id"], [[1]],
+           where="amount < -10", planned_files=1)
+
+    spark.sql("CREATE TABLE fixture.checks.truncate_limits (id BIGINT, amount BIGINT) USING iceberg "
+              "PARTITIONED BY (truncate(10, amount)) "
+              "TBLPROPERTIES ('format-version'='2', 'write.metadata.metrics.default'='none')")
+    spark.sql("INSERT INTO fixture.checks.truncate_limits VALUES "
+              "(1, -9223372036854775808), (2, -9223372036854775807), (3, -9223372036854775801), "
+              "(4, -9223372036854775800), (5, 0), (6, 10)")
+    # Evaluate Spark's reference predicate after reading the raw values so the
+    # reference does not depend on ordered projection of the wrapped partition.
+    record("truncate_range_with_wrapped_partition", "truncate_limits", ["id"], [[1], [2], [3], [4]],
+           where="amount < 0", planned_files=2, reference_where="CAST(CAST(amount AS STRING) AS BIGINT) < 0")
+    record("truncate_lower_bound_in_wrapped_partition", "truncate_limits", ["id"], [[2], [3], [4], [5], [6]],
+           where="amount >= -9223372036854775807",
+           reference_where="CAST(CAST(amount AS STRING) AS BIGINT) >= -9223372036854775807")
 
     spark.sql("CREATE TABLE fixture.checks.date_bounds (id BIGINT, order_date DATE) USING iceberg "
               "TBLPROPERTIES ('format-version'='2')")
@@ -299,7 +347,10 @@ def create():
 
 
 def stage_smoke(cases):
-    names = {"v1_current", "v2_pinned_before_delete", "v2_position_delete", "v2_equality_delete"}
+    names = {"v1_current", "v2_pinned_before_delete", "v2_position_delete", "v2_equality_delete",
+             "year_range_after_partition_evolution", "bucket_equality_after_partition_evolution",
+             "truncate_range_after_partition_evolution", "truncate_exclusive_negative_boundary",
+             "truncate_range_with_wrapped_partition"}
     selected = [case for case in cases if case["name"] in names]
     target_root = "s3://tilake-smoke/warehouse"
     metadata = {}

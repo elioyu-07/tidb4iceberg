@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import socket
 import ssl
@@ -126,7 +127,26 @@ def snapshot_rows(metadata):
     return rows
 
 
-def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root):
+def check_partition_pruning(client, output, case):
+    table = "reporting.exports." + case["name"]
+    select = f"SELECT {', '.join(case['columns'])} FROM {table}"
+    filtered = f"{select} WHERE {case['where']}"
+    expected = sorted(case["rows"], key=lambda row: int(row[0]))
+    check_results(client, output, filtered + " ORDER BY id", ["\t".join(row) for row in expected])
+    plans = []
+    for statement in (select, filtered):
+        plan = "\n".join(read_query_results(client, output, "EXPLAIN ANALYZE " + statement))
+        stats = re.search(r"iceberg: \{[^\n]*?files: (\d+), opens: (\d+),", plan)
+        if stats is None:
+            raise RuntimeError(f"{statement}: missing Iceberg scan statistics: {plan}")
+        plans.append(tuple(map(int, stats.groups())))
+    (full_files, full_opens), (files, opens) = plans
+    if files != case["planned_files"] or files >= full_files or opens >= full_opens:
+        raise RuntimeError(f"{filtered}: expected {case['planned_files']} files and fewer opens, got {plans}")
+    print(f"{case['name']}: scan tasks {full_files} -> {files}, file opens {full_opens} -> {opens}")
+
+
+def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root, pruning_cases):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -151,7 +171,8 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
     check_results(client, output, "INSERT INTO test.native_orders VALUES (2), (3), (99)", [])
     check_results(client, output, "SHOW DATABASES IN reporting", ["checks", "exports"])
     check_results(client, output, "SHOW TABLES FROM reporting.checks", ["v1", "v2_pos"])
-    check_results(client, output, "SHOW TABLES FROM reporting.exports", ["v2_eq"])
+    check_results(client, output, "SHOW TABLES FROM reporting.exports",
+                  sorted(["v2_eq", *pruning_cases]))
     check_results(
         client, output,
         "SELECT a.id FROM reporting.checks.v1 a JOIN reporting.checks.v2_pos b ON a.id = b.id "
@@ -226,6 +247,24 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
     )
     check_results(client, output, "SELECT @@last_plan_from_cache", ["0"])
     check_results(client, output, "DEALLOCATE PREPARE orders", [])
+    for case in pruning_cases.values():
+        check_partition_pruning(client, output, case)
+    if "truncate_range_after_partition_evolution" in pruning_cases:
+        check_results(
+            client, output,
+            "PREPARE truncate_range FROM 'SELECT id FROM reporting.exports.truncate_range_after_partition_evolution "
+            "WHERE -1 <= amount AND amount < ? ORDER BY id'",
+            [],
+        )
+        check_results(client, output, "SET @truncate_max = 5", [])
+        check_results(client, output, "EXECUTE truncate_range USING @truncate_max", ["3", "4", "5", "8", "10"])
+        check_results(client, output, "DEALLOCATE PREPARE truncate_range", [])
+        check_results(
+            client, output,
+            "SELECT o.id FROM reporting.exports.truncate_range_after_partition_evolution o "
+            "JOIN test.native_orders n ON o.id = n.id WHERE -1 <= o.amount AND o.amount < 5",
+            ["3"],
+        )
 
 
 def run(args, output_dir):
@@ -236,6 +275,10 @@ def run(args, output_dir):
     from botocore.exceptions import BotoCoreError, ClientError
 
     staged = json.loads((args.fixture_dir / "smoke-s3.json").read_text())
+    pruning_cases = {
+        name: cases_by_name[name] for name in staged["metadata"]
+        if cases_by_name[name]["planned_files"] is not None
+    }
     warehouse = staged["root"]
     responses = {}
     token_file = output_dir / "catalog-token"
@@ -261,13 +304,17 @@ def run(args, output_dir):
             elif route == "/catalog/v1/namespaces/checks/tables":
                 body = {"identifiers": [{"namespace": ["checks"], "name": name} for name in ("v1", "v2_pos")]}
             elif route == "/catalog/v1/namespaces/exports/tables":
-                body = {"identifiers": [{"namespace": ["exports"], "name": "v2_eq"}]}
+                body = {"identifiers": [
+                    {"namespace": ["exports"], "name": name} for name in ["v2_eq", *pruning_cases]
+                ]}
             elif route == "/catalog/v1/namespaces/checks/tables/v2_pos":
                 body = responses["v1_current" if self.server.secondary else response]
             elif route == "/catalog/v1/namespaces/checks/tables/v1":
                 body = responses["v1_current"]
             elif route == "/catalog/v1/namespaces/exports/tables/v2_eq":
                 body = responses["v2_equality_delete"]
+            elif (name := route.removeprefix("/catalog/v1/namespaces/exports/tables/")) in pruning_cases:
+                body = responses[name]
             else:
                 self.send_error(404)
                 return
@@ -385,7 +432,8 @@ def run(args, output_dir):
         wait_for(mysql_ready, [pd, kv, tidb])
         logs = stack.enter_context((output_dir / "mysql.log").open("wb"))
         exercise_mysql(
-            stack, mysql, logs, cases, [responses[case["name"]] for case in cases], publish, catalog_url, secondary_url, warehouse,
+            stack, mysql, logs, cases, [responses[case["name"]] for case in cases],
+            publish, catalog_url, secondary_url, warehouse, pruning_cases,
         )
 
 

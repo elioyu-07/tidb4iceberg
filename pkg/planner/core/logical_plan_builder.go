@@ -5554,7 +5554,7 @@ func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, ta
 	copy(p.Columns, tableInfo.Columns)
 
 	if external != nil {
-		p.Extractor = &icebergPredicateExtractor{ctx: ctx, joinInput: b.icebergJoinDepth > 0}
+		p.Extractor = &icebergPredicateExtractor{ctx: ctx, source: external, joinInput: b.icebergJoinDepth > 0}
 		return p, nil
 	}
 
