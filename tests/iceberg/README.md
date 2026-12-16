@@ -304,3 +304,12 @@ The oracle uses fixture knowledge to preserve the exact JOIN result. It is
 not a SQL rewrite that can be assumed correct on arbitrary data. For small
 bucket domains, an exact partition bitmap uses fewer bits and has no false
 positives; Bloom is not enabled merely because the raw key count is large.
+
+For repeated-view metadata analysis, add `--profile-metadata` with
+`--trace-object-reads`. It runs no-cache, manifest-only and footer-only
+controls. The experiment uses a bounded proxy cache only for immutable test
+objects over loopback; it does not install a cache in TiDB or claim to test
+cold storage. Check actual upstream requests as well as latency. Footer
+warm scans had the strongest request savings in the many-small-file fixture;
+consider them first, but require a reliable object validator and a
+cross-authorization revalidation design before production use.

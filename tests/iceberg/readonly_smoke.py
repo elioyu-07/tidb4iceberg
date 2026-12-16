@@ -153,6 +153,12 @@ class ReadTrace:
     def __init__(self, stack, upstream_port):
         self.requests = []
         self.lock = threading.Lock()
+        # Test oracle only: private immutable loopback objects, no credentials
+        # in keys or traces. Never used by the database outside this runner.
+        self.cache_mode = None
+        self.cache = {}
+        self.footer_starts = {}
+        self.cache_bytes = 0
         trace = self
 
         class Proxy(BaseHTTPRequestHandler):
@@ -165,30 +171,73 @@ class ReadTrace:
                 self.relay()
 
             def relay(self):
+                object_name = urlsplit(self.path).path
+                byte_range = self.headers.get("Range")
+                key = (object_name, byte_range)
+                with trace.lock:
+                    cached = trace.cache.get(key) if trace.cache_mode else None
+                if cached is not None and self.command == "GET":
+                    status, headers, body = cached
+                    self.respond(status, headers)
+                    self.wfile.write(body)
+                    with trace.lock:
+                        trace.requests.append(dict(method="GET", object=object_name, byte_range=byte_range,
+                                                   size=len(body), status=status, from_cache=True))
+                    return
                 upstream = HTTPConnection("127.0.0.1", upstream_port, timeout=20)
                 try:
-                    # Preserve the signed host and path for the test S3 backend.
                     upstream.request(self.command, self.path, headers=dict(self.headers.items()))
                     response = upstream.getresponse()
-                    self.send_response(response.status)
-                    for key, value in response.getheaders():
-                        if key.lower() not in ("transfer-encoding", "connection"):
-                            self.send_header(key, value)
-                    self.send_header("Connection", "close")
-                    self.end_headers()
+                    headers = response.getheaders()
+                    cacheable = (self.command == "GET" and response.status in (200, 206)
+                                 and self.metadata_candidate(object_name, byte_range, headers))
+                    self.respond(response.status, headers)
                     size = 0
+                    parts = []
                     if self.command == "GET":
                         while data := response.read(65536):
                             self.wfile.write(data)
                             size += len(data)
+                            if cacheable:
+                                parts.append(data)
                     with trace.lock:
-                        trace.requests.append(dict(method=self.command, object=urlsplit(self.path).path,
-                                                   byte_range=self.headers.get("Range"), size=size,
-                                                   status=response.status))
+                        if cacheable and size <= (2 << 20) - trace.cache_bytes and key not in trace.cache:
+                            body = b"".join(parts)
+                            trace.cache[key] = (response.status, headers, body)
+                            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.getheader("Content-Range", ""))
+                            if trace.cache_mode == "footer" and match and len(body) == 8 and body[4:] == b"PAR1":
+                                trace.footer_starts[object_name] = int(match[3]) - 8 - int.from_bytes(body[:4], "little")
+                            trace.cache_bytes += size
+                        trace.requests.append(dict(method=self.command, object=object_name, byte_range=byte_range,
+                                                   size=size, status=response.status, from_cache=False))
                 except (ConnectionError, TimeoutError):
                     self.close_connection = True
                 finally:
                     upstream.close()
+
+            def metadata_candidate(self, object_name, byte_range, headers):
+                if trace.cache_mode == "manifest":
+                    return object_name.endswith(".avro")
+                if trace.cache_mode != "footer" or not object_name.endswith(".parquet") or byte_range is None:
+                    return False
+                header = next((value for key,value in headers if key.lower()=="content-range"), "")
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", header)
+                if not match:
+                    return False
+                start, end, size = map(int, match.groups())
+                if start == size - 8 and end == size - 1:
+                    return True
+                with trace.lock:
+                    footer_start = trace.footer_starts.get(object_name)
+                return footer_start is not None and footer_start > 0 and start >= footer_start
+
+            def respond(self, status, headers):
+                self.send_response(status)
+                for key,value in headers:
+                    if key.lower() not in ("transfer-encoding", "connection"):
+                        self.send_header(key,value)
+                self.send_header("Connection", "close")
+                self.end_headers()
 
             def log_message(self, *_):
                 pass
@@ -197,6 +246,13 @@ class ReadTrace:
         threading.Thread(target=http.serve_forever, daemon=True).start()
         stack.callback(http.shutdown)
         self.endpoint = f"http://127.0.0.1:{http.server_port}"
+
+    def reset_cache(self, mode=None):
+        with self.lock:
+            self.cache_mode = mode
+            self.cache.clear()
+            self.footer_starts.clear()
+            self.cache_bytes = 0
 
     def mark(self):
         with self.lock:
@@ -319,31 +375,42 @@ def check_runtime_cases(client, output, runtime_cases, output_dir, trace=None):
 
 
 def profile_metadata(client, output, runtime_cases, output_dir, trace):
-    """Repeated snapshot reads, no new cache. The first observation is cold-ish
-    only for this connection; it may be warm in OS/S3. Never claim a cold disk."""
+    """Measure no-store-cold claims: cold means empty experimental proxy cache."""
+    if trace is None:
+        raise ValueError("metadata profile requires --trace-object-reads")
     by_name = {c["name"]: c for c in runtime_cases}
     report = {}
     for name in ("runtime_manifests", "runtime_m2_rowgroups", "runtime_date_old"):
         if name not in by_name:
             continue
-        snapshot=by_name[name]["snapshot"]
-        sql=f"SELECT SUM(id) FROM reporting.exports.{name} FOR VERSION AS OF {snapshot}"
-        expected=read_query_results(client, output, sql)
-        samples=[]
-        for index in range(4):
-            stamp=trace.mark() if trace else None
-            started=time.perf_counter()
-            plan=read_query_results(client, output, "EXPLAIN ANALYZE " + sql)
-            elapsed=(time.perf_counter()-started)*1000
-            stats=runtime_scan_stats(plan)
-            scan=next(row for row in plan if "[iceberg]" in row and "iceberg: {" in row)
-            times={key: value for key,value in re.findall(r"(plan_time|footer_time): ([^,}]+)",scan)}
-            samples.append(dict(sample=index+1, elapsed_ms=elapsed, plan=plan, stats=stats, times=times,
-                                requests=trace.since(stamp) if trace else []))
-        check_results(client, output, sql, expected)
-        report[name]=dict(sql=sql, snapshot=snapshot, rows=expected, samples=samples)
+        snapshot = by_name[name]["snapshot"]
+        sql = f"SELECT SUM(id) FROM reporting.exports.{name} FOR VERSION AS OF {snapshot}"
+        expected = read_query_results(client, output, sql)
+        modes = {}
+        for mode in (None, "manifest", "footer"):
+            trace.reset_cache(mode)
+            samples = []
+            for index in range(5):
+                stamp = trace.mark()
+                started = time.perf_counter()
+                plan = read_query_results(client, output, "EXPLAIN ANALYZE " + sql)
+                elapsed = (time.perf_counter()-started)*1000
+                stats = runtime_scan_stats(plan)
+                scan = next(row for row in plan if "[iceberg]" in row and "iceberg: {" in row)
+                times = dict(re.findall(r"(plan_time|footer_time): ([^,}]+)",scan))
+                requests = trace.since(stamp)
+                cached = [request for request in requests if request["from_cache"]]
+                if index == 0 and cached and not any(r["from_cache"] is False for r in requests):
+                    raise RuntimeError("empty proxy cache did not contact RustFS")
+                samples.append(dict(sample=index+1, elapsed_ms=elapsed, plan=plan, stats=stats, times=times,
+                                    cached_requests=len(cached), upstream_requests=len(requests)-len(cached),
+                                    requests=requests))
+            check_results(client, output, sql, expected)
+            modes[mode or "off"] = samples
+        trace.reset_cache()
+        report[name] = dict(sql=sql, snapshot=snapshot, rows=expected, modes=modes)
     (output_dir/"metadata-profile.json").write_text(json.dumps(report,indent=2)+"\n")
-    print("Captured repeated same-snapshot manifest/footer profile (no cross-statement cache)",flush=True)
+    print("Captured cold/warm manifest and footer profiles with isolated proxy controls",flush=True)
 
 
 def check_optimizer_gate(client, output, runtime_cases, output_dir):
@@ -402,7 +469,7 @@ def check_optimizer_gate(client, output, runtime_cases, output_dir):
 
 
 def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root, pruning_cases,
-                   runtime_cases, output_dir, compare_config=None, trace=None):
+                   runtime_cases, output_dir, compare_config=None, trace=None, profile=False):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -533,6 +600,8 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
 
     check_runtime_cases(client, output, runtime_cases, output_dir, trace)
     check_optimizer_gate(client, output, runtime_cases, output_dir)
+    if profile:
+        profile_metadata(client, output, runtime_cases, output_dir, trace)
     if compare_config is not None:
         from oceanbase_join_compare import CASES, collect
         fixtures = {case["name"]: case for case in runtime_cases}
@@ -721,7 +790,7 @@ def run(args, output_dir):
                                   full_rows={name: [str(row[0]) for row in cases_by_name[name]["rows"]] for name in runtime_names})
         exercise_mysql(
             stack, mysql, logs, cases, [responses[case["name"]] for case in cases],
-            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir, compare_config, trace,
+            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir, compare_config, trace, args.profile_metadata,
         )
 
 
@@ -730,10 +799,13 @@ def main():
     parser.add_argument("--fixture-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--bin-dir", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--rustfs", type=lambda path: Path(path).resolve(), required=True)
+    parser.add_argument("--profile-metadata", action="store_true", help="profile repeated same-snapshot manifest and footer I/O")
     parser.add_argument("--trace-object-reads", action="store_true", help="cross-check TiDB scan counters at the S3 HTTP boundary")
     parser.add_argument("--compare-tidb", action="store_true", help="also validate the TiDB side of the external comparison runner")
     parser.add_argument("--mysql", default="mysql", help="MySQL-compatible command-line client")
     args = parser.parse_args()
+    if args.profile_metadata and not args.trace_object_reads:
+        parser.error("--profile-metadata requires --trace-object-reads")
     output_dir = Path(tempfile.mkdtemp(prefix="tidb-iceberg-smoke-"))
     try:
         run(args, output_dir)
