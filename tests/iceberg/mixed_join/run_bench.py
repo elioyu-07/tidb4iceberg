@@ -54,7 +54,7 @@ def timed(connection, statement, expected):
     return (end - start) * 1000, end
 
 
-def launch_cluster(stack, args, fixture):
+def launch_cluster(stack, args, fixture, *, customers=CUSTOMERS, trace_endpoint=None):
     secure = Path(stack.enter_context(TemporaryDirectory(prefix="tilake-mixed-join-")))
     cert, key, token_file = (secure / name for name in ("cert.pem", "key.pem", "token"))
     token = secrets.token_urlsafe(30)
@@ -69,7 +69,8 @@ def launch_cluster(stack, args, fixture):
     access, secret = "bench" + secrets.token_hex(8), secrets.token_hex(20)
     aws_env = dict(
         AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret,
-        AWS_ENDPOINT_URL_S3=s3_url, AWS_EC2_METADATA_DISABLED="true", SSL_CERT_FILE=str(cert),
+        AWS_ENDPOINT_URL_S3=trace_endpoint(s3_port) if trace_endpoint else s3_url,
+        AWS_EC2_METADATA_DISABLED="true", SSL_CERT_FILE=str(cert),
     )
 
     def start(label, binary, *options, environment=None):
@@ -197,15 +198,16 @@ def launch_cluster(stack, args, fixture):
         execute(connection, "CREATE TABLE app.stores (id BIGINT PRIMARY KEY, market BIGINT, INDEX (market))")
         execute(connection, "INSERT INTO app.customers SELECT id, id % 997 FROM ("
                 "SELECT a.n + 10*b.n + 100*c.n + 1000*d.n + 10000*e.n AS id FROM "
-                "app.digits a, app.digits b, app.digits c, app.digits d, app.digits e) AS customer_ids")
+                "app.digits a, app.digits b, app.digits c, app.digits d, app.digits e) AS customer_ids"
+                + (f" WHERE id < {customers}" if customers != CUSTOMERS else ""))
         execute(connection, "INSERT INTO app.stores VALUES " + ", ".join(f"({n}, {n})" for n in range(STORES)))
-        if execute(connection, "SELECT COUNT(*) FROM app.customers") != ((CUSTOMERS,),):
+        if execute(connection, "SELECT COUNT(*) FROM app.customers") != ((customers,),):
             raise AssertionError("incorrect TiKV customer fixture")
 
         def statistics_ready():
             rows = execute(connection, "SHOW STATS_META WHERE Db_name = 'app'")
             counts = {row[1]: row[5] for row in rows}
-            if counts.get("customers") == CUSTOMERS and counts.get("stores") == STORES:
+            if counts.get("customers") == customers and counts.get("stores") == STORES:
                 return True
             execute(connection, "ANALYZE TABLE app.customers, app.stores")
             return False

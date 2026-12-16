@@ -104,3 +104,31 @@ from the JOIN plan alongside actual opens and build wait. The cost model
 currently credits only small integer identity-pruning cases with complete
 partition statistics. Use the same standalone runtime toggle to verify
 results; the toggle intentionally does not alter the selected JOIN plan.
+
+## Four-table JOINs with a large manifest set
+
+Generate the Spark reference, then run the isolated TiKV and RustFS comparison.
+
+```sh
+bench_tmp=$(mktemp -d)
+SPARK_LOCAL_IP=127.0.0.1 python tests/iceberg/mixed_join/make_four_table_fixture.py \
+  --jars-dir /path/to/jars --output "$bench_tmp/fixture"
+
+python tests/iceberg/mixed_join/run_four_table.py \
+  --fixture "$bench_tmp/fixture" --out "$bench_tmp/result" \
+  --tidb /path/to/tidb-server --pd /path/to/pd-server \
+  --tikv /path/to/tikv-server --rustfs /path/to/rustfs
+```
+
+The reference pins an evolved snapshot with 3,072 data files and a position
+delete. The four active files contain 65,535 visible order rows. The remaining
+files exercise manifest pruning. Both queries join orders to the same three
+TiKV dimensions, with sparse and dense build-side filters. The sparse query's
+store equality is derived through the JOIN and can prune order files at runtime.
+
+Read `joins.json` for the Spark result check, actual candidate shapes and
+duplicate orders, per-operator row counts, Iceberg files and bytes, planning
+samples and raw query latency samples. Each legal connected left-deep order is
+requested with `STRAIGHT_JOIN`. The reported p95 target compares the default
+against the fastest measured shape on the same server and snapshot. Run in an
+otherwise idle environment and pin the same CPUs when comparing binaries.
