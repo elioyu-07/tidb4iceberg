@@ -49,6 +49,9 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 		if info.Name.L != name.L {
 			continue
 		}
+		if info.SourceID <= 0 {
+			return config.IcebergCatalog{}, fmt.Errorf("Iceberg Catalog %q has no source identity", info.Name.O)
+		}
 		cfg := config.IcebergCatalog{
 			CatalogName: info.Name.O, URI: info.URI, Warehouse: info.Warehouse,
 			DataRoot: info.DataRoot, AuthProfile: info.AuthProfile,
@@ -59,7 +62,7 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 			}
 			cfg.Namespace = []string{namespace}
 			cfg.PrivilegeDB = privilege.IcebergCatalogGrantDBPrefix +
-				identityDigest([]string{strconv.FormatInt(info.SourceIdentity(), 10), namespace}, 32)
+				identityDigest([]string{strconv.FormatInt(info.SourceID, 10), namespace}, 32)
 		}
 		return cfg, nil
 	}

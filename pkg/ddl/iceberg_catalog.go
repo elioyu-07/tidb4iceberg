@@ -164,8 +164,8 @@ func onIcebergCatalog(jobCtx *jobContext, job *model.Job) (int64, error) {
 	} else {
 		info.Version = version
 		info.SourceID = version
-		if current != nil && current.URI == info.URI && current.Warehouse == info.Warehouse && current.DataRoot == info.DataRoot {
-			info.SourceID = current.SourceIdentity()
+		if current != nil && current.SourceID > 0 && current.URI == info.URI && current.Warehouse == info.Warehouse && current.DataRoot == info.DataRoot {
+			info.SourceID = current.SourceID
 		}
 		err = jobCtx.metaMut.PutIcebergCatalog(&info)
 	}

@@ -434,9 +434,6 @@ func (t *TableCommon) RecordKey(h kv.Handle) kv.Key {
 // `touched` means which columns are really modified, used for secondary indices.
 // Length of `oldData` and `newData` equals to length of `t.WritableCols()`.
 func (t *TableCommon) UpdateRecord(ctx table.MutateContext, txn kv.Transaction, h kv.Handle, oldData, newData []types.Datum, touched []bool, opts ...table.UpdateRecordOption) error {
-	if t.meta.Iceberg != nil {
-		return table.ErrUnsupportedOp
-	}
 	opt := table.NewUpdateRecordOpt(opts...)
 	return t.updateRecord(ctx, txn, h, oldData, newData, touched, opt)
 }
@@ -739,9 +736,6 @@ func checkTempTableSize(tmpTable tblctx.TemporaryTableHandler, sizeLimit int64) 
 
 // AddRecord implements table.Table AddRecord interface.
 func (t *TableCommon) AddRecord(sctx table.MutateContext, txn kv.Transaction, r []types.Datum, opts ...table.AddRecordOption) (recordID kv.Handle, err error) {
-	if t.meta.Iceberg != nil {
-		return nil, table.ErrUnsupportedOp
-	}
 	// TODO: optimize the allocation (and calculation) of opt.
 	opt := table.NewAddRecordOpt(opts...)
 	return t.addRecord(sctx, txn, r, opt)
@@ -1180,9 +1174,6 @@ func GetChangingColVal(ctx exprctx.BuildContext, cols []*table.Column, col *tabl
 
 // RemoveRecord implements table.Table RemoveRecord interface.
 func (t *TableCommon) RemoveRecord(ctx table.MutateContext, txn kv.Transaction, h kv.Handle, r []types.Datum, opts ...table.RemoveRecordOption) error {
-	if t.meta.Iceberg != nil {
-		return table.ErrUnsupportedOp
-	}
 	opt := table.NewRemoveRecordOpt(opts...)
 	return t.removeRecord(ctx, txn, h, r, opt)
 }

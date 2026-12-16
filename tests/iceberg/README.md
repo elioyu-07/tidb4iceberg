@@ -119,10 +119,9 @@ profile's token file atomically to rotate credentials for the same source.
 
 `DROP CATALOG sales_lake` removes the TiDB connection. Iceberg files and
 tables stay under their REST Catalog. Older namespace mappings, local table
-registrations and startup connection definitions have been retired. Remove
-their configuration keys and use the three-part form. A local table entry
-created by older registration syntax can be removed with `DROP TABLE`, which
-removes only that entry.
+registrations and startup connection definitions have been retired. Remove their configuration keys and use the
+three-part form. This release rejects persisted registrations; use a cluster
+without those registrations.
 
 ## Historical reads
 

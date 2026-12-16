@@ -16,7 +16,6 @@ package model
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -169,9 +168,6 @@ type TableInfo struct {
 	Compression string `json:"compression"`
 
 	View *ViewInfo `json:"view"`
-
-	// Retired registration metadata only. Such entries must never open as native tables.
-	Iceberg *json.RawMessage `json:"iceberg,omitempty"`
 
 	Sequence *SequenceInfo `json:"sequence"`
 

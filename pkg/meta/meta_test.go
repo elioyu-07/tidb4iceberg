@@ -37,6 +37,7 @@ import (
 	_ "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/structure"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/intest"
@@ -1270,4 +1271,28 @@ func TestInfoSchemaMiscFieldsCorrectnessAfterBootstrap(t *testing.T) {
 	require.Equal(t, referredFk[0].ChildFKName, tblInfo.ForeignKeys[0].Name)
 	// temp table
 	require.True(t, is.HasTemporaryTable())
+}
+
+func TestIcebergRegistrationMetadataIsRejected(t *testing.T) {
+	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, txn.Rollback()) }()
+
+	m := meta.NewMutator(txn)
+	require.NoError(t, m.CreateDatabase(&model.DBInfo{ID: 1, Name: pmodel.NewCIStr("test")}))
+	raw := structure.NewStructure(txn, txn, []byte("m"))
+	require.NoError(t, raw.HSet([]byte("DB:1"), meta.TableKey(2), []byte(
+		`{"id":2,"name":{"O":"old_alias","L":"old_alias"},"iceberg":{"table_name":"orders"}}`,
+	)))
+
+	const rejected = "unsupported Iceberg registration metadata"
+	_, err = m.GetTable(1, 2)
+	require.ErrorContains(t, err, rejected)
+	_, err = m.ListTables(context.Background(), 1)
+	require.ErrorContains(t, err, rejected)
+	_, err = m.ListSimpleTables(1)
+	require.ErrorContains(t, err, rejected)
 }

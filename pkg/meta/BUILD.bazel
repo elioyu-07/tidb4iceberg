@@ -54,6 +54,7 @@ go_test(
         "//pkg/planner/core",
         "//pkg/session",
         "//pkg/store/mockstore",
+        "//pkg/structure",
         "//pkg/testkit/testsetup",
         "//pkg/util",
         "//pkg/util/dbterror",

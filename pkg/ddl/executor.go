@@ -4225,7 +4225,7 @@ func (e *executor) dropTableObject(
 			}
 
 			tempTableType := tableInfo.Meta().TempTableType
-			if config.CheckTableBeforeDrop && tempTableType == model.TempTableNone && tableInfo.Meta().Iceberg == nil {
+			if config.CheckTableBeforeDrop && tempTableType == model.TempTableNone {
 				err := adminCheckTableBeforeDrop(e.sessPool, fullti)
 				if err != nil {
 					return err

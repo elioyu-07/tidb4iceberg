@@ -396,10 +396,6 @@ func GetTableInfoAndCancelFaultJob(t *meta.Mutator, job *model.Job, schemaID int
 		return nil, errors.Trace(err)
 	}
 
-	if tblInfo.Iceberg != nil {
-		job.State = model.JobStateCancelled
-		return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("the Iceberg table is read-only")
-	}
 	if tblInfo.State != model.StatePublic {
 		job.State = model.JobStateCancelled
 		return nil, dbterror.ErrInvalidDDLState.GenWithStack("table %s is not in public, but %s", tblInfo.Name, tblInfo.State)

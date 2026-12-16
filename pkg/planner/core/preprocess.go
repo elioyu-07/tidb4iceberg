@@ -893,10 +893,6 @@ func (p *preprocessor) checkAdminCheckTableGrammar(stmt *ast.AdminStmt) {
 			p.err = err
 			return
 		}
-		if tableInfo.Meta().Iceberg != nil {
-			p.err = icebergcatalog.ErrReadOnly
-			return
-		}
 		tempTableType := tableInfo.Meta().TempTableType
 		if (stmt.Tp == ast.AdminCheckTable || stmt.Tp == ast.AdminChecksumTable || stmt.Tp == ast.AdminCheckIndex) && tempTableType != model.TempTableNone {
 			if stmt.Tp == ast.AdminChecksumTable {
@@ -1677,15 +1673,6 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 	}
 
 	if p.flag&inCreateOrDropTable > 0 {
-		switch stmt := p.root.(type) {
-		case *ast.DropTableStmt:
-		case *ast.CreateTableStmt:
-			if stmt.Table != tn {
-				p.rejectIcebergDDL(tn)
-			}
-		default:
-			p.rejectIcebergDDL(tn)
-		}
 		// The table may not exist in create table or drop table statement.
 		if p.flag&inRepairTable > 0 {
 			// Create stmt is in repair stmt, skip resolving the table to avoid error.
@@ -1728,10 +1715,6 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 	}
 
 	tableInfo := table.Meta()
-	if tableInfo.Iceberg != nil {
-		p.err = errors.New("Iceberg registration has been removed; use catalog.namespace.table")
-		return
-	}
 	if tn.Version != nil {
 		p.err = errors.New("FOR VERSION AS OF requires an external table with version history")
 		return
@@ -1759,13 +1742,6 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		DBInfo:    dbInfo,
 		TableInfo: tableInfo,
 	})
-}
-
-func (p *preprocessor) rejectIcebergDDL(tn *ast.TableName) {
-	tbl, err := p.ensureInfoSchema().TableByName(p.ctx, tn.Schema, tn.Name)
-	if err == nil && tbl.Meta().Iceberg != nil {
-		p.err = icebergcatalog.ErrReadOnly
-	}
 }
 
 func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog) error {

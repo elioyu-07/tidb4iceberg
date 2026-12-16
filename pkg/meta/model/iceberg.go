@@ -28,14 +28,6 @@ type IcebergCatalogInfo struct {
 	SourceID    int64        `json:"source_id,omitempty"`
 }
 
-// SourceIdentity identifies the source across changes to credentials.
-func (c *IcebergCatalogInfo) SourceIdentity() int64 {
-	if c.SourceID != 0 {
-		return c.SourceID
-	}
-	return c.Version
-}
-
 // IcebergCatalogArgs publishes a complete catalog revision atomically.
 type IcebergCatalogArgs struct {
 	Catalog         *IcebergCatalogInfo `json:"catalog"`

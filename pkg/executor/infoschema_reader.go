@@ -702,9 +702,6 @@ func (e *memtableRetriever) setDataFromOneTable(
 			autoIncID = getAutoIncrementID(e.is, sctx, table)
 		}
 		tableType, engine := "BASE TABLE", "InnoDB"
-		if table.Iceberg != nil {
-			tableType, engine = "EXTERNAL TABLE", "Iceberg"
-		}
 		if util.IsSystemView(schema.L) {
 			tableType = "SYSTEM VIEW"
 		}

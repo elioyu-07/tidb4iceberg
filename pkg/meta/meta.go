@@ -1007,7 +1007,7 @@ func (m *Mutator) IterTables(dbID int64, fn func(info *model.TableInfo) error) e
 		}
 
 		tbInfo := &model.TableInfo{}
-		err := json.Unmarshal(r.Value, tbInfo)
+		err := decodeTableInfo(r.Value, tbInfo)
 		if err != nil {
 			return errors.Trace(err)
 		}
@@ -1079,7 +1079,7 @@ func IterAllTables(ctx context.Context, store kv.Storage, startTs uint64, concur
 				}
 
 				tbInfo := &model.TableInfo{}
-				err := json.Unmarshal(value, tbInfo)
+				err := decodeTableInfo(value, tbInfo)
 				if err != nil {
 					return errors.Trace(err)
 				}
@@ -1221,7 +1221,7 @@ func (m *Mutator) GetAllNameToIDAndTheMustLoadedTableInfo(dbID int64) (map[strin
 		res[strings.Clone(key)] = int64(id)
 		if isTableInfoMustLoad(value, true, checkAttributesInOrder...) {
 			tbInfo := &model.TableInfo{}
-			err = json.Unmarshal(value, tbInfo)
+			err = decodeTableInfo(value, tbInfo)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -1255,7 +1255,7 @@ func GetTableInfoWithAttributes(m *Mutator, dbID int64, filterAttrs ...MustLoadF
 
 		if isTableInfoMustLoad(value, false, filterAttrs...) {
 			tbInfo := &model.TableInfo{}
-			err := json.Unmarshal(value, tbInfo)
+			err := decodeTableInfo(value, tbInfo)
 			if err != nil {
 				return errors.Trace(err)
 			}
@@ -1287,7 +1287,7 @@ func (m *Mutator) ListTables(ctx context.Context, dbID int64) ([]*model.TableInf
 		}
 
 		tbInfo := &model.TableInfo{}
-		err = json.Unmarshal(r.Value, tbInfo)
+		err = decodeTableInfo(r.Value, tbInfo)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -1329,6 +1329,13 @@ var tableNameInfoFields = []string{"id", "name"}
 
 // FastUnmarshalTableNameInfo is exported for testing.
 func FastUnmarshalTableNameInfo(data []byte) (*model.TableNameInfo, error) {
+	// Keep partial decoding for normal table names. The full decoder is
+	// only necessary if the serialized metadata could carry the removed field.
+	if bytes.Contains(data, []byte(`"iceberg"`)) {
+		if err := decodeTableInfo(data, &model.TableInfo{}); err != nil {
+			return nil, err
+		}
+	}
 	m, err := partialjson.ExtractTopLevelMembers(data, tableNameInfoFields)
 	if err != nil {
 		return nil, errors.Trace(err)
@@ -1532,6 +1539,21 @@ func whichMagicType(b byte) int {
 	return typeUnknown
 }
 
+// decodeTableInfo refuses removed registration metadata at the metadata boundary.
+func decodeTableInfo(data []byte, info *model.TableInfo) error {
+	wire := struct {
+		*model.TableInfo
+		Registration *json.RawMessage `json:"iceberg"`
+	}{TableInfo: info}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.Registration != nil {
+		return errors.New("unsupported Iceberg registration metadata; use catalog.namespace.table")
+	}
+	return nil
+}
+
 // GetTable gets the table value in database with tableID.
 func (m *Mutator) GetTable(dbID int64, tableID int64) (*model.TableInfo, error) {
 	// Check if db exists.
@@ -1547,7 +1569,7 @@ func (m *Mutator) GetTable(dbID int64, tableID int64) (*model.TableInfo, error) 
 	}
 
 	tableInfo := &model.TableInfo{}
-	err = json.Unmarshal(value, tableInfo)
+	err = decodeTableInfo(value, tableInfo)
 	tableInfo.DBID = dbID
 	return tableInfo, errors.Trace(err)
 }

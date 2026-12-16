@@ -609,8 +609,6 @@ type showInfo struct {
 // getTableType returns the type of the table.
 func (e *ShowExec) getTableType(tb *model.TableInfo) string {
 	switch {
-	case tb.Iceberg != nil:
-		return "EXTERNAL TABLE"
 	case tb.IsView():
 		return "VIEW"
 	case tb.IsSequence():
@@ -1239,9 +1237,6 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, tableInfo *model.T
 }
 
 func constructResultOfShowCreateTable(ctx sessionctx.Context, dbName *pmodel.CIStr, tableInfo *model.TableInfo, allocators autoid.Allocators, buf *bytes.Buffer) (err error) {
-	if tableInfo.Iceberg != nil {
-		return errors.New("Iceberg registration has been removed; use catalog.namespace.table")
-	}
 	if tableInfo.IsView() {
 		fetchShowCreateTable4View(ctx, tableInfo, buf)
 		return nil

@@ -70,10 +70,6 @@ func createTable(jobCtx *jobContext, job *model.Job, r autoid.Requirement, args 
 	}
 
 	metaMut := jobCtx.metaMut
-	if tbInfo.Iceberg != nil {
-		job.State = model.JobStateCancelled
-		return tbInfo, errors.New("Iceberg table registration has been removed")
-	}
 	err = checkConstraintNamesNotExists(metaMut, schemaID, tbInfo.Constraints)
 	if err != nil {
 		if infoschema.ErrCheckConstraintDupName.Equal(err) {
@@ -1231,7 +1227,7 @@ func setColumnFlagWithConstraint(colMap map[string]*table.Column, v *ast.Constra
 // BuildTableInfoWithLike builds a new table info according to CREATE TABLE ... LIKE statement.
 func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *ast.CreateTableStmt) (*model.TableInfo, error) {
 	// Check the referred table is a real table object.
-	if referTblInfo.IsSequence() || referTblInfo.IsView() || referTblInfo.Iceberg != nil {
+	if referTblInfo.IsSequence() || referTblInfo.IsView() {
 		return nil, dbterror.ErrWrongObject.GenWithStackByArgs(ident.Schema, referTblInfo.Name, "BASE TABLE")
 	}
 	tblInfo := *referTblInfo
