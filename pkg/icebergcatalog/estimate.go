@@ -17,6 +17,7 @@ package icebergcatalog
 import (
 	"context"
 	"errors"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -33,10 +34,13 @@ const (
 
 var errEstimateBudget = errors.New("Iceberg scan estimate exceeded its metadata budget")
 
-// ScanEstimate describes candidate data files before applying row deletes or the
-// remaining SQL filters. Negative byte or file counts indicate unknown totals.
+// ScanEstimate describes candidate data files before applying row deletes or
+// remaining SQL filters. Bytes and Rows describe the whole distinct files;
+// ScanBytes describes planned byte ranges, not projected-column I/O. A
+// snapshot-summary estimate does not know how many split tasks it will create.
 type ScanEstimate struct {
 	Rows, Bytes, Files int64
+	Tasks, ScanBytes   int64
 	FromFiles          bool
 	// PartitionNDV is the distinct non-null identity-partition value count by Iceberg field ID.
 	PartitionNDV map[int64]int64
@@ -58,6 +62,7 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 		Rows:  props.GetInt64("total-records", -1),
 		Bytes: props.GetInt64("total-files-size", -1),
 		Files: props.GetInt64("total-data-files", -1),
+		Tasks: -1, ScanBytes: props.GetInt64("total-files-size", -1),
 	}
 	deleteFiles := props.GetInt64("total-delete-files", 0)
 	if summary.Files >= 0 && deleteFiles >= 0 && summary.Files <= maxEstimateFiles-deleteFiles {
@@ -66,7 +71,7 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 			partitionFields = s.integerIdentityPartitions(joinColumns)
 		}
 		if filter != nil || len(partitionFields) != 0 {
-			if selected := s.estimateFiles(ctx, filter, partitionFields); selected != nil {
+			if selected := s.estimateFiles(ctx, filter, partitionFields); selected != nil && selected.Rows >= 0 {
 				return selected
 			}
 		}
@@ -94,15 +99,57 @@ func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanEx
 	if err != nil || ctx.Err() != nil {
 		return nil
 	}
-	estimate := &ScanEstimate{Files: int64(len(tasks)), FromFiles: true}
-	for _, task := range tasks {
-		estimate.Rows += task.File.Count()
-		estimate.Bytes += task.File.FileSizeBytes()
-	}
+	estimate := summarizeIcebergTasks(tasks)
 	if len(partitionFields) != 0 {
 		estimate.PartitionNDV = countIdentityPartitionValues(tasks, partitionFields)
 	}
 	return estimate
+}
+
+// summarizeIcebergTasks counts file metadata once, even when only non-zero
+// offsets are retained. Normally the planner returns disjoint ranges; for
+// duplicate or overlapping input, cap the estimate at the containing file.
+func summarizeIcebergTasks(tasks []table.FileScanTask) *ScanEstimate {
+	type fileEstimate struct {
+		size, span int64
+		whole      bool
+	}
+	files := make(map[string]fileEstimate, len(tasks))
+	estimate := &ScanEstimate{Tasks: int64(len(tasks)), FromFiles: true}
+	for _, task := range tasks {
+		key := task.File.FilePath()
+		file, seen := files[key]
+		if !seen {
+			file.size = task.File.FileSizeBytes()
+			estimate.Rows = addIcebergEstimate(estimate.Rows, task.File.Count())
+			estimate.Bytes = addIcebergEstimate(estimate.Bytes, file.size)
+		}
+		if !file.whole {
+			// Unknown ranges must not look like zero-cost scans.
+			if task.Length <= 0 || task.Start < 0 || file.size < 0 || task.Start > file.size || task.Length > file.size-task.Start {
+				file.whole = true
+			} else {
+				file.span += min(task.Length, file.size-file.span)
+			}
+		}
+		files[key] = file
+	}
+	estimate.Files = int64(len(files))
+	for _, file := range files {
+		bytes := file.span
+		if file.whole {
+			bytes = file.size
+		}
+		estimate.ScanBytes = addIcebergEstimate(estimate.ScanBytes, bytes)
+	}
+	return estimate
+}
+
+func addIcebergEstimate(total, next int64) int64 {
+	if total < 0 || next < 0 || next > math.MaxInt64-total {
+		return -1
+	}
+	return total + next
 }
 
 // integerIdentityPartitions associates the source field with its partition

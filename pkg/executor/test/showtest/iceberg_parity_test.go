@@ -260,6 +260,12 @@ func TestIcebergSparkParity(t *testing.T) {
 				}
 				if tc.SplitCount {
 					require.Regexp(t, `files: (?:[2-9]|[1-9][0-9]+),`, plan)
+					require.Contains(t, plan, "planned_unique_data_files: 1,")
+					// Force manifest estimation with the retained date predicate.
+					splitPlan := tk.MustQuery("explain select sum(length(payload)) from " + alias + " where order_date >= DATE '2026-12-08'").String()
+					require.Contains(t, splitPlan, "est_data_rows:16000,")
+					require.Contains(t, splitPlan, "est_files:1,")
+					require.Regexp(t, `est_scan_tasks:(?:[2-9]|[1-9][0-9]+),`, splitPlan)
 				}
 			}
 

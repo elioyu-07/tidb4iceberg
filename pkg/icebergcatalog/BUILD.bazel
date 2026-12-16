@@ -46,6 +46,7 @@ go_test(
         "//pkg/config",
         "//pkg/parser/model",
         "@com_github_apache_iceberg_go//:iceberg-go",
+        "@com_github_apache_iceberg_go//table",
         "@com_github_stretchr_testify//require",
     ],
 )

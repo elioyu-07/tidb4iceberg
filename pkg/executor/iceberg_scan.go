@@ -362,7 +362,7 @@ func (e *icebergScanExec) Close() error {
 			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
 			runtimePlanning: e.stats.RuntimePlanning, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
-			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes,
+			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes, plannedScanBytes: e.stats.PlannedScanBytes, plannedUniqueDataFiles: e.stats.PlannedUniqueDataFiles,
 			readConcurrency: e.stats.ReadConcurrency, metadataCount: e.metadataCount != nil,
 		})
 	}
@@ -495,21 +495,23 @@ func withIcebergMetadataCount(agg, child exec.Executor, plan *plannercore.Physic
 }
 
 type icebergRuntimeStats struct {
-	firstIO, planTime                     time.Duration
-	plannedDataBytes                      int64
-	readConcurrency                       int
-	metadataCount                         bool
-	files, opens, bytesRead, peakArrow    int64
-	runtimeStatus, runtimeFallback        string
-	runtimePlanning                       bool
-	runtimeKeys, partitions, droppedTasks int
-	dataFiles, dataBytes                  int64
-	buildWait                             time.Duration
+	firstIO, planTime                        time.Duration
+	plannedDataBytes                         int64
+	plannedScanBytes, plannedUniqueDataFiles int64
+	readConcurrency                          int
+	metadataCount                            bool
+	files, opens, bytesRead, peakArrow       int64
+	runtimeStatus, runtimeFallback           string
+	runtimePlanning                          bool
+	runtimeKeys, partitions, droppedTasks    int
+	dataFiles, dataBytes                     int64
+	buildWait                                time.Duration
 }
 
 func (s *icebergRuntimeStats) String() string {
 	info := fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d, plan_time: %s, planned_data_bytes: %d, readers: %d",
 		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow, execdetails.FormatDuration(s.planTime), s.plannedDataBytes, s.readConcurrency)
+	info += fmt.Sprintf(", planned_unique_data_files: %d, planned_scan_bytes: %d", s.plannedUniqueDataFiles, s.plannedScanBytes)
 	if s.metadataCount {
 		info += ", metadata_count: true"
 	}
@@ -534,6 +536,8 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	}
 	s.planTime += n.planTime
 	s.plannedDataBytes += n.plannedDataBytes
+	s.plannedScanBytes += n.plannedScanBytes
+	s.plannedUniqueDataFiles += n.plannedUniqueDataFiles
 	s.readConcurrency = max(s.readConcurrency, n.readConcurrency)
 	s.metadataCount = s.metadataCount && n.metadataCount
 	s.files += n.files

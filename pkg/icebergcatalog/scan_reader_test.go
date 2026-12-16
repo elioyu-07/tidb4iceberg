@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
 
 	"github.com/stretchr/testify/require"
 )
@@ -96,4 +97,24 @@ func TestIcebergJoinCostFallback(t *testing.T) {
 	est.Files = 1
 	require.Equal(t, "small candidate scan", est.RuntimePruningFallback(fieldID, 500, 8, true))
 	require.Empty(t, est.RuntimePruningFallback(fieldID, 500, 8, false))
+}
+
+func TestIcebergSplitScanEstimate(t *testing.T) {
+	const mib = int64(1 << 20)
+	newFile := func(name string, rows, size int64) iceberg.DataFile {
+		b, err := iceberg.NewDataFileBuilder(iceberg.NewPartitionSpec(), iceberg.EntryContentData,
+			name, iceberg.ParquetFile, nil, nil, nil, rows, size)
+		require.NoError(t, err)
+		return b.Build()
+	}
+	f := newFile("first.parquet", 1000000, 128*mib)
+	tasks := make([]table.FileScanTask, 4)
+	for i := range tasks {
+		tasks[i] = table.FileScanTask{File: f, Start: int64(i) * 32 * mib, Length: 32 * mib}
+	}
+	require.Equal(t, &ScanEstimate{Rows: 1000000, Bytes: 128 * mib, Files: 1, Tasks: 4, ScanBytes: 128 * mib, FromFiles: true}, summarizeIcebergTasks(tasks))
+	require.Equal(t, &ScanEstimate{Rows: 1000000, Bytes: 128 * mib, Files: 1, Tasks: 2, ScanBytes: 64 * mib, FromFiles: true}, summarizeIcebergTasks(tasks[2:]))
+	g := newFile("second.parquet", 2000, 8*mib)
+	tasks = append(tasks, table.FileScanTask{File: g, Length: 8 * mib})
+	require.Equal(t, &ScanEstimate{Rows: 1002000, Bytes: 136 * mib, Files: 2, Tasks: 5, ScanBytes: 136 * mib, FromFiles: true}, summarizeIcebergTasks(tasks))
 }

@@ -244,8 +244,14 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 		if estimate.Files >= 0 {
 			info += fmt.Sprintf(", est_files:%d", estimate.Files)
 		}
+		if estimate.Tasks >= 0 {
+			info += fmt.Sprintf(", est_scan_tasks:%d", estimate.Tasks)
+		}
 		if estimate.Bytes >= 0 {
 			info += fmt.Sprintf(", est_data_bytes:%d", estimate.Bytes)
+		}
+		if estimate.ScanBytes >= 0 {
+			info += fmt.Sprintf(", est_scan_bytes:%d", estimate.ScanBytes)
 		}
 		for _, col := range scan.Columns {
 			if ndv, ok := estimate.PartitionNDV[col.ID]; ok {
@@ -347,7 +353,10 @@ func (p *PhysicalMemTable) GetPlanCostVer2(taskType property.TaskType, option *o
 
 func (p *PhysicalMemTable) icebergCostInputs() (rows, bytes, files float64) {
 	estimate := p.IcebergEstimate
-	rows, bytes, files = float64(estimate.Rows), float64(estimate.Bytes), float64(estimate.Files)
+	rows, bytes, files = float64(estimate.Rows), float64(estimate.ScanBytes), float64(estimate.Files)
+	if bytes < 0 {
+		bytes = float64(estimate.Bytes)
+	}
 	if bytes < 0 {
 		bytes = rows * getAvgRowSize(p.StatsInfo(), p.Schema().Columns)
 	}

@@ -277,9 +277,10 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	if stats != nil {
 		stats.PlanTime = p.planningTime
 		stats.PlannedFiles = len(tasks)
-		for _, task := range tasks {
-			stats.PlannedDataBytes += task.File.FileSizeBytes()
-		}
+		estimate := summarizeIcebergTasks(tasks)
+		stats.PlannedDataBytes = estimate.Bytes
+		stats.PlannedUniqueDataFiles = estimate.Files
+		stats.PlannedScanBytes = estimate.ScanBytes
 	}
 	if tryMetadataCount {
 		if count, exact := countIcebergTasks(tasks, hasStaticFilter); exact {
@@ -524,14 +525,16 @@ func (*rootedIcebergIO) Remove(string) error { return errors.New("Iceberg data-r
 
 // ScanStats collects I/O and Arrow allocation data for EXPLAIN ANALYZE.
 type ScanStats struct {
-	PlannedFiles        int
-	PlannedDataBytes    int64
-	PlanTime            time.Duration
-	ReadConcurrency     int
-	RuntimePlanning     bool
-	RuntimePartitions   int
-	RuntimeFallback     string
-	RuntimeDroppedTasks int
+	PlannedFiles           int
+	PlannedDataBytes       int64
+	PlannedUniqueDataFiles int64
+	PlannedScanBytes       int64
+	PlanTime               time.Duration
+	ReadConcurrency        int
+	RuntimePlanning        bool
+	RuntimePartitions      int
+	RuntimeFallback        string
+	RuntimeDroppedTasks    int
 
 	started       time.Time
 	firstIO       atomic.Int64
