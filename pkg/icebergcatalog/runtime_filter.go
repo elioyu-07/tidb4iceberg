@@ -30,6 +30,46 @@ type RuntimePartitionFilter struct {
 	Keys    []iceberg.Literal
 }
 
+// StableIntegerField limits safe metrics pruning to signed integer fields
+// with the same physical type in all retained schemas. Added columns with
+// defaults, promotions, and ambiguous encodings use the ordinary SQL path.
+func (s *ScanSource) StableIntegerField(id int) iceberg.Type {
+	schema := s.Table.Schema()
+	if s.snapshotID != 0 {
+		var err error
+		schema, err = s.Table.Scan(table.WithSnapshotID(s.snapshotID)).Projection()
+		if err != nil {
+			return nil
+		}
+	}
+	field, ok := schema.FindFieldByID(id)
+	if !ok || field.InitialDefault != nil || field.Type != (iceberg.Int32Type{}) && field.Type != (iceberg.Int64Type{}) {
+		return nil
+	}
+	for _, old := range s.Table.Metadata().Schemas() {
+		prev, found := old.FindFieldByID(id)
+		if !found || prev.InitialDefault != nil || !prev.Type.Equals(field.Type) {
+			return nil
+		}
+	}
+	return field.Type
+}
+
+// MetricsIntegerField excludes partition source fields. Their existing
+// projection rules (including wrap-around truncate) remain unchanged.
+func (s *ScanSource) MetricsIntegerField(id int) iceberg.Type {
+	typ := s.StableIntegerField(id)
+	if typ == nil {
+		return nil
+	}
+	for _, spec := range s.Table.Metadata().PartitionSpecs() {
+		if len(spec.FieldsBySourceID(id)) != 0 {
+			return nil
+		}
+	}
+	return typ
+}
+
 // RuntimePartitionType returns the pinned field type if at least one table
 // spec has a supported partition field. Specs that cannot prove a match or
 // exclusion are handled conservatively per file at execution time.

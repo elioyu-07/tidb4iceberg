@@ -2600,6 +2600,10 @@ var defaultSysVars = []*SysVar{
 			s.AnalyzeVersion = tidbOptPositiveInt32(val, DefTiDBAnalyzeVersion)
 			return nil
 		}},
+	{Scope: ScopeSession, Name: TiDBIcebergIntegerPushdown, Value: On, Type: TypeBool, SetSession: func(s *SessionVars, val string) error {
+		s.DisableIcebergIntegerPushdown = !TiDBOptOn(val)
+		return nil
+	}},
 	{Scope: ScopeSession, Name: TiDBIcebergDynamicPruning, Value: On, Type: TypeBool, SetSession: func(s *SessionVars, val string) error {
 		s.DisableIcebergDynamicPruning = !TiDBOptOn(val)
 		return nil

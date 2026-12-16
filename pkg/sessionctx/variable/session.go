@@ -1397,6 +1397,8 @@ type SessionVars struct {
 
 	// DisableIcebergDynamicPruning leaves the physical plan and static filters unchanged.
 	DisableIcebergDynamicPruning bool
+	// DisableIcebergIntegerPushdown is a session-scoped diagnostic switch.
+	DisableIcebergIntegerPushdown bool
 
 	// UseHashJoinV2 indicates whether to use hash join v2.
 	UseHashJoinV2 bool

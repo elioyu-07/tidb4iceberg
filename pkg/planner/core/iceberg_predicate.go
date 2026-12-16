@@ -42,23 +42,28 @@ type icebergPredicateExtractor struct {
 	ctx                context.Context
 	source             *icebergcatalog.ScanSource
 	filter             iceberg.BooleanExpression
+	integerFilter      iceberg.BooleanExpression
 	estimatePredicates []expression.Expression
 	joinInput          bool
 }
 
-func (e *icebergPredicateExtractor) Extract(_ base.PlanContext, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) []expression.Expression {
+func (e *icebergPredicateExtractor) Extract(ctx base.PlanContext, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) []expression.Expression {
 	e.filter = nil
+	e.integerFilter = nil
 	e.estimatePredicates = e.estimatePredicates[:0]
 	for _, pred := range predicates {
-		if filter, exactDateComparison := icebergFilePredicate(e.source, schema, pred, func(idx int) string { return names[idx].OrigColName.O }); filter != nil {
+		columnName := func(idx int) string { return names[idx].OrigColName.O }
+		if filter := icebergNonPartitionIntegerPredicate(e.source, schema, pred, columnName); filter != nil {
+			if !ctx.GetSessionVars().DisableIcebergIntegerPushdown && !ctx.GetSessionVars().StmtCtx.InPreparedPlanBuilding {
+				e.integerFilter = icebergAnd(e.integerFilter, filter)
+			}
+			continue
+		}
+		if filter, exactDateComparison := icebergFilePredicate(e.source, schema, pred, columnName); filter != nil {
 			if exactDateComparison {
 				e.estimatePredicates = append(e.estimatePredicates, pred)
 			}
-			if e.filter == nil {
-				e.filter = filter
-			} else {
-				e.filter = iceberg.NewAnd(e.filter, filter)
-			}
+			e.filter = icebergAnd(e.filter, filter)
 		}
 	}
 	// Keep TiDB's predicate as the final SQL evaluation.
@@ -73,7 +78,7 @@ func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.S
 			joinColumns[col.ID] = struct{}{}
 		}
 	}
-	return source.Estimate(e.ctx, e.filter, joinColumns)
+	return source.Estimate(e.ctx, icebergAnd(e.filter, e.integerFilter), joinColumns)
 }
 
 // IcebergSelectionCovers avoids charging generic selectivity again for DATE
@@ -103,6 +108,9 @@ func (e *icebergPredicateExtractor) IcebergSelectionCovers(est *icebergcatalog.S
 // whether it was a DATE comparison eligible for metadata COUNT(*).
 func icebergFilePredicate(source *icebergcatalog.ScanSource, schema *expression.Schema, pred expression.Expression, columnName func(int) string) (iceberg.BooleanExpression, bool) {
 	comparison, ok := pred.(*expression.ScalarFunction)
+	if ok && comparison.FuncName.L == ast.In {
+		return icebergIntegerIn(source, schema, comparison, columnName), false
+	}
 	if !ok || len(comparison.GetArgs()) != 2 {
 		return nil, false
 	}
@@ -146,7 +154,7 @@ func icebergFilePredicate(source *icebergcatalog.ScanSource, schema *expression.
 	if col.RetType.GetType() == mysql.TypeDate {
 		return icebergDatePredicate(op, ref, literal.Value), true
 	}
-	if literal.Value.Kind() != types.KindInt64 {
+	if literal.Value.Kind() != types.KindInt64 || mysql.HasUnsignedFlag(col.RetType.GetFlag()) {
 		return nil, false
 	}
 	value := literal.Value.GetInt64()
@@ -159,6 +167,108 @@ func icebergFilePredicate(source *icebergcatalog.ScanSource, schema *expression.
 		return icebergIntegerPredicate(source, int(col.ID), op, ref, value, int64(math.MinInt64)), false
 	}
 	return nil, false
+}
+
+func icebergAnd(a, b iceberg.BooleanExpression) iceberg.BooleanExpression {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return iceberg.NewAnd(a, b)
+}
+
+func icebergNonPartitionIntegerPredicate(source *icebergcatalog.ScanSource, schema *expression.Schema, pred expression.Expression, name func(int) string) iceberg.BooleanExpression {
+	cmp, ok := pred.(*expression.ScalarFunction)
+	if !ok {
+		return nil
+	}
+	if cmp.FuncName.L == ast.In {
+		return icebergIntegerIn(source, schema, cmp, name)
+	}
+	args := cmp.GetArgs()
+	if len(args) != 2 {
+		return nil
+	}
+	op := cmp.FuncName.L
+	var left, right = args[0], args[1]
+	if _, ok := left.(*expression.Constant); ok {
+		left, right = right, left
+		switch op {
+		case ast.LT:
+			op = ast.GT
+		case ast.GT:
+			op = ast.LT
+		case ast.LE:
+			op = ast.GE
+		case ast.GE:
+			op = ast.LE
+		}
+	}
+	switch cmp.Function.PbCode() {
+	case tipb.ScalarFuncSig_LTInt, tipb.ScalarFuncSig_LEInt, tipb.ScalarFuncSig_GTInt, tipb.ScalarFuncSig_GEInt:
+	default:
+		return nil
+	}
+	col, ok := left.(*expression.Column)
+	c, constOK := right.(*expression.Constant)
+	if !ok || !constOK || mysql.HasUnsignedFlag(col.RetType.GetFlag()) || c.DeferredExpr != nil || c.ParamMarker != nil || c.Value.Kind() != types.KindInt64 {
+		return nil
+	}
+	idx := schema.ColumnIndex(col)
+	if idx < 0 {
+		return nil
+	}
+	ref := iceberg.Reference(name(idx))
+	val := c.Value.GetInt64()
+	switch source.MetricsIntegerField(int(col.ID)).(type) {
+	case iceberg.Int32Type:
+		if val >= math.MinInt32 && val <= math.MaxInt32 {
+			return icebergOrderedPredicate(op, ref, int32(val))
+		}
+	case iceberg.Int64Type:
+		return icebergOrderedPredicate(op, ref, val)
+	}
+	return nil
+}
+
+// Only accept SQL's exact signed integer IN signature. A coercion, parameter,
+// or NULL follows the normal SQL filter rather than changing scan semantics.
+func icebergIntegerIn(source *icebergcatalog.ScanSource, schema *expression.Schema, fn *expression.ScalarFunction, name func(int) string) iceberg.BooleanExpression {
+	args := fn.GetArgs()
+	if fn.Function.PbCode() != tipb.ScalarFuncSig_InInt || len(args) < 2 || len(args) > 33 {
+		return nil
+	}
+	col, ok := args[0].(*expression.Column)
+	if !ok || mysql.HasUnsignedFlag(col.RetType.GetFlag()) {
+		return nil
+	}
+	idx := schema.ColumnIndex(col)
+	if idx < 0 {
+		return nil
+	}
+	typ := source.MetricsIntegerField(int(col.ID))
+	if typ == nil {
+		return nil
+	}
+	keys := make([]iceberg.Literal, 0, len(args)-1)
+	for _, arg := range args[1:] {
+		c, ok := arg.(*expression.Constant)
+		if !ok || c.DeferredExpr != nil || c.ParamMarker != nil || c.Value.Kind() != types.KindInt64 {
+			return nil
+		}
+		val := c.Value.GetInt64()
+		if typ == (iceberg.Int32Type{}) {
+			if val < math.MinInt32 || val > math.MaxInt32 {
+				return nil
+			}
+			keys = append(keys, iceberg.NewLiteral(int32(val)))
+		} else {
+			keys = append(keys, iceberg.NewLiteral(val))
+		}
+	}
+	return iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference(name(idx)), keys)
 }
 
 func icebergIntegerPredicate[T int32 | int64](source *icebergcatalog.ScanSource, fieldID int, op string, ref iceberg.UnboundTerm, value, minimum T) iceberg.BooleanExpression {
@@ -258,8 +368,8 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 	if snapshot := scan.IcebergScan.Snapshot(); snapshot != nil {
 		info = fmt.Sprintf("snapshot:%d", snapshot.SnapshotID)
 	}
-	if e.filter != nil {
-		info += ", file filter:" + e.filter.String()
+	if f := icebergAnd(e.filter, e.integerFilter); f != nil {
+		info += ", file filter:" + f.String()
 	}
 	if filter := scan.IcebergJoinFilter; filter != nil {
 		info += ", runtime partition filter for " + filter.Column.Name.O + " from HashJoin(Build)"
@@ -296,7 +406,7 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 // IcebergFilter returns the SQL comparisons eligible for file pruning.
 func (p *PhysicalMemTable) IcebergFilter() iceberg.BooleanExpression {
 	if extractor, ok := p.Extractor.(*icebergPredicateExtractor); ok {
-		return extractor.filter
+		return icebergAnd(extractor.filter, extractor.integerFilter)
 	}
 	return nil
 }

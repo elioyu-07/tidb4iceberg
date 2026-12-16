@@ -278,3 +278,10 @@ Run `readonly_smoke.py --trace-object-reads ...` to compare those counters
 with real RustFS GET and Range requests on an isolated loopback cluster. The
 trace keeps object paths, response sizes and ranges, not auth headers. It also
 records the hash probe input rows separately from the scan I/O counters.
+
+Non-partitioned signed INT/BIGINT SQL ranges and small constant `IN` lists can
+use Iceberg file bounds and Parquet statistics. The default applies only to
+stable Iceberg field types with no initial defaults in retained schemas.
+`SET tidb_iceberg_integer_pushdown=OFF` isolates this new static path for
+controlled testing; existing partition/date predicates and runtime pruning
+remain available. TiDB still evaluates the original SQL predicates.

@@ -269,6 +269,16 @@ func TestIcebergSparkParity(t *testing.T) {
 				}
 			}
 
+			if strings.HasPrefix(tc.Name, "m2_static_") {
+				tk.MustExec("set tidb_iceberg_integer_pushdown=off")
+				require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
+				off := tk.MustQuery("explain analyze " + query).String()
+				require.Contains(t, off, "data_files_opened: 3,")
+				tk.MustExec("set tidb_iceberg_integer_pushdown=on")
+				on := tk.MustQuery("explain analyze " + query).String()
+				require.Contains(t, on, "data_files_opened: 2,")
+				require.Contains(t, on, "file filter:")
+			}
 			if tc.PlannedFiles != nil {
 				plan := tk.MustQuery("explain analyze " + query).String()
 				require.Contains(t, plan, fmt.Sprintf("snapshot:%d", tc.Snapshot))

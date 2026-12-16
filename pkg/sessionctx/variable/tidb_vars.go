@@ -1036,6 +1036,9 @@ const (
 	// TiDBIcebergDynamicPruning enables execution-time Iceberg file pruning.
 	TiDBIcebergDynamicPruning = "tidb_iceberg_dynamic_pruning"
 
+	// TiDBIcebergIntegerPushdown controls non-partitioned integer SQL pushdown.
+	TiDBIcebergIntegerPushdown = "tidb_iceberg_integer_pushdown"
+
 	// TiDBHashJoinVersion indicates whether to use hash join implementation v2.
 	TiDBHashJoinVersion = "tidb_hash_join_version"
 

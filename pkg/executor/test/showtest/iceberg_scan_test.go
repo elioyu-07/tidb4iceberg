@@ -108,6 +108,8 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	require.Regexp(t, `TableRangeScan_[0-9]+ \[iceberg\]`, pruned)
 	require.Contains(t, pruned, "files: 1")
 	require.Contains(t, pruned, "peak_arrow_bytes:")
+	tk.MustQuery("select id from lake.analytics.orders where id IN (1,99)").Check(testkit.Rows("1"))
+	require.NotContains(t, tk.MustQuery("explain select id from lake.analytics.orders where id IN (1,99)").String(), "file filter:")
 	residual := tk.MustQuery("explain format='brief' select id from lake.analytics.orders where id > 1").String()
 	require.Contains(t, residual, "TableFullScan [iceberg]")
 	require.NotContains(t, residual, "file filter:")

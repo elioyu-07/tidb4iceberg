@@ -390,6 +390,24 @@ def create():
                [[1,"550e8400-e29b-41d4-a716-446655440000","0000FF20","0001020304FEFF00"],
                 [2,None,None,None],[3,"00000000-0000-0000-0000-000000000000","FFFFFFFF","0000000000000000"]])
 
+    spark.sql("CREATE TABLE fixture.checks.m2_metrics (id BIGINT, k BIGINT, d DATE, payload STRING) "
+              "USING iceberg PARTITIONED BY (days(d)) TBLPROPERTIES ('format-version'='2', "
+              "'write.parquet.row-group-size-bytes'='16384','write.parquet.compression-codec'='uncompressed', "
+              "'write.delete.mode'='merge-on-read')")
+    spark.sql("INSERT INTO fixture.checks.m2_metrics SELECT id, "
+              "IF(id<1000,42,90),DATE '2026-12-08',sha2(CAST(id AS STRING),256) FROM range(0,4096,1,1)")
+    spark.sql("ALTER TABLE fixture.checks.m2_metrics SET TBLPROPERTIES ('write.metadata.metrics.column.k'='none')")
+    spark.sql("INSERT INTO fixture.checks.m2_metrics SELECT id, IF(id=5000,42,NULL), DATE '2026-12-09', "
+              "sha2(CAST(id AS STRING),256) FROM range(5000,5005,1,1)")
+    spark.sql("ALTER TABLE fixture.checks.m2_metrics UNSET TBLPROPERTIES ('write.metadata.metrics.column.k')")
+    spark.sql("INSERT INTO fixture.checks.m2_metrics SELECT id,199,DATE '2026-12-10',sha2(CAST(id AS STRING),256) FROM range(8000,9000,1,1)")
+    assert spark.sql("SELECT COUNT(*) FROM fixture.checks.m2_metrics.data_files").first()[0] == 3
+    spark.sql("DELETE FROM fixture.checks.m2_metrics WHERE id IN (10,1010)")
+    record("m2_static_range", "m2_metrics", ["COUNT(*)", "SUM(LENGTH(payload))"], [[1000,64000]],
+           where="k >= 41 AND k < 43")
+    record("m2_static_in", "m2_metrics", ["COUNT(*)", "SUM(LENGTH(payload))"], [[1000,64000]],
+           where="k IN (42,-9223372036854775808)")
+
     pinned = next(c for c in cases if c["name"] == "v2_pinned_before_delete")
     tag_rows = spark.sql("SELECT id, category FROM fixture.checks.v2_pos VERSION AS OF 'nov_close'")
     assert sorted(([str(r.id), r.category] for r in tag_rows.collect()), key=json.dumps) == pinned["rows"]
