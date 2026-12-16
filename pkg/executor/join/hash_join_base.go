@@ -81,19 +81,23 @@ type BuildKey struct {
 // BuildKeyResult is published once in the probe goroutine. Only a complete
 // result (no fallback) can be used to exclude probe data.
 type BuildKeyResult struct {
-	Keys     map[BuildKey]struct{}
-	Fallback string
-	Wait     time.Duration
+	Keys      map[BuildKey]struct{}
+	Fallback  string
+	Wait      time.Duration
+	Projected bool
 }
 
 type hashJoinBuildKeyFilter struct {
-	index    int
-	keys     map[BuildKey]struct{}
-	encode   func(chunk.Row, int) (BuildKey, bool)
-	apply    func(BuildKeyResult)
-	bytes    int
-	complete bool
-	fallback string
+	index           int
+	keys            map[BuildKey]struct{}
+	encode          func(chunk.Row, int) (BuildKey, bool)
+	apply           func(BuildKeyResult)
+	bytes           int
+	complete        bool
+	fallback        string
+	resetProjection func()
+	project         func(BuildKey) bool
+	projected       bool
 }
 
 // SetBuildKeyFilter registers an execution-local consumer of complete build keys.
@@ -101,9 +105,19 @@ func (ctx *hashJoinCtxBase) SetBuildKeyFilter(index int, encode func(chunk.Row, 
 	ctx.buildKeyFilter = &hashJoinBuildKeyFilter{index: index, encode: encode, apply: apply}
 }
 
+// SetBuildKeyProjection allows the reader to retain projected keys if the
+// raw set exceeds its budget. Results are delivered only after a full build.
+func (ctx *hashJoinCtxBase) SetBuildKeyProjection(reset func(), project func(BuildKey) bool) {
+	ctx.buildKeyFilter.resetProjection = reset
+	ctx.buildKeyFilter.project = project
+}
+
 func (f *hashJoinBuildKeyFilter) reset() {
 	f.keys = make(map[BuildKey]struct{})
-	f.bytes, f.complete, f.fallback = 0, false, ""
+	f.bytes, f.complete, f.fallback, f.projected = 0, false, "", false
+	if f.resetProjection != nil {
+		f.resetProjection()
+	}
 }
 
 func (f *hashJoinBuildKeyFilter) collect(chk *chunk.Chunk) {
@@ -120,7 +134,28 @@ func (f *hashJoinBuildKeyFilter) collect(chk *chunk.Chunk) {
 			f.keys, f.fallback = nil, "unsafe build key"
 			return
 		}
+		if f.projected {
+			if !f.project(key) {
+				f.fallback = "partition projection budget"
+				return
+			}
+			continue
+		}
 		if _, seen := f.keys[key]; seen {
+			continue
+		}
+		if len(f.keys) == maxHashJoinFilterKeys && f.project != nil {
+			for existing := range f.keys {
+				if !f.project(existing) {
+					f.keys, f.fallback = nil, "partition projection budget"
+					return
+				}
+			}
+			f.keys, f.projected = nil, true
+			if !f.project(key) {
+				f.fallback = "partition projection budget"
+				return
+			}
 			continue
 		}
 		if len(f.keys) == maxHashJoinFilterKeys || len(key.Text) > maxHashJoinFilterBytes-f.bytes {
@@ -206,7 +241,7 @@ func wait4BuildSide(ctx context.Context, isBuildEmpty isBuildSideEmpty, checkSpi
 		if hashJoinCtx.finished.Load() {
 			return true
 		}
-		result := BuildKeyResult{Keys: filter.keys, Fallback: filter.fallback, Wait: time.Since(started)}
+		result := BuildKeyResult{Keys: filter.keys, Fallback: filter.fallback, Wait: time.Since(started), Projected: filter.projected}
 		if !filter.complete {
 			result.Fallback = "incomplete build"
 		}
@@ -215,6 +250,7 @@ func wait4BuildSide(ctx context.Context, isBuildEmpty isBuildSideEmpty, checkSpi
 		}
 		if result.Fallback != "" {
 			result.Keys = nil
+			result.Projected = false
 		}
 		filter.apply(result)
 		filter.keys = nil

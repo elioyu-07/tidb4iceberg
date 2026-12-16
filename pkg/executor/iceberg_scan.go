@@ -56,6 +56,7 @@ type icebergScanExec struct {
 	memTracker                     *memory.Tracker
 	filter                         iceberg.BooleanExpression
 	runtimeFilter                  *icebergcatalog.RuntimePartitionFilter
+	bucketProjection               *icebergcatalog.RuntimeBucketProjection
 	runtimeStatus, runtimeFallback string
 	runtimeKeys                    int
 	buildWait                      time.Duration
@@ -114,6 +115,12 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 
 func (e *icebergScanExec) runtimeFilterEnabled() bool {
 	return !e.Ctx().GetSessionVars().DisableIcebergDynamicPruning && e.plan.IcebergJoinFilter.Fallback == ""
+}
+
+func (e *icebergScanExec) buildKeyProjection() *icebergcatalog.RuntimeBucketProjection {
+	filter := e.plan.IcebergJoinFilter
+	e.bucketProjection = e.plan.IcebergScan.NewRuntimeBucketProjection(int(filter.Column.ID))
+	return e.bucketProjection
 }
 
 func (e *icebergScanExec) encodeBuildKey(row chunk.Row, index int) (join.BuildKey, bool) {
@@ -178,6 +185,12 @@ func (e *icebergScanExec) applyBuildKeyFilter(result join.BuildKeyResult) {
 		return
 	}
 	f := e.plan.IcebergJoinFilter
+	if result.Projected {
+		e.runtimeStatus = "applied"
+		e.runtimeFilter = e.bucketProjection.Filter()
+		e.stats.RuntimeBucketProjection = true
+		return
+	}
 	e.runtimeKeys = len(result.Keys)
 	literals := make([]iceberg.Literal, 0, e.runtimeKeys)
 	for key := range result.Keys {
@@ -361,7 +374,7 @@ func (e *icebergScanExec) Close() error {
 		coll.RegisterStats(e.ID(), &icebergRuntimeStats{
 			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
-			runtimePlanning: e.stats.RuntimePlanning, runtimeFileMetrics: e.stats.RuntimeFileMetrics, runtimeRowGroups: e.stats.RuntimeRowGroups, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
+			runtimePlanning: e.stats.RuntimePlanning, runtimeFileMetrics: e.stats.RuntimeFileMetrics, runtimeRowGroups: e.stats.RuntimeRowGroups, runtimeBucketProjection: e.stats.RuntimeBucketProjection, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
 			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes, plannedScanBytes: e.stats.PlannedScanBytes, layers: e.stats.Layers(), plannedUniqueDataFiles: e.stats.PlannedUniqueDataFiles,
 			readConcurrency: e.stats.ReadConcurrency, metadataCount: e.metadataCount != nil,
 		})
@@ -506,6 +519,7 @@ type icebergRuntimeStats struct {
 	runtimePlanning                          bool
 	runtimeFileMetrics                       bool
 	runtimeRowGroups                         bool
+	runtimeBucketProjection                  bool
 	runtimeKeys, partitions, droppedTasks    int
 	dataFiles, dataBytes                     int64
 	buildWait                                time.Duration
@@ -522,8 +536,14 @@ func (s *icebergRuntimeStats) String() string {
 	}
 	info += fmt.Sprintf(", data_files_opened: %d, data_read_bytes: %d", s.dataFiles, s.dataBytes)
 	if s.runtimeStatus != "" {
-		info += fmt.Sprintf(", runtime_pruning: %s, build_keys: %d, matched_partitions: %d, dropped_tasks: %d, build_wait: %s",
-			s.runtimeStatus, s.runtimeKeys, s.partitions, s.droppedTasks, execdetails.FormatDuration(s.buildWait))
+		info += ", runtime_pruning: " + s.runtimeStatus
+		if s.runtimeBucketProjection {
+			info += ", build_keys: >4096, runtime_stage: bucket projection"
+		} else {
+			info += fmt.Sprintf(", build_keys: %d", s.runtimeKeys)
+		}
+		info += fmt.Sprintf(", matched_partitions: %d, dropped_tasks: %d, build_wait: %s",
+			s.partitions, s.droppedTasks, execdetails.FormatDuration(s.buildWait))
 		if s.runtimePlanning {
 			info += ", runtime_stage: manifest planning"
 		} else if s.runtimeFileMetrics {
@@ -573,6 +593,7 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.runtimePlanning = s.runtimePlanning || n.runtimePlanning
 	s.runtimeFileMetrics = s.runtimeFileMetrics || n.runtimeFileMetrics
 	s.runtimeRowGroups = s.runtimeRowGroups || n.runtimeRowGroups
+	s.runtimeBucketProjection = s.runtimeBucketProjection || n.runtimeBucketProjection
 	if n.runtimeStatus != "" {
 		s.runtimeStatus, s.runtimeFallback = n.runtimeStatus, n.runtimeFallback
 	}

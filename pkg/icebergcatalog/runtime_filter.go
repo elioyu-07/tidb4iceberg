@@ -26,8 +26,9 @@ import (
 // RuntimePartitionFilter contains a complete set of source values for one
 // equality key in the SQL join, identified by Iceberg field ID.
 type RuntimePartitionFilter struct {
-	FieldID int
-	Keys    []iceberg.Literal
+	FieldID   int
+	Keys      []iceberg.Literal
+	projected map[int32]*runtimeSpecFilter
 }
 
 // StableIntegerField limits safe metrics pruning to signed integer fields
@@ -395,6 +396,9 @@ type runtimePartitionMatch struct {
 }
 
 func (s *ScanSource) pruneRuntimeTasks(ctx context.Context, tasks []table.FileScanTask, filter *RuntimePartitionFilter, stats *ScanStats) []table.FileScanTask {
+	if filter.projected != nil {
+		return selectRuntimePartitions(ctx, tasks, filter.projected, stats, false)
+	}
 	if len(tasks) == 0 || len(filter.Keys) == 0 {
 		return tasks
 	}
@@ -437,6 +441,10 @@ func (s *ScanSource) pruneRuntimeTasks(ctx context.Context, tasks []table.FileSc
 			}
 		}
 	}
+	return selectRuntimePartitions(ctx, tasks, bySpec, stats, budgetHit)
+}
+
+func selectRuntimePartitions(ctx context.Context, tasks []table.FileScanTask, bySpec map[int32]*runtimeSpecFilter, stats *ScanStats, budgetHit bool) []table.FileScanTask {
 	selected := make([]table.FileScanTask, 0, len(tasks))
 	matched := make(map[runtimePartitionMatch]struct{})
 	compared := false

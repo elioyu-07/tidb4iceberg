@@ -257,3 +257,44 @@ func TestIcebergBuildKeyPublication(t *testing.T) {
 	require.Equal(t, context.Canceled, (<-jt.joinResultCh).err)
 	require.Nil(t, result.Keys)
 }
+
+func TestIcebergBuildKeyProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		complete bool
+		spilled  bool
+		limit    int
+		fallback string
+	}{
+		{"completed", true, false, 1, ""},
+		{"incomplete", false, false, 1, "incomplete build"},
+		{"spilled", true, true, 1, "spilled build"},
+		{"budget", true, false, 0, "partition projection budget"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var result BuildKeyResult
+			var projected map[int64]struct{}
+			ctx := &hashJoinCtxBase{buildFinished: make(chan error, 1), closeCh: make(chan struct{}), joinResultCh: make(chan *hashjoinWorkerResult, 1)}
+			ctx.SetBuildKeyFilter(0, func(row chunk.Row, col int) (BuildKey, bool) {
+				return BuildKey{Number: row.GetInt64(col)}, true
+			}, func(output BuildKeyResult) { result = output })
+			ctx.SetBuildKeyProjection(func() { projected = make(map[int64]struct{}) }, func(key BuildKey) bool {
+				projected[key.Number%8] = struct{}{}
+				return len(projected) <= tc.limit
+			})
+			ctx.buildKeyFilter.reset()
+			input := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, maxHashJoinFilterKeys+2)
+			for i := range maxHashJoinFilterKeys + 2 {
+				input.AppendInt64(0, int64(8*i+3))
+			}
+			ctx.buildKeyFilter.collect(input)
+			ctx.buildKeyFilter.complete = tc.complete
+			ctx.buildFinished <- nil
+			require.False(t, wait4BuildSide(t.Context(), func() bool { return false }, func() bool { return tc.spilled }, true, false, ctx))
+			require.Equal(t, tc.fallback, result.Fallback)
+			require.Equal(t, tc.fallback == "", result.Projected)
+			require.Nil(t, result.Keys)
+			require.Equal(t, map[int64]struct{}{3: {}}, projected)
+		})
+	}
+}
