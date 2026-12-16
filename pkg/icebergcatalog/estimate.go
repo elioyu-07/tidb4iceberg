@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,11 @@ type ScanEstimate struct {
 	FromFiles          bool
 	// PartitionNDV is the distinct non-null identity-partition value count by Iceberg field ID.
 	PartitionNDV map[int64]int64
+	// IntegerNDVUpper is an upper bound from complete file bounds,
+	// not a histogram or a sum assumed to count distinct values exactly.
+	IntegerNDVUpper   map[int64]int64
+	AllNonNull        map[int64]bool
+	FilterCoversFiles bool
 }
 
 // Estimate uses the selected snapshot summary, refining it with bounded manifest
@@ -70,8 +76,8 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 		if len(joinColumns) != 0 {
 			partitionFields = s.integerIdentityPartitions(joinColumns)
 		}
-		if filter != nil || len(partitionFields) != 0 {
-			if selected := s.estimateFiles(ctx, filter, partitionFields); selected != nil && selected.Rows >= 0 {
+		if filter != nil || len(joinColumns) != 0 {
+			if selected := s.estimateFiles(ctx, filter, partitionFields, joinColumns); selected != nil && selected.Rows >= 0 {
 				return selected
 			}
 		}
@@ -82,7 +88,7 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 	return summary
 }
 
-func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanExpression, partitionFields map[int64]map[int32]int) *ScanEstimate {
+func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanExpression, partitionFields map[int64]map[int32]int, joinColumns map[int64]struct{}) *ScanEstimate {
 	ctx, cancel := context.WithTimeout(ctx, estimateTimeout)
 	defer cancel()
 	fsys, closer, err := openDataRoot(ctx, s.Config)
@@ -103,7 +109,152 @@ func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanEx
 	if len(partitionFields) != 0 {
 		estimate.PartitionNDV = countIdentityPartitionValues(tasks, partitionFields)
 	}
+	estimate.FilterCoversFiles = filter != nil
+	if len(joinColumns) != 0 {
+		estimate.AllNonNull = make(map[int64]bool, len(joinColumns))
+	}
+	for id := range joinColumns {
+		estimate.AllNonNull[id] = true
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	for _, task := range tasks {
+		if _, exact := task.Residual.(iceberg.AlwaysTrue); !exact {
+			estimate.FilterCoversFiles = false
+		}
+		path := task.File.FilePath()
+		if _, visited := seen[path]; visited {
+			continue
+		}
+		seen[path] = struct{}{}
+		if task.File.Count() == 0 {
+			continue
+		}
+		nulls := task.File.NullValueCounts()
+		for id := range estimate.AllNonNull {
+			if n, known := nulls[int(id)]; !known || n != 0 {
+				delete(estimate.AllNonNull, id)
+			}
+		}
+	}
+	if len(joinColumns) != 0 && ctx.Err() == nil {
+		estimate.IntegerNDVUpper = estimateIntegerNDV(tasks, s.stableIntegerFields(joinColumns), estimate.Rows)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	return estimate
+}
+
+func (s *ScanSource) stableIntegerFields(columns map[int64]struct{}) map[int64]iceberg.Type {
+	schema, err := s.Table.Scan(table.WithSnapshotID(s.snapshotID)).Projection()
+	if err != nil {
+		return nil
+	}
+	stable := make(map[int64]iceberg.Type)
+	historical := s.Table.Metadata().Schemas()
+	for id := range columns {
+		typ, ok := schema.FindTypeByID(int(id))
+		if !ok || (typ != (iceberg.Int32Type{}) && typ != (iceberg.Int64Type{})) {
+			continue
+		}
+		if slices.ContainsFunc(historical, func(old *iceberg.Schema) bool {
+			other, found := old.FindTypeByID(int(id))
+			return !found || !typ.Equals(other)
+		}) {
+			continue
+		}
+		stable[id] = typ
+	}
+	return stable
+}
+
+// estimateIntegerNDV uses an upper bound on the number of different integer
+// keys: merge overlapping file ranges instead of counting each range twice.
+// Only use a column if every retained file is covered by comparable metrics.
+func estimateIntegerNDV(tasks []table.FileScanTask, fields map[int64]iceberg.Type, rows int64) map[int64]int64 {
+	if rows <= 0 || len(fields) == 0 {
+		return nil
+	}
+	type interval struct{ low, high int64 }
+	intervals := make(map[int64][]interval, len(fields))
+	seen := make(map[string]struct{}, len(tasks))
+	files := 0
+	for _, task := range tasks {
+		file := task.File
+		path := file.FilePath()
+		if _, duplicated := seen[path]; duplicated {
+			continue
+		}
+		seen[path] = struct{}{}
+		if file.Count() == 0 {
+			continue
+		}
+		files++
+		lower, upper, nulls := file.LowerBoundValues(), file.UpperBoundValues(), file.NullValueCounts()
+		for id, typ := range fields {
+			if n, present := nulls[int(id)]; present && n == file.Count() {
+				intervals[id] = append(intervals[id], interval{1, 0}) // all NULL: known empty interval
+				continue
+			}
+			lo, okLo := estimateIntegerBound(typ, lower[int(id)])
+			hi, okHi := estimateIntegerBound(typ, upper[int(id)])
+			if okLo && okHi && lo <= hi {
+				intervals[id] = append(intervals[id], interval{lo, hi})
+			}
+		}
+	}
+	result := make(map[int64]int64, len(intervals))
+	for id, spans := range intervals {
+		if len(spans) != files {
+			continue
+		}
+		spans = slices.DeleteFunc(spans, func(x interval) bool { return x.low > x.high })
+		slices.SortFunc(spans, func(a, b interval) int {
+			if a.low < b.low {
+				return -1
+			}
+			if a.low > b.low {
+				return 1
+			}
+			return 0
+		})
+		var count int64
+		var end int64
+		for i, span := range spans {
+			if i > 0 && span.high <= end {
+				continue
+			}
+			if i > 0 && span.low <= end {
+				span.low = end + 1
+			}
+			width := uint64(span.high) - uint64(span.low)
+			if width >= uint64(rows-count) {
+				count = rows
+				break
+			}
+			count += int64(width) + 1
+			end = span.high
+		}
+		result[id] = count
+	}
+	return result
+}
+
+func estimateIntegerBound(typ iceberg.Type, raw []byte) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	value, err := iceberg.LiteralFromBytes(typ, raw)
+	if err != nil {
+		return 0, false
+	}
+	switch v := value.Any().(type) {
+	case int32:
+		return int64(v), true
+	case int64:
+		return v, true
+	}
+	return 0, false
 }
 
 // summarizeIcebergTasks counts file metadata once, even when only non-zero

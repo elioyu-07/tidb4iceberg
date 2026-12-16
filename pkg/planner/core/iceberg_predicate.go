@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/apache/iceberg-go"
@@ -38,16 +39,21 @@ import (
 )
 
 type icebergPredicateExtractor struct {
-	ctx       context.Context
-	source    *icebergcatalog.ScanSource
-	filter    iceberg.BooleanExpression
-	joinInput bool
+	ctx                context.Context
+	source             *icebergcatalog.ScanSource
+	filter             iceberg.BooleanExpression
+	estimatePredicates []expression.Expression
+	joinInput          bool
 }
 
 func (e *icebergPredicateExtractor) Extract(_ base.PlanContext, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) []expression.Expression {
 	e.filter = nil
+	e.estimatePredicates = e.estimatePredicates[:0]
 	for _, pred := range predicates {
-		if filter, _ := icebergFilePredicate(e.source, schema, pred, func(idx int) string { return names[idx].OrigColName.O }); filter != nil {
+		if filter, exactDateComparison := icebergFilePredicate(e.source, schema, pred, func(idx int) string { return names[idx].OrigColName.O }); filter != nil {
+			if exactDateComparison {
+				e.estimatePredicates = append(e.estimatePredicates, pred)
+			}
 			if e.filter == nil {
 				e.filter = filter
 			} else {
@@ -68,6 +74,29 @@ func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.S
 		}
 	}
 	return source.Estimate(e.ctx, e.filter, joinColumns)
+}
+
+// IcebergSelectionCovers avoids charging generic selectivity again for DATE
+// predicates already proven true by file metadata and known non-null columns.
+// This only changes estimates; the original SQL Selection still executes.
+func (e *icebergPredicateExtractor) IcebergSelectionCovers(est *icebergcatalog.ScanEstimate, conditions []expression.Expression, ctx expression.EvalContext) bool {
+	if est == nil || !est.FromFiles || len(conditions) == 0 {
+		return false
+	}
+	for _, cond := range conditions {
+		if est.FilterCoversFiles && slices.ContainsFunc(e.estimatePredicates, func(other expression.Expression) bool { return cond.Equal(ctx, other) }) {
+			continue
+		}
+		if fn, ok := cond.(*expression.ScalarFunction); ok && fn.FuncName.L == ast.UnaryNot && len(fn.GetArgs()) == 1 {
+			if isnull, ok := fn.GetArgs()[0].(*expression.ScalarFunction); ok && isnull.FuncName.L == ast.IsNull && len(isnull.GetArgs()) == 1 {
+				if col, ok := isnull.GetArgs()[0].(*expression.Column); ok && est.AllNonNull[col.ID] {
+					continue
+				}
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // icebergFilePredicate translates a SQL comparison. The second result reports
@@ -256,6 +285,8 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 		for _, col := range scan.Columns {
 			if ndv, ok := estimate.PartitionNDV[col.ID]; ok {
 				info += fmt.Sprintf(", est_partition_ndv(%s):%d", col.Name.O, ndv)
+			} else if upper, ok := estimate.IntegerNDVUpper[col.ID]; ok {
+				info += fmt.Sprintf(", est_ndv_upper(%s):%d", col.Name.O, upper)
 			}
 		}
 	}

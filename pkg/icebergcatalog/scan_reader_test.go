@@ -118,3 +118,30 @@ func TestIcebergSplitScanEstimate(t *testing.T) {
 	tasks = append(tasks, table.FileScanTask{File: g, Length: 8 * mib})
 	require.Equal(t, &ScanEstimate{Rows: 1002000, Bytes: 136 * mib, Files: 2, Tasks: 5, ScanBytes: 136 * mib, FromFiles: true}, summarizeIcebergTasks(tasks))
 }
+
+func TestIcebergIntegerDistinctUpper(t *testing.T) {
+	const id = 1
+	typ := iceberg.Int64Type{}
+	raw := func(n int64) []byte {
+		b, err := iceberg.NewLiteral(n).MarshalBinary()
+		require.NoError(t, err)
+		return b
+	}
+	file := func(path string, lo, hi int64, missing, allNull bool) table.FileScanTask {
+		b, err := iceberg.NewDataFileBuilder(iceberg.NewPartitionSpec(), iceberg.EntryContentData, path, iceberg.ParquetFile, nil, nil, nil, 100, 128)
+		require.NoError(t, err)
+		if allNull {
+			b.NullValueCounts(map[int]int64{id: 100})
+		} else if !missing {
+			b.LowerBoundValues(map[int][]byte{id: raw(lo)}).UpperBoundValues(map[int][]byte{id: raw(hi)})
+		}
+		return table.FileScanTask{File: b.Build(), Length: 128}
+	}
+	fields := map[int64]iceberg.Type{id: typ}
+	a := file("a", -5, 5, false, false)
+	b := file("b", 0, 10, false, false)
+	n := file("n", 0, 0, false, true)
+	require.Equal(t, map[int64]int64{id: 16}, estimateIntegerNDV([]table.FileScanTask{a, a, b, n}, fields, 300))
+	require.Empty(t, estimateIntegerNDV([]table.FileScanTask{a, file("unknown", 0, 0, true, false)}, fields, 200))
+	require.Equal(t, map[int64]int64{id: 100}, estimateIntegerNDV([]table.FileScanTask{file("wide", math.MinInt64, math.MaxInt64, false, false)}, fields, 100))
+}

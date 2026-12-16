@@ -141,7 +141,7 @@ func (p *LogicalMemTable) DeriveStats(_ []*property.StatsInfo, selfSchema *expre
 		return p.StatsInfo(), nil
 	}
 	statsTable := statistics.PseudoTable(p.TableInfo, false, false)
-	var partitionNDV map[int64]int64
+	var partitionNDV, integerNDV map[int64]int64
 	if p.IcebergScan != nil {
 		if extractor, ok := p.Extractor.(interface {
 			EstimateIcebergScan(*icebergcatalog.ScanSource, []*model.ColumnInfo) *icebergcatalog.ScanEstimate
@@ -151,6 +151,7 @@ func (p *LogicalMemTable) DeriveStats(_ []*property.StatsInfo, selfSchema *expre
 		if p.IcebergEstimate != nil {
 			statsTable.RealtimeCount = p.IcebergEstimate.Rows
 			partitionNDV = p.IcebergEstimate.PartitionNDV
+			integerNDV = p.IcebergEstimate.IntegerNDVUpper
 		}
 	}
 	stats := &property.StatsInfo{
@@ -163,6 +164,8 @@ func (p *LogicalMemTable) DeriveStats(_ []*property.StatsInfo, selfSchema *expre
 		ndv := statsTable.RealtimeCount
 		if estimatedNDV, ok := partitionNDV[col.ID]; ok {
 			ndv = min(ndv, estimatedNDV)
+		} else if upper, known := integerNDV[col.ID]; known {
+			ndv = min(ndv, upper)
 		}
 		stats.ColNDVs[col.UniqueID] = float64(ndv)
 	}
