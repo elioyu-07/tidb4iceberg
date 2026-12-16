@@ -1634,11 +1634,11 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		case *ast.SelectStmt, *ast.SetOprStmt:
 		case *ast.ShowStmt:
 			if node.Tp != ast.ShowIcebergFiles && node.Tp != ast.ShowIcebergPartitions {
-				p.err = errors.New("FOR VERSION AS OF is not supported for this SHOW statement")
+				p.err = errors.Errorf("%s is not supported for this SHOW statement", tn.Version.Clause())
 				return
 			}
 		default:
-			p.err = errors.New("FOR VERSION AS OF requires a read-only SELECT")
+			p.err = errors.Errorf("%s requires a read-only SELECT", tn.Version.Clause())
 			return
 		}
 	}
@@ -1646,7 +1646,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		for _, cte := range p.preprocessWith.cteCanUsed {
 			if cte == tn.Name.L {
 				if tn.Version != nil {
-					p.err = errors.New("FOR VERSION AS OF requires an external table with version history")
+					p.err = errors.Errorf("%s requires an external table with version history", tn.Version.Clause())
 					return
 				}
 				p.preprocessWith.UpdateCTEConsumerCount(tn.Name.L)
@@ -1716,7 +1716,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 
 	tableInfo := table.Meta()
 	if tn.Version != nil {
-		p.err = errors.New("FOR VERSION AS OF requires an external table with version history")
+		p.err = errors.Errorf("%s requires an external table with version history", tn.Version.Clause())
 		return
 	}
 	if show, ok := p.root.(*ast.ShowStmt); ok {
@@ -1804,7 +1804,11 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	}
 	if tn.Version != nil {
 		var err error
-		source, err = source.AtVersion(tn.Version.Value, tn.Version.Quoted)
+		if tn.Version.Timestamp {
+			source, err = source.AtTimestamp(tn.Version.Value, vars.Location())
+		} else {
+			source, err = source.AtVersion(tn.Version.Value, tn.Version.Quoted)
+		}
 		if err != nil {
 			return err
 		}

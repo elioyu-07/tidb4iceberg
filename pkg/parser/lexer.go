@@ -310,6 +310,9 @@ func (s *Scanner) Lex(v *yySymType) int {
 		lookahead.buf = bytes.Buffer{}
 		lookahead.errs, lookahead.warns = nil, nil
 		next, _, lit := lookahead.scan()
+		if tok == forKwd && strings.EqualFold(lit, "TIMESTAMP") {
+			word, compound = "TIMESTAMP", forTimestamp
+		}
 		if next == identifier && strings.EqualFold(lit, word) && lookahead.getNextToken() == following {
 			_, pos, lit = s.scan()
 			v.ident = fmt.Sprintf("%s %s", v.ident, lit)

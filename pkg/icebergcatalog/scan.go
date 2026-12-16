@@ -115,6 +115,47 @@ func (s ScanSource) AtVersion(version string, quoted bool) (*ScanSource, error) 
 	return nil, fmt.Errorf("Iceberg tag %q does not exist", version)
 }
 
+// AtTimestamp pins the version that was current at the requested instant.
+func (s ScanSource) AtTimestamp(value string, location *time.Location) (*ScanSource, error) {
+	at, err := parseIcebergTimestamp(value, location)
+	if err != nil {
+		return nil, err
+	}
+
+	// Match Iceberg's Java reference implementation and use the last eligible
+	// history entry. A rollback can make an older snapshot current again, and
+	// several changes can share the same millisecond.
+	var id int64
+	millis := at.UnixMilli()
+	for entry := range s.Table.Metadata().SnapshotLogs() {
+		if entry.TimestampMs <= millis {
+			id = entry.SnapshotID
+		}
+	}
+	if id == 0 || s.Table.SnapshotByID(id) == nil {
+		return nil, fmt.Errorf("no retained Iceberg snapshot at or before timestamp %q", value)
+	}
+	s.snapshotID = id
+	return &s, nil
+}
+
+func parseIcebergTimestamp(value string, location *time.Location) (time.Time, error) {
+	if at, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return at, nil
+	}
+	wall, err := time.Parse(time.DateTime, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid Iceberg timestamp %q: use YYYY-MM-DD HH:MM:SS[.fraction] or RFC3339 with an offset", value)
+	}
+	year, month, day := wall.Date()
+	hour, minute, second := wall.Clock()
+	at := time.Date(year, month, day, hour, minute, second, wall.Nanosecond(), location)
+	if at.Format(time.DateTime) != wall.Format(time.DateTime) {
+		return time.Time{}, fmt.Errorf("invalid Iceberg timestamp %q in time zone %s", value, location)
+	}
+	return at, nil
+}
+
 // Snapshot returns the version pinned for this scan, or nil for an empty table.
 func (s *ScanSource) Snapshot() *table.Snapshot {
 	if s.snapshotID != 0 {

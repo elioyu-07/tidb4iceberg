@@ -56,6 +56,7 @@ import (
 	identifier            "identifier"
 	asof                  "AS OF"
 	forVersion            "FOR VERSION"
+	forTimestamp          "FOR TIMESTAMP"
 	showSnapshots         "SHOW SNAPSHOTS"
 	showIcebergFiles      "SHOW ICEBERG FILES"
 	showIcebergPartitions "SHOW ICEBERG PARTITIONS"
@@ -1209,6 +1210,7 @@ import (
 	AsOfClause                             "AS OF clause"
 	AsOfClauseOpt                          "AS OF clause optional"
 	IcebergShowVersionOpt                  "optional Iceberg SHOW version"
+	IcebergVersionClause                   "Iceberg historical read clause"
 	TableVersion                           "table version literal"
 	HandleRange                            "handle range"
 	HandleRangeList                        "handle range list"
@@ -9991,11 +9993,11 @@ TableFactor:
 		}
 		$$ = &ast.TableSource{Source: tn, AsName: $3.(model.CIStr)}
 	}
-|	ReadTableName forVersion asof TableVersion TableAsNameOpt
+|	ReadTableName IcebergVersionClause TableAsNameOpt
 	{
 		tn := $1.(*ast.TableName)
-		tn.Version = $4.(*ast.TableVersion)
-		$$ = &ast.TableSource{Source: tn, AsName: $5.(model.CIStr)}
+		tn.Version = $2.(*ast.TableVersion)
+		$$ = &ast.TableSource{Source: tn, AsName: $3.(model.CIStr)}
 	}
 |	SubSelect TableAsNameOpt
 	{
@@ -10022,9 +10024,16 @@ IcebergShowVersionOpt:
 	{
 		$$ = (*ast.TableVersion)(nil)
 	}
-|	forVersion asof TableVersion
+|	IcebergVersionClause
+
+IcebergVersionClause:
+	forVersion asof TableVersion
 	{
 		$$ = $3
+	}
+|	forTimestamp asof stringLit
+	{
+		$$ = &ast.TableVersion{Value: $3, Quoted: true, Timestamp: true}
 	}
 
 TableVersion:

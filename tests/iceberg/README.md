@@ -147,8 +147,23 @@ Tags are case-sensitive and resolved from the same Catalog response as the
 statement's other references to that table. A tag pins the referenced
 snapshot and its historical schema; a missing tag or snapshot is an error.
 Quoted numeric values remain snapshot IDs. Branches (including `main`) are
-not accepted as tags. TiDB does not create tags, select by timestamp, or
-change the snapshot of any native TiKV table in the query.
+not accepted as tags.
+
+Use a timestamp to query the snapshot that was current in Iceberg at that instant:
+
+```sql
+SELECT * FROM sales_lake.sales.orders FOR TIMESTAMP AS OF '2026-12-15 18:00:00';
+SHOW ICEBERG FILES FROM sales_lake.sales.orders FOR TIMESTAMP AS OF '2026-12-15T10:00:00Z';
+```
+
+Timestamp selectors take a quoted SQL datetime in the session time zone or a
+quoted RFC3339 timestamp with an explicit offset. Fractional seconds are
+accepted. Iceberg records snapshot changes at millisecond precision, and a
+timestamp equal to a change includes it. The selector follows the table's
+retained snapshot log, including rollbacks, and uses the selected snapshot's
+schema. If the time predates retained history, TiDB returns an error. The
+usual table-level SELECT privilege and Iceberg autocommit rules apply. In a
+JOIN, each timestamp selector applies to its Iceberg table reference.
 
 ## Inspect a snapshot's partitions and files
 
