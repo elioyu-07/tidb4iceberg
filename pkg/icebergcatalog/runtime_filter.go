@@ -34,6 +34,16 @@ type RuntimePartitionFilter struct {
 // with the same physical type in all retained schemas. Added columns with
 // defaults, promotions, and ambiguous encodings use the ordinary SQL path.
 func (s *ScanSource) StableIntegerField(id int) iceberg.Type {
+	typ := s.StableFieldType(id)
+	if typ != (iceberg.Int32Type{}) && typ != (iceberg.Int64Type{}) {
+		return nil
+	}
+	return typ
+}
+
+// StableFieldType returns the pinned physical type when all retained schemas
+// have the same field and no initial defaults.
+func (s *ScanSource) StableFieldType(id int) iceberg.Type {
 	schema := s.Table.Schema()
 	if s.snapshotID != 0 {
 		var err error
@@ -43,7 +53,7 @@ func (s *ScanSource) StableIntegerField(id int) iceberg.Type {
 		}
 	}
 	field, ok := schema.FindFieldByID(id)
-	if !ok || field.InitialDefault != nil || field.Type != (iceberg.Int32Type{}) && field.Type != (iceberg.Int64Type{}) {
+	if !ok || field.InitialDefault != nil {
 		return nil
 	}
 	for _, old := range s.Table.Metadata().Schemas() {

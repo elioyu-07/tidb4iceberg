@@ -390,6 +390,29 @@ def create():
                [[1,"550e8400-e29b-41d4-a716-446655440000","0000FF20","0001020304FEFF00"],
                 [2,None,None,None],[3,"00000000-0000-0000-0000-000000000000","FFFFFFFF","0000000000000000"]])
 
+    spark.sql("CREATE TABLE fixture.checks.typed_metrics (id BIGINT, p INT, k STRING, "
+              "amount DECIMAL(18,2), ntz TIMESTAMP_NTZ, tz TIMESTAMP) USING iceberg PARTITIONED BY (p) "
+              "TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')")
+    spark.sql("INSERT INTO fixture.checks.typed_metrics VALUES "
+              "(1,1,'A',-12.50,TIMESTAMP_NTZ '2026-01-01 00:00:00.000001',TIMESTAMP '2026-01-01 00:00:00.000001'),"
+              "(2,1,'A ',-12.40,TIMESTAMP_NTZ '2026-01-01 00:00:00.000002',TIMESTAMP '2026-01-01 00:00:00.000002'),"
+              "(3,1,'A x',-12.30,TIMESTAMP_NTZ '2026-01-01 00:00:00.000003',TIMESTAMP '2026-01-01 00:00:00.000003'),"
+              "(4,2,'a',100.00,TIMESTAMP_NTZ '2026-02-01 00:00:00',TIMESTAMP '2026-02-01 00:00:00'),"
+              "(5,2,'B',200.00,TIMESTAMP_NTZ '2026-02-02 00:00:00',TIMESTAMP '2026-02-02 00:00:00'),"
+              "(6,3,NULL,NULL,NULL,NULL),"
+              "(7,1,'A  ',-12.40,TIMESTAMP_NTZ '2026-01-01 00:00:00.000002',TIMESTAMP '2026-01-01 00:00:00.000002')")
+    spark.sql("DELETE FROM fixture.checks.typed_metrics WHERE id = 7")
+    record("typed_static_text", "typed_metrics", ["id"], [[1], [2]],
+           where="k = 'A'", reference_where="rtrim(k) = 'A'", planned_files=1)
+    record("typed_static_text_ci", "typed_metrics", ["id"], [[1], [2], [4]],
+           where="k COLLATE utf8mb4_general_ci = 'a'", reference_where="lower(rtrim(k)) = 'a'")
+    record("typed_static_decimal", "typed_metrics", ["id"], [[1]],
+           where="amount < -12.40", planned_files=1)
+    record("typed_static_timestamp", "typed_metrics", ["id"], [[1], [2]],
+           where="ntz < '2026-01-01 00:00:00.000003'", planned_files=1)
+    record("typed_static_zoned_timestamp", "typed_metrics", ["id"], [[1], [2]],
+           where="tz < '2026-01-01 08:00:00.000003'", time_zone="+08:00", planned_files=1)
+
     spark.sql("CREATE TABLE fixture.checks.m2_metrics (id BIGINT, k BIGINT, d DATE, payload STRING) "
               "USING iceberg PARTITIONED BY (days(d)) TBLPROPERTIES ('format-version'='2', "
               "'write.parquet.row-group-size-bytes'='16384','write.parquet.compression-codec'='uncompressed', "

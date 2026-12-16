@@ -204,6 +204,9 @@ func TestIcebergSparkParity(t *testing.T) {
 			}
 			query := fmt.Sprintf("select %s from %s%s", projection, alias, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())
+			if tc.Name == "typed_static_text_ci" {
+				require.NotContains(t, tk.MustQuery("explain "+query).String(), "file filter:")
+			}
 			// Resolve every retained version through the same name and latest metadata.
 			query = fmt.Sprintf("select %s from %s for version as of %d%s", projection, qualifier+history[tc.Table], tc.Snapshot, predicate)
 			require.ElementsMatch(t, expected, tk.MustQuery(query).Rows())

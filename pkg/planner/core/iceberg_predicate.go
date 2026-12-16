@@ -53,6 +53,12 @@ func (e *icebergPredicateExtractor) Extract(ctx base.PlanContext, schema *expres
 	e.estimatePredicates = e.estimatePredicates[:0]
 	for _, pred := range predicates {
 		columnName := func(idx int) string { return names[idx].OrigColName.O }
+		if !ctx.GetSessionVars().StmtCtx.InPreparedPlanBuilding {
+			if filter := icebergTypedPredicate(e.source, schema, pred, columnName, ctx.GetSessionVars().Location()); filter != nil {
+				e.filter = icebergAnd(e.filter, filter)
+				continue
+			}
+		}
 		if filter := icebergNonPartitionIntegerPredicate(e.source, schema, pred, columnName); filter != nil {
 			if !ctx.GetSessionVars().DisableIcebergIntegerPushdown && !ctx.GetSessionVars().StmtCtx.InPreparedPlanBuilding {
 				e.integerFilter = icebergAnd(e.integerFilter, filter)
