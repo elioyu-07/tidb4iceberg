@@ -28,7 +28,7 @@ import pymysql
 from workload import CUSTOMERS, MIXED_REPORT, REPORTS, STORES, plan_hints, report_sql
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from readonly_smoke import free_ports, stop, wait_for
+from readonly_smoke import free_ports, runtime_scan_stats, stop, wait_for
 
 
 def distribution(samples):
@@ -172,7 +172,7 @@ def launch_cluster(stack, args, fixture):
     )
     tidb = start("tidb", args.tidb, "-store=tikv", f"-path=127.0.0.1:{pd_port}",
                  "-host=127.0.0.1", "-advertise-address=127.0.0.1", "-status-host=127.0.0.1",
-                 f"-P={port}", f"-status={status}", "-config=tidb.toml", "-L=warn", environment=aws_env)
+                 f"-P={port}", f"-status={status}", "-config=tidb.toml", "-L=warn", environment={**aws_env, **({"GOMEMLIMIT": args.tidb_gomemlimit} if args.tidb_gomemlimit else {})})
 
     def connect():
         return pymysql.connect(host="127.0.0.1", port=port, user="root", autocommit=True,
@@ -211,7 +211,7 @@ def launch_cluster(stack, args, fixture):
             return False
 
         wait_for(statistics_ready, [pd, tikv, tidb])
-    return connect
+    return connect, tidb.pid
 
 
 def explain(connection, query, snapshot):
@@ -249,7 +249,7 @@ def benchmark_plans(connection, queries, variants, args, fixture, results, save)
         save()
 
 
-def mixed(connect, args, workers, query, expected):
+def mixed(connect, args, workers, query, expected, runtime_mode=None):
     timing = {}
 
     def start():
@@ -260,6 +260,8 @@ def mixed(connect, args, workers, query, expected):
 
     def lake_worker():
         with connect() as connection:
+            if runtime_mode is not None:
+                execute(connection, f"SET tidb_iceberg_dynamic_pruning={runtime_mode}")
             barrier.wait(timeout=15)
             samples = []
             while time.perf_counter() < timing["end"]:
@@ -289,6 +291,83 @@ def mixed(connect, args, workers, query, expected):
     )
 
 
+def runtime_explain(connection, sql, snapshot):
+    plan = execute(connection, "EXPLAIN " + sql)
+    warnings = execute(connection, "SHOW WARNINGS")
+    analyzed = execute(connection, "EXPLAIN ANALYZE " + sql)
+    scan, = (row for row in analyzed if "[iceberg]" in row[0])
+    if f"snapshot:{snapshot}" not in scan[-3] or "runtime partition filter for" not in scan[-3]:
+        raise AssertionError(f"expected Iceberg as hash probe at snapshot {snapshot}: {scan!r}")
+    stats = runtime_scan_stats(["\t".join(str(part) for part in scan)])
+    peak = re.search(r"peak_arrow_bytes: (\d+)", scan[5])
+    return dict(plan=plan, analyzed=analyzed, warnings=warnings,
+                stats={**stats, "peak_arrow_bytes": int(peak[1])})
+
+
+def monitor_rss(pid, samples, done):
+    while not done.is_set():
+        stat = Path(f"/proc/{pid}/status").read_text()
+        match = re.search(r"^VmRSS:\s+(\d+) kB$", stat, re.MULTILINE)
+        if match:
+            samples.append(int(match[1]) * 1024)
+        done.wait(0.05)
+
+
+def runtime_benchmark(connect, tidb_pid, args, fixture, orders, results, save):
+    with connect() as connection:
+        execute(connection, "CREATE TABLE app.runtime_dim (id BIGINT, scenario INT, INDEX (scenario))")
+        execute(connection, "INSERT INTO app.runtime_dim SELECT id, 1 FROM app.stores WHERE market=0")
+        execute(connection, "INSERT INTO app.runtime_dim SELECT id, 2 FROM app.stores")
+        execute(connection, "INSERT INTO app.runtime_dim SELECT id, 3 FROM app.stores")
+        execute(connection, "INSERT INTO app.runtime_dim SELECT id+100,3 FROM app.customers WHERE id<5000")
+        execute(connection, "ANALYZE TABLE app.runtime_dim")
+        results["runtime_pruning"] = {}
+        for key, scenario, reference in (("sparse", 1, "three_store"), ("dense", 2, "two_full"), ("over_budget", 3, "two_full")):
+            sql = ("SELECT /*+ HASH_JOIN_BUILD(app.d) */ COUNT(*), SUM(o.id), SUM(OCTET_LENGTH(o.payload)) "
+                   f"FROM {orders} AS o JOIN app.runtime_dim AS d ON o.store_id=d.id WHERE d.scenario={scenario}")
+            expected = fixture["expected"][reference]
+            variants = {}
+            for mode in ("OFF", "ON"):
+                execute(connection, f"SET tidb_iceberg_dynamic_pruning={mode}")
+                variants[mode] = runtime_explain(connection, sql, fixture["snapshot"])
+            if variants["OFF"]["plan"] != variants["ON"]["plan"]:
+                raise AssertionError(f"{key}: the toggle changed the physical plan")
+            off, on = (variants[mode]["stats"] for mode in ("OFF", "ON"))
+            if key == "sparse":
+                if not (on["data_files_opened"] < off["data_files_opened"] and on["data_read_bytes"] < off["data_read_bytes"]):
+                    raise AssertionError((key, variants))
+            elif on.get("fallback") != {"dense":"high candidate coverage", "over_budget":"build key budget"}[key]:
+                raise AssertionError((key, variants))
+            samples = {"OFF": [], "ON": []}
+            for iteration in range(args.warmups + args.samples):
+                for mode in (("ON", "OFF") if iteration % 2 else ("OFF", "ON")):
+                    execute(connection, f"SET tidb_iceberg_dynamic_pruning={mode}")
+                    elapsed, _ = timed(connection, sql, expected)
+                    if iteration >= args.warmups:
+                        samples[mode].append(elapsed)
+            for mode in variants:
+                variants[mode].update(distribution(samples[mode]))
+            results["runtime_pruning"][key] = {"sql": sql, **variants}
+            save()
+            print(key, {mode: (v["stats"]["data_files_opened"], round(v["p50_ms"], 2))
+                        for mode, v in variants.items()}, flush=True)
+    sql = results["runtime_pruning"]["sparse"]["sql"]
+    concurrent = results["runtime_pruning"]["concurrent"] = {}
+    for workers in (0, 1, 4):
+        concurrent[workers] = {}
+        for mode in ("OFF", "ON"):
+            samples, done = [], threading.Event()
+            thread = threading.Thread(target=monitor_rss, args=(tidb_pid, samples, done))
+            thread.start()
+            try:
+                concurrent[workers][mode] = mixed(connect, args, workers, sql, fixture["expected"]["three_store"], mode)
+            finally:
+                done.set()
+                thread.join()
+            concurrent[workers][mode]["sampled_tidb_rss_peak_bytes"] = max(samples, default=None)
+            save()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fixture", "out", "pd", "tikv", "tidb", "rustfs"):
@@ -304,6 +383,8 @@ def main():
                         help="select a report for the plan comparison, repeat to select more")
     parser.add_argument("--default-plan-only", action="store_true",
                         help="measure the unhinted plans when rerunning against an optimizer change")
+    parser.add_argument("--tidb-gomemlimit", help="optional Go soft heap limit for constrained test hosts")
+    parser.add_argument("--runtime-pruning-ab", action="store_true", help="benchmark runtime pruning with the same SQL and physical plan")
     args = parser.parse_args()
     if min(args.samples, args.seconds, args.points_per_second, args.procs) < 1 or args.warmups < 0:
         parser.error("invalid timing or CPU options")
@@ -323,7 +404,7 @@ def main():
         snapshot=fixture["snapshot"], rows=fixture["rows"], files=fixture["files"],
         spark_version=fixture["spark_version"], expected=fixture["expected"],
         environment="Loopback TLS REST Catalog, RustFS and single-node TiDB/PD/TiKV on one host",
-        readers=args.readers, procs=args.procs, samples=args.samples, warmups=args.warmups,
+        readers=args.readers, procs=args.procs, tidb_gomemlimit=args.tidb_gomemlimit, samples=args.samples, warmups=args.warmups,
         seconds=args.seconds, points_per_second=args.points_per_second, mixed_report=MIXED_REPORT,
         plans={}, mixed={},
     )
@@ -335,16 +416,16 @@ def main():
         temporary.replace(destination)
 
     with ExitStack() as stack:
-        connect = launch_cluster(stack, args, fixture)
+        connect, tidb_pid = launch_cluster(stack, args, fixture)
         with connect() as connection:
             results["tidb_version"], = execute(connection, "SELECT TIDB_VERSION()")[0]
             results["dimension_stats"] = {
                 row[1]: row[5] for row in execute(connection, "SHOW STATS_META WHERE Db_name = 'app'")
             }
             save()
-            if args.phase in ("all", "plans"):
+            if not args.runtime_pruning_ab and args.phase in ("all", "plans"):
                 benchmark_plans(connection, queries, variants, args, fixture, results, save)
-            if args.phase in ("all", "mixed"):
+            if not args.runtime_pruning_ab and args.phase in ("all", "mixed"):
                 query, expected = sql(MIXED_REPORT), fixture["expected"][MIXED_REPORT]
                 timed(connection, query, expected)
                 for workers in (0, 1, 4):
@@ -353,6 +434,8 @@ def main():
                     print(f"mixed {workers}: {result['point']['p95_ms']:.2f} ms point p95, "
                           f"{result['lake_qps']:.2f} lake queries/s", flush=True)
                     save()
+        if args.runtime_pruning_ab:
+            runtime_benchmark(connect, tidb_pid, args, fixture, orders, results, save)
     print(f"PASS: every SQL result matched Spark. {args.out / 'results.json'}", flush=True)
 
 

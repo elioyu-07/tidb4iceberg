@@ -207,13 +207,15 @@ func (c *RowContainer) alreadySpilled() bool {
 	return c.m.records.inDisk != nil
 }
 
-// AlreadySpilledSafeForTest indicates that records have spilled out into disk. It's thread-safe.
-// The function is only used for test.
-func (c *RowContainer) AlreadySpilledSafeForTest() bool {
+// Spilled reports whether records have spilled out to disk. It is thread-safe.
+func (c *RowContainer) Spilled() bool {
 	c.m.RLock()
 	defer c.m.RUnlock()
-	return c.m.records.inDisk != nil
+	return c.alreadySpilled()
 }
+
+// AlreadySpilledSafeForTest reports whether the container has spilled to disk.
+func (c *RowContainer) AlreadySpilledSafeForTest() bool { return c.Spilled() }
 
 // NumRow returns the number of rows in the container
 func (c *RowContainer) NumRow() int {

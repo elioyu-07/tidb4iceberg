@@ -233,7 +233,9 @@ func (e *HashJoinV1Exec) fetchAndProbeHashTable(ctx context.Context) {
 			func() bool {
 				return e.ProbeSideTupleFetcher.RowContainer.Len() == uint64(0)
 			},
-			func() bool { return false },
+			func() bool {
+				return e.buildKeyFilter != nil && e.ProbeSideTupleFetcher.RowContainer.rowContainer.Spilled()
+			},
 			e.ProbeSideTupleFetcher.JoinType == logicalop.InnerJoin || e.ProbeSideTupleFetcher.JoinType == logicalop.SemiJoin,
 			false,
 			e.ProbeSideTupleFetcher.IsOuterJoin,

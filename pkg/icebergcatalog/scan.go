@@ -123,25 +123,6 @@ func (s *ScanSource) Snapshot() *table.Snapshot {
 	return s.Table.CurrentSnapshot()
 }
 
-// IdentityPartitionedBy reports whether all partition specs can prune by this field.
-func (s *ScanSource) IdentityPartitionedBy(fieldID int64) bool {
-	specs := s.Table.Metadata().PartitionSpecs()
-	for _, spec := range specs {
-		found := false
-		for _, field := range spec.Fields() {
-			if _, identity := field.Transform.(iceberg.IdentityTransform); identity &&
-				len(field.SourceIDs) == 1 && int64(field.SourceIDs[0]) == fieldID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return len(specs) != 0
-}
-
 // Snapshots lists retained snapshots in newest-first order without reading data files.
 func (s *ScanSource) Snapshots() []table.Snapshot {
 	snapshots := s.Table.Metadata().Snapshots()
@@ -162,50 +143,91 @@ type OpenedScan struct {
 	MetadataCount *int64
 }
 
-// Open plans a scan of the snapshot in the pinned Catalog response. A metadata
-// count may be returned if all selected data is covered by the filter and no
-// delete files apply. Otherwise the same planned tasks are read as usual.
-func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.BooleanExpression,
-	batchSize int, stats *ScanStats, tryMetadataCount bool,
-) (*OpenedScan, error) {
+// plannedScan owns the immutable source, static filter, planned work and its
+// I/O session. Runtime pruning can discard whole tasks, never recreate them
+// or detach their delete-file associations.
+type plannedScan struct {
+	ctx          context.Context
+	fsys         *rootedIcebergIO
+	pinned       *table.Table
+	scan         *table.Scan
+	options      []table.ScanOption
+	closer       io.Closer
+	tasks        []table.FileScanTask
+	planningTime time.Duration
+}
+
+func (s *ScanSource) plan(ctx context.Context, fields []string, filter iceberg.BooleanExpression, batchSize int, stats *ScanStats) (*plannedScan, error) {
 	if stats != nil {
 		stats.started = time.Now()
 		ctx = compute.WithAllocator(ctx, &scanAllocator{stats: stats})
 	}
 	fsys, closer, err := openDataRoot(ctx, s.Config)
-	if err == nil {
-		fsys.stats = stats
-	}
 	if err != nil {
 		return nil, err
 	}
+	fsys.stats = stats
 	pinned := s.pinnedTable(fsys)
-	scanOptions := []table.ScanOption{table.WithSelectedFields(fields...), table.WithRowFilter(filter),
-		table.WithArrowBatchSize(batchSize), table.WithSnapshotID(s.snapshotID)}
-	scan := pinned.Scan(append(scanOptions, table.WithMaxConcurrency(2))...)
+	options := []table.ScanOption{table.WithSelectedFields(fields...), table.WithRowFilter(filter),
+		table.WithArrowBatchSize(batchSize), table.WithSnapshotID(s.snapshotID), table.WithScanPlanningMode(table.ScanPlanningLocal)}
+	scan := pinned.Scan(append(slices.Clone(options), table.WithMaxConcurrency(2))...)
+	started := time.Now()
+	tasks, err := scan.PlanFiles(ctx)
+	if err != nil {
+		_ = scan.Close()
+		_ = closer.Close()
+		return nil, scanError(ctx, "plan", err)
+	}
+	return &plannedScan{ctx: ctx, fsys: fsys, pinned: pinned, scan: scan, options: options, closer: closer, tasks: tasks, planningTime: time.Since(started)}, nil
+}
+
+// Open plans static filters once, then opens only the retained tasks.
+func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.BooleanExpression,
+	batchSize int, stats *ScanStats, tryMetadataCount bool,
+) (*OpenedScan, error) {
+	return s.OpenWithRuntimeFilter(ctx, fields, filter, batchSize, stats, tryMetadataCount, nil)
+}
+
+// OpenWithRuntimeFilter applies a completed runtime filter before opening data.
+// It does not install a runtime row predicate: the SQL join is authoritative.
+func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string, filter iceberg.BooleanExpression,
+	batchSize int, stats *ScanStats, tryMetadataCount bool, runtimeFilter *RuntimePartitionFilter,
+) (*OpenedScan, error) {
+	p, err := s.plan(ctx, fields, filter, batchSize, stats)
+	if err != nil {
+		return nil, err
+	}
+	if runtimeFilter != nil {
+		p.tasks = s.pruneRuntimeTasks(ctx, p.tasks, runtimeFilter, stats)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = p.scan.Close()
+		_ = p.closer.Close()
+		return nil, err
+	}
+	return p.read(stats, tryMetadataCount, filter != nil)
+}
+
+func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter bool) (*OpenedScan, error) {
+	tasks := p.tasks
+	scan := p.scan
 	workers := 1
 	var releaseReaders func()
 	closeScan := sync.OnceValue(func() error {
 		if releaseReaders != nil {
 			defer releaseReaders()
 		}
-		return errors.Join(scan.Close(), closer.Close())
+		return errors.Join(scan.Close(), p.closer.Close())
 	})
-	planningStart := time.Now()
-	tasks, err := scan.PlanFiles(ctx)
-	if err != nil {
-		_ = closeScan()
-		return nil, scanError(ctx, "plan", err)
-	}
 	if stats != nil {
-		stats.PlanTime = time.Since(planningStart)
+		stats.PlanTime = p.planningTime
 		stats.PlannedFiles = len(tasks)
 		for _, task := range tasks {
 			stats.PlannedDataBytes += task.File.FileSizeBytes()
 		}
 	}
 	if tryMetadataCount {
-		if count, exact := countIcebergTasks(tasks, filter != nil); exact {
+		if count, exact := countIcebergTasks(tasks, hasStaticFilter); exact {
 			return &OpenedScan{MetadataCount: &count, Close: closeScan}, nil
 		}
 	}
@@ -224,8 +246,7 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 		}
 		largestFile = max(largestFile, workingBytes)
 	}
-	// The Iceberg reader can hold complete decoded files while returning batches
-	// in order. Limit prefetch using the largest data file and its delete files.
+	// The scan reader holds decoded data while yielding records in order.
 	concurrency := min(config.GetGlobalConfig().Iceberg.IcebergReadConcurrency(), len(tasks),
 		int(maxPrefetchDataBytes/max(largestFile, 1)))
 	if len(tasks) != 0 {
@@ -233,18 +254,30 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 	}
 	if workers != 2 {
 		_ = scan.Close()
-		scan = pinned.Scan(append(scanOptions, table.WithMaxConcurrency(workers))...)
+		scan = p.pinned.Scan(append(p.options, table.WithMaxConcurrency(workers))...)
 	}
 	if stats != nil {
-		stats.ReadConcurrency = workers
-		if len(tasks) == 0 {
-			stats.ReadConcurrency = 0
+		if len(tasks) != 0 {
+			stats.ReadConcurrency = workers
+		}
+		// Classify against the tasks, not the path suffix: deletes are also Parquet.
+		p.fsys.dataPaths = make(map[string]struct{}, len(tasks))
+		for _, task := range tasks {
+			location := task.File.FilePath()
+			if p.fsys.root.Scheme == "file" {
+				u, err := locationInDataRoot(p.fsys.root, location)
+				if err != nil {
+					continue
+				}
+				location = u.Path
+			}
+			p.fsys.dataPaths[location] = struct{}{}
 		}
 	}
-	schema, records, err := scan.ReadTasks(ctx, tasks)
+	schema, records, err := scan.ReadTasks(p.ctx, tasks)
 	if err != nil {
 		_ = closeScan()
-		return nil, scanError(ctx, "open", err)
+		return nil, scanError(p.ctx, "open", err)
 	}
 	return &OpenedScan{Schema: schema, Close: closeScan, Records: func(yield func(arrow.RecordBatch, error) bool) {
 		if releaseReaders != nil {
@@ -252,7 +285,7 @@ func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.B
 		}
 		for record, err := range records {
 			if err != nil {
-				yield(nil, scanError(ctx, "read", err))
+				yield(nil, scanError(p.ctx, "read", err))
 				return
 			}
 			if !yield(record, nil) {
@@ -327,6 +360,8 @@ type rootedIcebergIO struct {
 	open              func(string) (icebergio.File, error)
 	stats             *ScanStats
 	estimateRemaining *atomic.Int64
+	dataPaths         map[string]struct{}
+	openedData        sync.Map
 }
 
 func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIcebergIO, io.Closer, error) {
@@ -413,27 +448,38 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	isData := false
 	if fsys.stats != nil {
 		fsys.stats.opens.Add(1)
+		if _, isData = fsys.dataPaths[location]; isData {
+			if _, seen := fsys.openedData.LoadOrStore(location, struct{}{}); !seen {
+				fsys.stats.dataOpened.Add(1)
+			}
+		}
 	}
 	if fsys.stats == nil && fsys.s3Context == nil {
 		return file, nil
 	}
-	return &icebergScanFile{File: file, stats: fsys.stats, s3Context: fsys.s3Context}, nil
+	return &icebergScanFile{File: file, stats: fsys.stats, s3Context: fsys.s3Context, isData: isData}, nil
 }
 
 func (*rootedIcebergIO) Remove(string) error { return errors.New("Iceberg data-root is read-only") }
 
 // ScanStats collects I/O and Arrow allocation data for EXPLAIN ANALYZE.
 type ScanStats struct {
-	PlannedFiles     int
-	PlannedDataBytes int64
-	PlanTime         time.Duration
-	ReadConcurrency  int
+	PlannedFiles        int
+	PlannedDataBytes    int64
+	PlanTime            time.Duration
+	ReadConcurrency     int
+	RuntimePartitions   int
+	RuntimeFallback     string
+	RuntimeDroppedTasks int
 
 	started       time.Time
 	firstIO       atomic.Int64
 	opens         atomic.Int64
+	dataOpened    atomic.Int64
+	dataBytesRead atomic.Int64
 	bytesRead     atomic.Int64
 	allocated     atomic.Int64
 	peakAllocated atomic.Int64
@@ -444,6 +490,12 @@ func (s *ScanStats) Snapshot() (firstIO time.Duration, opens, bytesRead, peakArr
 	return time.Duration(max(s.firstIO.Load()-1, 0)), s.opens.Load(), s.bytesRead.Load(), s.peakAllocated.Load()
 }
 
+// DataIO excludes manifests and delete files. Opens are distinct data paths;
+// byte counts reflect bytes returned to the reader, not transport retries.
+func (s *ScanStats) DataIO() (opened, bytesRead int64) {
+	return s.dataOpened.Load(), s.dataBytesRead.Load()
+}
+
 // ArrowBytes returns the current allocation tracked by the Arrow scan allocator.
 func (s *ScanStats) ArrowBytes() int64 { return s.allocated.Load() }
 
@@ -451,6 +503,7 @@ type icebergScanFile struct {
 	icebergio.File
 	stats     *ScanStats
 	s3Context context.Context
+	isData    bool
 }
 
 func (f *icebergScanFile) Read(p []byte) (int, error) {
@@ -463,6 +516,9 @@ func (f *icebergScanFile) Read(p []byte) (int, error) {
 	n, err := f.File.Read(p)
 	if f.stats != nil {
 		f.stats.bytesRead.Add(int64(n))
+		if f.isData {
+			f.stats.dataBytesRead.Add(int64(n))
+		}
 	}
 	return n, err
 }
@@ -477,6 +533,9 @@ func (f *icebergScanFile) ReadAt(p []byte, offset int64) (int, error) {
 	n, err := f.File.ReadAt(p, offset)
 	if f.stats != nil {
 		f.stats.bytesRead.Add(int64(n))
+		if f.isData {
+			f.stats.dataBytesRead.Add(int64(n))
+		}
 	}
 	return n, err
 }

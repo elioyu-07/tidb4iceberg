@@ -1033,6 +1033,9 @@ const (
 	// TiDBOptEnableHashJoin indicates whether to enable hash join.
 	TiDBOptEnableHashJoin = "tidb_opt_enable_hash_join"
 
+	// TiDBIcebergDynamicPruning enables execution-time Iceberg file pruning.
+	TiDBIcebergDynamicPruning = "tidb_iceberg_dynamic_pruning"
+
 	// TiDBHashJoinVersion indicates whether to use hash join implementation v2.
 	TiDBHashJoinVersion = "tidb_hash_join_version"
 

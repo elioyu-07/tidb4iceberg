@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,33 +64,73 @@ type hashJoinCtxBase struct {
 	buildKeyFilter *hashJoinBuildKeyFilter
 }
 
-const maxHashJoinFilterKeys = 128
+// Keep the collection budget independent of the number of partitions the
+// values eventually map to. Bound both cardinality and owned string storage.
+const (
+	maxHashJoinFilterKeys  = 4096
+	maxHashJoinFilterBytes = 1 << 20
+)
 
-type hashJoinBuildKeyFilter struct {
-	index int
-	keys  map[int64]struct{}
-	apply func(map[int64]struct{})
+// BuildKey represents a supported SQL equality key. Its encoding is fixed by
+// the consumer for the lifetime of the join (integer, microseconds, or text).
+type BuildKey struct {
+	Number int64
+	Text   string
 }
 
-// SetBuildKeyFilter passes the distinct signed integer build keys to the probe
-// scan before it reads, or nil when the key count exceeds the filter limit.
-func (ctx *hashJoinCtxBase) SetBuildKeyFilter(index int, apply func(map[int64]struct{})) {
-	ctx.buildKeyFilter = &hashJoinBuildKeyFilter{index: index, apply: apply}
+// BuildKeyResult is published once in the probe goroutine. Only a complete
+// result (no fallback) can be used to exclude probe data.
+type BuildKeyResult struct {
+	Keys     map[BuildKey]struct{}
+	Fallback string
+	Wait     time.Duration
+}
+
+type hashJoinBuildKeyFilter struct {
+	index    int
+	keys     map[BuildKey]struct{}
+	encode   func(chunk.Row, int) (BuildKey, bool)
+	apply    func(BuildKeyResult)
+	bytes    int
+	complete bool
+	fallback string
+}
+
+// SetBuildKeyFilter registers an execution-local consumer of complete build keys.
+func (ctx *hashJoinCtxBase) SetBuildKeyFilter(index int, encode func(chunk.Row, int) (BuildKey, bool), apply func(BuildKeyResult)) {
+	ctx.buildKeyFilter = &hashJoinBuildKeyFilter{index: index, encode: encode, apply: apply}
+}
+
+func (f *hashJoinBuildKeyFilter) reset() {
+	f.keys = make(map[BuildKey]struct{})
+	f.bytes, f.complete, f.fallback = 0, false, ""
 }
 
 func (f *hashJoinBuildKeyFilter) collect(chk *chunk.Chunk) {
-	if f.keys == nil {
+	if f.fallback != "" {
 		return
 	}
 	for i := 0; i < chk.NumRows(); i++ {
 		row := chk.GetRow(i)
-		if !row.IsNull(f.index) {
-			f.keys[row.GetInt64(f.index)] = struct{}{}
-			if len(f.keys) > maxHashJoinFilterKeys {
-				f.keys = nil
-				return
-			}
+		if row.IsNull(f.index) {
+			continue
 		}
+		key, ok := f.encode(row, f.index)
+		if !ok {
+			f.keys, f.fallback = nil, "unsafe build key"
+			return
+		}
+		if _, seen := f.keys[key]; seen {
+			continue
+		}
+		if len(f.keys) == maxHashJoinFilterKeys || len(key.Text) > maxHashJoinFilterBytes-f.bytes {
+			f.keys, f.fallback = nil, "build key budget"
+			return
+		}
+		// The chunk is reused. Never keep backing storage owned by the input.
+		key.Text = strings.Clone(key.Text)
+		f.keys[key] = struct{}{}
+		f.bytes += len(key.Text)
 	}
 }
 
@@ -133,11 +174,20 @@ func (fetcher *probeSideTupleFetcherBase) handleProbeSideFetcherPanic(r any) {
 type isBuildSideEmpty func() bool
 type isSpillTriggered func() bool
 
-func wait4BuildSide(isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone bool, hashJoinCtx *hashJoinCtxBase) (skipProbe bool) {
+func wait4BuildSide(ctx context.Context, isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone bool, hashJoinCtx *hashJoinCtxBase) (skipProbe bool) {
 	var err error
 	skipProbe = false
 	buildFinishes := false
+	var started time.Time
+	var canceled <-chan struct{}
+	if hashJoinCtx.buildKeyFilter != nil {
+		started = time.Now()
+		canceled = ctx.Done()
+	}
 	select {
+	case <-canceled:
+		err = ctx.Err()
+		skipProbe = true
 	case <-hashJoinCtx.closeCh:
 		// current executor is closed, no need to probe
 		skipProbe = true
@@ -149,11 +199,24 @@ func wait4BuildSide(isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, 
 			buildFinishes = true
 		}
 	}
+	if buildFinishes && hashJoinCtx.buildKeyFilter != nil && ctx.Err() != nil {
+		buildFinishes, skipProbe, err = false, true, ctx.Err()
+	}
 	if filter := hashJoinCtx.buildKeyFilter; buildFinishes && filter != nil {
 		if hashJoinCtx.finished.Load() {
 			return true
 		}
-		filter.apply(filter.keys)
+		result := BuildKeyResult{Keys: filter.keys, Fallback: filter.fallback, Wait: time.Since(started)}
+		if !filter.complete {
+			result.Fallback = "incomplete build"
+		}
+		if checkSpill() {
+			result.Fallback = "spilled build"
+		}
+		if result.Fallback != "" {
+			result.Keys = nil
+		}
+		filter.apply(result)
 		filter.keys = nil
 	}
 	// only check build empty if build finishes
@@ -163,8 +226,9 @@ func wait4BuildSide(isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, 
 	}
 	if err != nil {
 		// if err is not nil, send out the error
-		hashJoinCtx.joinResultCh <- &hashjoinWorkerResult{
-			err: err,
+		select {
+		case hashJoinCtx.joinResultCh <- &hashjoinWorkerResult{err: err}:
+		case <-hashJoinCtx.closeCh:
 		}
 	} else if skipProbe {
 		// if skipProbe is true and there is no need to scan hash table after probe, just the whole hash join is finished
@@ -202,7 +266,7 @@ func (fetcher *probeSideTupleFetcherBase) getProbeSideResource(shouldLimitProbeF
 func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Context, maxChunkSize int, isBuildEmpty isBuildSideEmpty, checkSpill isSpillTriggered, canSkipIfBuildEmpty, needScanAfterProbeDone, shouldLimitProbeFetchSize bool, hashJoinCtx *hashJoinCtxBase) {
 	hasWaitedForBuild := false
 	if hashJoinCtx.buildKeyFilter != nil {
-		if wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx) {
+		if wait4BuildSide(ctx, isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx) {
 			return
 		}
 		hasWaitedForBuild = true
@@ -236,7 +300,7 @@ func (fetcher *probeSideTupleFetcherBase) fetchProbeSideChunks(ctx context.Conte
 					probeSideResult.Reset()
 				}
 			})
-			skipProbe := wait4BuildSide(isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
+			skipProbe := wait4BuildSide(ctx, isBuildEmpty, checkSpill, canSkipIfBuildEmpty, needScanAfterProbeDone, hashJoinCtx)
 			if skipProbe {
 				// there is no need to probe, so just return
 				return
@@ -304,7 +368,7 @@ func (w *buildWorkerBase) fetchBuildSideRows(ctx context.Context, hashJoinCtx *h
 	hasError := false
 	filter := hashJoinCtx.buildKeyFilter
 	if filter != nil {
-		filter.keys = make(map[int64]struct{})
+		filter.reset()
 	}
 
 	// We must put the close of chkCh after the place of spilling remaining rows or there will be data race
@@ -404,6 +468,9 @@ func (w *buildWorkerBase) fetchBuildSideRows(ctx context.Context, hashJoinCtx *h
 
 		rows := chk.NumRows()
 		if rows == 0 {
+			if filter != nil {
+				filter.complete = true
+			}
 			return
 		}
 		if filter != nil {

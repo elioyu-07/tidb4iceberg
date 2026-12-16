@@ -89,6 +89,7 @@ def metadata_location(table):
 def create():
     spark.sql("CREATE NAMESPACE fixture.checks")
     cases = []
+    runtime_cases = []
 
     def record(name, table, columns, expected, predicate=None, time_zone="+00:00",
                *, where="", planned_files=None, compare_row_group_io=False,
@@ -147,13 +148,14 @@ def create():
            [[1, None], [3, None], [4, None], [5, None], [6, None], [7, 700]])
 
     spark.sql("CREATE TABLE fixture.checks.v2_eq (id INT, category STRING) USING iceberg "
-              "TBLPROPERTIES ('format-version'='2')")
+              "PARTITIONED BY (truncate(10,id)) TBLPROPERTIES ('format-version'='2')")
     spark.sql("INSERT INTO fixture.checks.v2_eq VALUES (11, 'keep'), (12, 'drop'), (13, NULL)")
     write_equality_delete()
     assert [r.content for r in spark.sql("SELECT DISTINCT content FROM fixture.checks.v2_eq.delete_files").collect()] == [2]
     record("v2_equality_delete", "v2_eq", ["id", "category"], [[11, "keep"], [13, None]])
     record("count_with_equality_delete", "v2_eq", ["COUNT(*)"], [[2]], metadata_count=False)
     record("v2_equality_projection_without_key", "v2_eq", ["category"], [["keep"], [None]])
+    spark.sql("INSERT INTO fixture.checks.v2_eq VALUES (31,'other')")
 
     spark.sql("""
         CREATE TABLE fixture.checks.types (
@@ -341,6 +343,98 @@ def create():
         ]
         assert case["live_files"], case["name"]
 
+    def runtime(name, table, key, sql_type, values_sql, opens, *, zone="+00:00", baseline=None, session_values_sql=None, fallback=None):
+        snapshot = latest(table) if baseline is None else baseline["snapshot"]
+        # A real Spark JOIN gives the reference multiset, including duplicate build keys.
+        spark.conf.set("spark.sql.session.timeZone", zone)
+        try:
+            rows = spark.sql(
+                f"SELECT o.id FROM fixture.checks.{table} VERSION AS OF {snapshot} o "
+                f"JOIN (VALUES {values_sql}) AS d(k, grp) ON o.{key}=d.k WHERE d.grp=1"
+            ).collect()
+        finally:
+            spark.conf.set("spark.sql.session.timeZone", "UTC")
+        cases.append(dict(name=name, table=table, snapshot=snapshot,
+                          metadata_location=baseline["metadata_location"] if baseline else metadata_location(table),
+                          columns=["id"], predicate=None, where="", planned_files=None,
+                          time_zone=zone, rows=select(table, ["id"], snapshot, None, "+00:00", "")))
+        runtime_cases.append(dict(name=name, key=key, sql_type=sql_type, zone=zone, snapshot=snapshot,
+                                  values_sql=session_values_sql or values_sql, opens=opens,
+                                  rows=sorted(str(row.id) for row in rows), spark_values_sql=values_sql, fallback=fallback, reference="Spark"))
+
+    runtime("runtime_int_bucket", "bucket_parts", "customer_id", "INT", "(8,1),(8,1),(5,2),(NULL,1)", [4,2])
+    runtime("runtime_int_truncate", "truncate_parts", "amount", "INT", "(-1,1),(-1,1),(10,2)", [7,2])
+    runtime("runtime_long_min", "truncate_limits", "amount", "BIGINT",
+            "(-9223372036854775808L,1),(10L,2)", [4,1], session_values_sql="(-9223372036854775808,1),(10,2)")
+    runtime("runtime_date_old", "date_parts", "order_date", "DATE",
+            "(DATE '2026-12-08',1)", [3,1], baseline=next(c for c in cases if c["name"] == "day_range_before_delete"))
+    runtime("runtime_date_evolved", "date_parts", "order_date", "DATE",
+            "(DATE '2026-12-08',1),(DATE '2026-12-08',1),(DATE '2026-12-14',1),(DATE '2026-12-10',1),(DATE '1970-01-01',2)", [8,3])
+    runtime("runtime_eq_delete", "v2_eq", "id", "INT", "(11,1),(12,1),(NULL,1)", [2,1])
+
+    spark.sql("CREATE TABLE fixture.checks.runtime_partial (id BIGINT, k INT) USING iceberg")
+    spark.sql("INSERT INTO fixture.checks.runtime_partial VALUES (1,-2147483648), (2,42)")
+    spark.sql("ALTER TABLE fixture.checks.runtime_partial ADD PARTITION FIELD truncate(10,k)")
+    spark.sql("INSERT INTO fixture.checks.runtime_partial VALUES (3,-2147483648), (4,-2147483647), (5,42)")
+    runtime("runtime_partial", "runtime_partial", "k", "INT", "(-2147483648,1)", [4,3])
+
+    spark.sql("CREATE TABLE fixture.checks.runtime_many (id BIGINT, k INT) USING iceberg PARTITIONED BY (bucket(8,k))")
+    spark.sql("INSERT INTO fixture.checks.runtime_many SELECT id, CAST(id AS INT) FROM range(0,2400)")
+    # Ask the Iceberg Java writer which keys share bucket 0, rather than
+    # shaping the fixture with the same Go hash used by the reader.
+    transform = spark._jvm.org.apache.iceberg.transforms.Transforms.bucket(8)
+    bound = transform.bind(spark._jvm.org.apache.iceberg.types.Types.IntegerType.get())
+    concentrated = [k for k in range(2400) if bound.apply(k) == 0][:275]
+    assert len(concentrated) == 275
+    runtime("runtime_many", "runtime_many", "k", "INT", ",".join(f"({k},1)" for k in concentrated), [8,1])
+
+    for label, first, second in (("identity", "k", None), ("bucket", "bucket(16,k)", "bucket(32,k)"),
+                                  ("truncate", "truncate(1,k)", "truncate(2,k)")):
+        table = f"runtime_text_{label}"
+        spark.sql(f"CREATE TABLE fixture.checks.{table} (id BIGINT, k STRING) USING iceberg "
+                  f"PARTITIONED BY ({first}) TBLPROPERTIES ('write.metadata.metrics.default'='none', "
+                  "'write.object-storage.enabled'='true', 'write.object-storage.partitioned-paths'='false')")
+        spark.sql(f"INSERT INTO fixture.checks.{table} VALUES (1,'中𠮷'),(2,'中龍'),(3,'A'),(4,'A '),(5,''),(6,NULL)")
+        if second:
+            spark.sql(f"ALTER TABLE fixture.checks.{table} REPLACE PARTITION FIELD {first} WITH {second}")
+            spark.sql(f"INSERT INTO fixture.checks.{table} VALUES (7,'中𠮷'),(8,'中𠮷x'),(9,'a'),(10,'乙')")
+        runtime(table, table, "k", "VARBINARY(100)", "('中𠮷',1),('A',1),('',1),(NULL,1),('a',2)",
+                {"identity":[6,3], "bucket":[10,4], "truncate":[7,4]}[label])
+        if label == "identity":
+            runtime("runtime_text_pad_space", table, "k", "VARCHAR(100) COLLATE utf8mb4_bin",
+                    "('A',1)", [6,6], fallback="ineligible")
+            # Spark is byte-exact here; SQL PAD SPACE deliberately matches A and A-space.
+            runtime_cases[-1].update(rows=["3", "4"], reference="unfiltered SQL semantics")
+
+    for with_zone in (False, True):
+        table = "runtime_timestamp" if with_zone else "runtime_datetime"
+        input_type = "TIMESTAMP_LTZ" if with_zone else "TIMESTAMP_NTZ"
+        spark.sql(f"CREATE TABLE fixture.checks.{table} (id BIGINT, k {input_type}) USING iceberg PARTITIONED BY (hours(k))")
+        literal = "TIMESTAMP" if with_zone else "TIMESTAMP_NTZ"
+        first = "1970-01-01 00:00:01" if with_zone else "1969-12-31 23:59:59.999999"
+        second = "1970-01-01 01:00:00" if with_zone else "1970-01-01 00:00:00"
+        spark.sql(f"INSERT INTO fixture.checks.{table} VALUES "
+                  f"(1,{literal} '{first}'),(2,{literal} '{second}'),"
+                  f"(3,{literal} '2026-12-15 12:59:59.123456'),(4,{literal} '2026-12-15 13:00:00'),(5,NULL)")
+        if with_zone:
+            runtime(table, table, "k", "TIMESTAMP(6)",
+                    "(TIMESTAMP '2026-12-15 20:59:59.123456+08:00',1)", [5,1], zone="+08:00",
+                    session_values_sql="('2026-12-15 20:59:59.123456',1)")
+        else:
+            runtime(table, table, "k", "DATETIME(6)",
+                    "(TIMESTAMP_NTZ '1969-12-31 23:59:59.999999',1),(TIMESTAMP_NTZ '2026-12-15 12:59:59.123456',1)", [5,2],
+                    session_values_sql="('1969-12-31 23:59:59.999999',1),('2026-12-15 12:59:59.123456',1)")
+
+    spark.sql("CREATE TABLE fixture.checks.runtime_overlap (id BIGINT, k TIMESTAMP) USING iceberg PARTITIONED BY (hours(k))")
+    spark.sql("INSERT INTO fixture.checks.runtime_overlap VALUES "
+              "(1,TIMESTAMP '2026-11-01 01:30:00-07:00'),(2,TIMESTAMP '2026-11-01 01:30:00-08:00'),"
+              "(3,TIMESTAMP '2026-11-01 03:00:00-08:00')")
+    runtime("runtime_overlap", "runtime_overlap", "k", "TIMESTAMP(6)", "(TIMESTAMP '2026-11-01 01:30:00-07:00',1)",
+            [3,3], zone="America/Los_Angeles", session_values_sql="('2026-11-01 01:30:00',1)", fallback="unsafe build key")
+    # TiDB's SQL JOIN compares wall time in this zone; Spark compares instants.
+    runtime_cases[-1].update(rows=["1", "2"], reference="unfiltered SQL semantics")
+
+    (root / "runtime-cases.json").write_text(json.dumps(runtime_cases, indent=2) + "\n")
     (root / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
     if opts.stage_smoke_s3:
         stage_smoke(cases)
@@ -351,7 +445,7 @@ def stage_smoke(cases):
              "year_range_after_partition_evolution", "bucket_equality_after_partition_evolution",
              "truncate_range_after_partition_evolution", "truncate_exclusive_negative_boundary",
              "truncate_range_with_wrapped_partition"}
-    selected = [case for case in cases if case["name"] in names]
+    selected = [case for case in cases if case["name"] in names or case["name"].startswith("runtime_")]
     target_root = "s3://tilake-smoke/warehouse"
     metadata = {}
     mapping = []
@@ -438,7 +532,9 @@ def write_equality_delete():
     )
     output_file = table.io().newOutputFile(table.location() + "/data/equality-delete.parquet")
     output = java_iceberg.encryption.EncryptedFiles.plainAsEncryptedOutput(output_file)
-    writer = writer_factory.newEqDeleteWriter(output, java_iceberg.FileFormat.PARQUET, None)
+    partition = java_iceberg.PartitionData(table.spec().partitionType())
+    partition.set(0, 10)
+    writer = writer_factory.newEqDeleteWriter(output, java_iceberg.FileFormat.PARQUET, partition)
     try:
         key = java_iceberg.data.GenericRecord.create(key_schema)
         key.setField("id", 12)

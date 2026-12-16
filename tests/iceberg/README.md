@@ -188,3 +188,57 @@ python tests/iceberg/readonly_smoke.py --fixture-dir "$fixture_dir" --bin-dir /p
 ```
 
 The command starts an isolated loopback cluster and an HTTPS REST Catalog. It connects two named Catalogs with same-named tables and queries Spark-written data through the MySQL protocol. It exercises per-table grants, revocation, Catalog isolation and JOINs across both Catalogs and TiKV. It then publishes a snapshot with a position delete and atomically replaces the Catalog token file. The test checks the snapshot list before and after publication and compares both explicit versions with Spark. The same session executes the prepared statement again and checks that it sees the deletion and bypasses the plan cache. The command shuts down its servers and prints the temporary directory containing the logs.
+
+## Hash JOIN dynamic file pruning
+
+TiDB can skip Iceberg files before opening Parquet when a local, inner hash
+join builds on TiKV rows and probes an Iceberg table. The build side must
+produce a complete set of equality keys. TiDB plans static filters once,
+projects the runtime keys through each retained file's partition spec and
+reads the remaining tasks with their original byte ranges and delete files.
+A bucket collision or same-prefix key is only a file candidate; SQL still
+checks every JOIN predicate.
+
+Supported keys: signed integers (identity, bucket, truncate), strings with
+exact binary equality and no space padding (`binary` or `utf8mb4_0900_bin`;
+identity, bucket, Unicode truncate), DATE (identity, year, month, day), and
+same-kind DATETIME/TIMESTAMP (hour). TIMESTAMP keys that map ambiguously in
+the session timezone fall back. An old spec with a missing field or unknown
+partition value keeps its files. The optimizer may decline to wait for a
+large build when the estimated scan savings are small; runtime also falls
+back on spilling, key/partition limits or high candidate coverage. This does
+not add support for outer joins, TiFlash, or cross-node runtime filters.
+
+`SET tidb_iceberg_dynamic_pruning=OFF` disables only key collection and the
+additional wait in that session. Use the same SQL, snapshot, HashJoin and
+build/probe direction for an A/B comparison. `EXPLAIN ANALYZE` reports:
+
+- `files`: selected scan tasks; a file can have more than one task.
+- `opens` and `read_bytes`: scan I/O including manifests and delete files.
+- `data_files_opened`: distinct data paths actually opened; `data_read_bytes`:
+  bytes delivered to the data reader (not HTTP retries or wire overhead).
+- `runtime_pruning`, `build_keys`, `matched_partitions`, `dropped_tasks`,
+  `build_wait`, and a fallback reason if applicable. Key values are not shown.
+
+Generate the fixture with `--stage-smoke-s3`, then run `readonly_smoke.py`
+with a TiDB/PD/TiKV `--bin-dir` and `--rustfs`. It writes full on/off plans,
+scan counters, and rows to `runtime-results.json` in its output directory.
+For the repeated I/O and concurrent point-read benchmark, see
+[`mixed_join/README.md`](mixed_join/README.md).
+
+### OceanBase V5.0.1 comparison
+
+`oceanbase_join_compare.py --help` captures same-fixture SQL results and plans
+for a join-only filter, an explicit lake filter, and a full baseline. Populate
+read-only lab endpoint mappings for `tidb` and `oceanbase`, each with `host`,
+`port`, `user`, optional `password_env` and `tls_ca`, and a `cases` object
+keyed by the fixture case name with `lake`, `dimension`, and `snapshot`.
+Provision each external table using that fixture's immutable snapshot metadata
+and fill `dimension(k,grp)` using the corresponding `values_sql` in
+`runtime-cases.json`. If the target cannot pin the source or apply the same
+string equality, leave the comparison unverified rather than change the SQL
+meaning. Clear or document caches; do not reuse a window with another query.
+Reconcile the recorded query windows with object-store GET/range traces,
+counting distinct **data** paths and bytes separately from metadata and deletes.
+Seeing a filter in `EXPLAIN` alone is not evidence that the engine avoided
+opening files. An OceanBase V5.0.1 Iceberg test endpoint is still required.

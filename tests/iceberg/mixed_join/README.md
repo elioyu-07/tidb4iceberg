@@ -68,3 +68,14 @@ files. For the full snapshot the corresponding p50 was 5,467 versus
 
 At a target 100 point reads/s, the point p95 with zero, one, and four
 concurrent lake reports was 3.3, 18.1, and 114.0 ms respectively.
+
+## Same-plan runtime pruning benchmark
+
+Add `--runtime-pruning-ab` to the runner command to test sparse, dense, and
+above-budget key sets using the same hash join shape and snapshot in both
+modes. It stores both plans, I/O, build wait, Arrow peaks and per-query latency
+samples, then runs 0, 1 and 4 concurrent lake workers while measuring native
+TiKV point reads. The report includes sampled TiDB RSS (Linux `/proc`); it is
+not a cluster memory total. `--tidb-gomemlimit` can cap the benchmark's Go heap
+softly on constrained machines; record it with the result and do not compare
+runs with different limits as if they used identical settings.

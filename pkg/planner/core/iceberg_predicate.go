@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tipb/go-tipb"
 )
 
 type icebergPredicateExtractor struct {
@@ -232,7 +233,7 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 		info += ", file filter:" + e.filter.String()
 	}
 	if filter := scan.IcebergJoinFilter; filter != nil {
-		info += ", runtime ranges for " + filter.Column.Name.O + " from HashJoin(Build)"
+		info += ", runtime partition filter for " + filter.Column.Name.O + " from HashJoin(Build)"
 	}
 	if estimate := scan.IcebergEstimate; estimate != nil {
 		source := "snapshot"
@@ -356,37 +357,84 @@ func (p *PhysicalMemTable) icebergCostInputs() (rows, bytes, files float64) {
 	return rows, bytes, files
 }
 
-// IcebergJoinFilter describes the build side and the Iceberg partition key it filters.
+// IcebergJoinFilter describes one safe equality on the physical HashJoin and
+// the Iceberg field ID and type that its build keys can constrain.
 type IcebergJoinFilter struct {
-	JoinID int
-	Column *model.ColumnInfo
+	JoinID     int
+	KeyIndex   int
+	Column     *model.ColumnInfo
+	SourceType iceberg.Type
+	Fallback   string // nonempty when the optimizer expects no benefit from waiting
 }
 
 func (p *PhysicalHashJoin) setIcebergJoinFilter() {
 	if p.JoinType != logicalop.InnerJoin || p.storeTp == kv.TiFlash ||
-		len(p.EqualConditions) != 1 || p.EqualConditions[0].FuncName.L != ast.EQ ||
-		len(p.LeftJoinKeys) != 1 || len(p.RightJoinKeys) != 1 {
+		len(p.EqualConditions) != len(p.LeftJoinKeys) || len(p.EqualConditions) != len(p.RightJoinKeys) ||
+		len(p.NAEqualConditions) != 0 {
 		return
 	}
 	buildSide := p.InnerChildIdx
 	if p.UseOuterToBuild {
 		buildSide = 1 - buildSide
 	}
-	buildKey, probeKey := p.LeftJoinKeys[0], p.RightJoinKeys[0]
+	if !isTiKVJoinFilterBuild(p.Children()[buildSide]) {
+		return
+	}
+	left, right := p.LeftJoinKeys, p.RightJoinKeys
 	if buildSide == 1 {
-		buildKey, probeKey = probeKey, buildKey
+		left, right = right, left
 	}
-	buildType := buildKey.RetType
-	if !mysql.IsIntegerType(buildType.GetType()) || mysql.HasUnsignedFlag(buildType.GetFlag()) ||
-		!isTiKVJoinFilterBuild(p.Children()[buildSide]) {
+	for i, cond := range p.EqualConditions {
+		if cond.FuncName.L != ast.EQ {
+			continue
+		}
+		scan, col := icebergJoinFilterTarget(p.Children()[1-buildSide], right[i])
+		if scan == nil || scan.IcebergJoinFilter != nil {
+			continue
+		}
+		typ := scan.IcebergScan.RuntimePartitionType(int(col.ID))
+		if typ == nil || !icebergJoinKeyCompatible(cond, typ, left[i].RetType, right[i].RetType, &col.FieldType) {
+			continue
+		}
+		scan.IcebergJoinFilter = &IcebergJoinFilter{JoinID: p.ID(), KeyIndex: i, Column: col, SourceType: typ,
+			Fallback: icebergJoinCostFallback(p.Children()[buildSide].StatsInfo(), scan.IcebergEstimate, left[i].UniqueID, col.ID)}
 		return
 	}
+}
 
-	scan, column := icebergJoinFilterTarget(p.Children()[1-buildSide], probeKey)
-	if scan == nil || !scan.IcebergScan.IdentityPartitionedBy(column.ID) {
-		return
+func icebergJoinKeyCompatible(cond *expression.ScalarFunction, typ iceberg.Type, build, probe, source *types.FieldType) bool {
+	if probe.GetType() != source.GetType() {
+		return false
 	}
-	scan.IcebergJoinFilter = &IcebergJoinFilter{JoinID: p.ID(), Column: column}
+	cmp := cond.Function.PbCode()
+	switch typ.(type) {
+	case iceberg.Int32Type, iceberg.Int64Type:
+		return cmp == tipb.ScalarFuncSig_EQInt && mysql.IsIntegerType(build.GetType()) && !mysql.HasUnsignedFlag(build.GetFlag()) && !mysql.HasUnsignedFlag(probe.GetFlag())
+	case iceberg.StringType:
+		// SQL *_bin does not necessarily compare by exact bytes: utf8mb4_bin
+		// ignores trailing spaces. Require a verified no-padding comparator.
+		chs, coll := cond.CharsetAndCollation()
+		return cmp == tipb.ScalarFuncSig_EQString && (types.IsTypeVarchar(build.GetType()) || types.IsTypeBlob(build.GetType())) &&
+			(chs == "binary" && coll == "binary" || chs == "utf8mb4" && coll == "utf8mb4_0900_bin")
+	case iceberg.DateType:
+		return build.GetType() == mysql.TypeDate && cmp == tipb.ScalarFuncSig_EQTime
+	case iceberg.TimestampType, iceberg.TimestampTzType:
+		// Both use microseconds; different declared fsp values are fine because
+		// the collector uses full stored precision. Do not mix the two SQL types.
+		return build.GetType() == probe.GetType() && cmp == tipb.ScalarFuncSig_EQTime
+	default:
+		return false
+	}
+}
+
+// Do not alter the selected physical plan. Only forego waiting when the scan
+// cannot plausibly recover the build cost. With unknown/pseudo estimates, let
+// the execution budget decide rather than suppressing a potentially selective JOIN.
+func icebergJoinCostFallback(stats *property.StatsInfo, est *icebergcatalog.ScanEstimate, keyID, fieldID int64) string {
+	if stats == nil {
+		return est.RuntimePruningFallback(fieldID, 0, 0, false)
+	}
+	return est.RuntimePruningFallback(fieldID, stats.RowCount, stats.ColNDVs[keyID], stats.StatsVersion != 0)
 }
 
 func isTiKVJoinFilterBuild(plan base.PhysicalPlan) bool {
@@ -408,11 +456,7 @@ func icebergJoinFilterTarget(plan base.PhysicalPlan, key *expression.Column) (*P
 		if p.IcebergScan != nil {
 			idx := p.Schema().ColumnIndex(key)
 			if idx >= 0 {
-				column := p.Columns[idx]
-				switch column.GetType() {
-				case mysql.TypeLong, mysql.TypeLonglong:
-					return p, column
-				}
+				return p, p.Columns[idx]
 			}
 		}
 	case *PhysicalSelection:

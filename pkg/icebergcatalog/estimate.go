@@ -171,3 +171,31 @@ func countIdentityPartitionValues(tasks []table.FileScanTask, fields map[int64]m
 	}
 	return counts
 }
+
+// RuntimePruningFallback decides whether to avoid the build wait for a known
+// low-benefit candidate. An unknown build estimate leaves the decision to
+// the bounded runtime collector. This does not change the physical join.
+func (s *ScanEstimate) RuntimePruningFallback(fieldID int64, buildRows, buildNDV float64, reliable bool) string {
+	if s == nil || s.Files < 0 || s.Bytes < 0 {
+		return ""
+	}
+	if s.Files == 0 {
+		return "empty candidate scan"
+	}
+	if !reliable || buildRows < 256 {
+		return ""
+	}
+	// Conservative estimate of the serial wait, expressed as scan byte cost.
+	const bytesPerBuildRow = 128
+	if s.Files == 1 && float64(s.Bytes) < buildRows*bytesPerBuildRow {
+		return "small candidate scan"
+	}
+	if ndv := s.PartitionNDV[fieldID]; ndv >= 4 {
+		coverage := min(1, buildNDV/float64(ndv))
+		avoidedBytes := float64(s.Bytes) * (1 - coverage)
+		if coverage >= .9 && avoidedBytes < buildRows*bytesPerBuildRow {
+			return "low estimated benefit"
+		}
+	}
+	return ""
+}

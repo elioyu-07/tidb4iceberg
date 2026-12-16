@@ -171,13 +171,14 @@ func TestIcebergStreamingSQL(t *testing.T) {
 
 func checkIcebergHashJoinFilter(t *testing.T, tk *testkit.TestKit) {
 	t.Helper()
-	tk.MustExec("create table join_keys (id bigint, grp int)")
-	tk.MustExec("insert into join_keys values (2,1), (2,1), (null,1), (99,1), (1,2)")
+	tk.MustExec("create table join_keys (id bigint, grp int, title varchar(20))")
+	tk.MustExec("insert into join_keys (id,grp) values (2,1), (2,1), (null,1), (99,1), (1,2)")
+	tk.MustExec("insert into join_keys values (1,4,'red'), (1,4,'wrong')")
 	var manyKeys []string
-	for i := 1; i <= 160; i++ {
+	for i := 1; i <= 4100; i++ {
 		manyKeys = append(manyKeys, fmt.Sprintf("(%d,3)", i))
 	}
-	tk.MustExec("insert into join_keys values " + strings.Join(manyKeys, ","))
+	tk.MustExec("insert into join_keys (id,grp) values " + strings.Join(manyKeys, ","))
 	defer tk.MustExec("set tidb_hash_join_version=default")
 
 	const query = "select /*+ HASH_JOIN_BUILD(n) */ o.id from lake.analytics.orders o join join_keys n on o.id=n.id where n.grp=%d order by o.id"
@@ -187,27 +188,44 @@ func checkIcebergHashJoinFilter(t *testing.T, tk *testkit.TestKit) {
 		tk.MustQuery(sparse).Check(testkit.Rows("2", "2"))
 		plan := tk.MustQuery("explain " + sparse).String()
 		require.Regexp(t, `TableRangeScan_[0-9]+ \[iceberg\]`, plan, version)
-		require.Contains(t, plan, "runtime ranges for id from HashJoin(Build)", version)
+		require.Contains(t, plan, "runtime partition filter for id from HashJoin(Build)", version)
 		stats := tk.MustQuery("explain analyze " + sparse).String()
 		require.Contains(t, stats, "files: 1", version)
-		require.Contains(t, stats, "runtime_ranges: [2,2], [99,99]", version)
+		require.Contains(t, stats, "data_files_opened: 1", version)
+		require.Contains(t, stats, "runtime_pruning: applied, build_keys: 2, matched_partitions: 1", version)
+		tk.MustExec("set tidb_iceberg_dynamic_pruning = off")
+		require.Equal(t, plan, tk.MustQuery("explain "+sparse).String(), version)
+		tk.MustQuery(sparse).Check(testkit.Rows("2", "2"))
+		require.Contains(t, tk.MustQuery("explain analyze "+sparse).String(), "data_files_opened: 2", version)
+		static := strings.Replace(sparse, "where n.grp=1", "where n.grp=1 and o.id=2", 1)
+		require.Contains(t, tk.MustQuery("explain analyze "+static).String(), "data_files_opened: 1", version)
+		tk.MustExec("set tidb_iceberg_dynamic_pruning = on")
+		tk.MustExec("prepare prunable from '" + fmt.Sprintf(query, 1) + "'")
+		tk.MustQuery("execute prunable").Check(testkit.Rows("2", "2"))
+		tk.MustExec("update join_keys set id=1 where id=2 and grp=1")
+		tk.MustQuery("execute prunable").Check(testkit.Rows("1", "1"))
+		tk.MustExec("update join_keys set id=2 where id=1 and grp=1")
+		tk.MustExec("deallocate prepare prunable")
+		multi := "select /*+ HASH_JOIN_BUILD(n) */ q.id from (select id, title from lake.analytics.orders) q join join_keys n on q.id=n.id and q.title=n.title where n.grp=4 order by q.id"
+		tk.MustQuery(multi).Check(testkit.Rows("1"))
+		require.Contains(t, tk.MustQuery("explain analyze "+multi).String(), "runtime_pruning: applied", version)
 
 		empty := fmt.Sprintf(query, 99)
 		tk.MustQuery(empty).Check(testkit.Rows())
 		stats = tk.MustQuery("explain analyze " + empty).String()
 		require.Contains(t, stats, "files: 0, opens: 0, read_bytes: 0", version)
-		require.Contains(t, stats, "runtime_ranges: empty", version)
+		require.Contains(t, stats, "runtime_pruning: empty", version)
 
 		fallback := fmt.Sprintf(query, 3)
 		tk.MustQuery(fallback).Check(testkit.Rows("1", "2"))
 		stats = tk.MustQuery("explain analyze " + fallback).String()
 		require.Contains(t, stats, "files: 2", version)
-		require.Contains(t, stats, "runtime_ranges: skipped (too many build keys)", version)
+		require.Contains(t, stats, "fallback: build key budget", version)
 	}
 
 	outer := "select /*+ HASH_JOIN_BUILD(n) */ o.id from lake.analytics.orders o left join join_keys n on o.id=n.id and n.grp=1 order by o.id"
 	tk.MustQuery(outer).Check(testkit.Rows("1", "2", "2"))
-	require.NotContains(t, tk.MustQuery("explain analyze "+outer).String(), "runtime_ranges")
+	require.NotContains(t, tk.MustQuery("explain analyze "+outer).String(), "runtime_pruning")
 }
 
 func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *table.Table) {

@@ -19,17 +19,16 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"maps"
 	"math"
-	"slices"
-	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
+	"github.com/pingcap/tidb/pkg/executor/join"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -44,22 +43,25 @@ import (
 
 type icebergScanExec struct {
 	exec.BaseExecutor
-	plan             *plannercore.PhysicalMemTable
-	scanCtx          context.Context
-	cancel           context.CancelFunc
-	closeScan        func() error
-	next             func() (arrow.RecordBatch, error, bool)
-	stop             func()
-	record           arrow.RecordBatch
-	row              int
-	ordinals         []int
-	stats            *icebergcatalog.ScanStats
-	memTracker       *memory.Tracker
-	filter           iceberg.BooleanExpression
-	runtimeRanges    string
-	tryMetadataCount bool
-	metadataCount    *int64
-	skipScan         bool
+	plan                           *plannercore.PhysicalMemTable
+	scanCtx                        context.Context
+	cancel                         context.CancelFunc
+	closeScan                      func() error
+	next                           func() (arrow.RecordBatch, error, bool)
+	stop                           func()
+	record                         arrow.RecordBatch
+	row                            int
+	ordinals                       []int
+	stats                          *icebergcatalog.ScanStats
+	memTracker                     *memory.Tracker
+	filter                         iceberg.BooleanExpression
+	runtimeFilter                  *icebergcatalog.RuntimePartitionFilter
+	runtimeStatus, runtimeFallback string
+	runtimeKeys                    int
+	buildWait                      time.Duration
+	tryMetadataCount               bool
+	metadataCount                  *int64
+	skipScan                       bool
 }
 
 func findIcebergJoinFilterScan(probe exec.Executor, joinID int) *icebergScanExec {
@@ -87,7 +89,9 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 	}
 	e.scanCtx, e.cancel = context.WithCancel(ctx)
 	e.filter = e.plan.IcebergFilter()
-	e.runtimeRanges = ""
+	e.runtimeFilter = nil
+	e.runtimeStatus, e.runtimeFallback = "", ""
+	e.runtimeKeys, e.buildWait = 0, 0
 	e.metadataCount = nil
 	e.skipScan = false
 	e.stats = &icebergcatalog.ScanStats{}
@@ -95,47 +99,110 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 		e.memTracker = memory.NewTracker(e.ID(), -1)
 		e.memTracker.AttachTo(vars.StmtCtx.MemTracker)
 	}
-	if e.plan.IcebergJoinFilter != nil {
-		return nil // The hash join supplies the build keys before the first Next.
+	if f := e.plan.IcebergJoinFilter; f != nil {
+		if vars.DisableIcebergDynamicPruning {
+			e.runtimeStatus, e.runtimeFallback = "off", "session disabled"
+		} else if f.Fallback != "" {
+			e.runtimeStatus, e.runtimeFallback = "fallback", f.Fallback
+		} else {
+			e.runtimeStatus = "pending"
+			return nil // The join hands off a complete result before the first Next.
+		}
 	}
 	return e.openScan()
 }
 
-func (e *icebergScanExec) applyBuildKeyFilter(keys map[int64]struct{}) {
-	if keys == nil {
-		e.runtimeRanges = "skipped (too many build keys)"
+func (e *icebergScanExec) runtimeFilterEnabled() bool {
+	return !e.Ctx().GetSessionVars().DisableIcebergDynamicPruning && e.plan.IcebergJoinFilter.Fallback == ""
+}
+
+func (e *icebergScanExec) encodeBuildKey(row chunk.Row, index int) (join.BuildKey, bool) {
+	switch e.plan.IcebergJoinFilter.SourceType.(type) {
+	case iceberg.Int32Type, iceberg.Int64Type:
+		return join.BuildKey{Number: row.GetInt64(index)}, true
+	case iceberg.StringType:
+		text := row.GetString(index)
+		return join.BuildKey{Text: text}, utf8.ValidString(text)
+	case iceberg.DateType, iceberg.TimestampType, iceberg.TimestampTzType:
+		value := row.GetTime(index)
+		loc := time.UTC
+		_, withZone := e.plan.IcebergJoinFilter.SourceType.(iceberg.TimestampTzType)
+		if withZone {
+			loc = e.Ctx().GetSessionVars().Location()
+		}
+		instant, err := value.GoTime(loc)
+		if err != nil || value.Year() < 1 {
+			return join.BuildKey{}, false
+		}
+		if withZone && ambiguousIcebergInstant(instant) {
+			return join.BuildKey{}, false
+		}
+		if _, date := e.plan.IcebergJoinFilter.SourceType.(iceberg.DateType); date {
+			return join.BuildKey{Number: instant.Unix() / 86400}, true
+		}
+		return join.BuildKey{Number: instant.UnixMicro()}, true
+	default:
+		return join.BuildKey{}, false
+	}
+}
+
+// TiDB compares the local wall time stored in its chunks. During a timezone
+// overlap two instants can yield the same wall clock time. A single partition
+// attribution is unsound then, so use the unfiltered path.
+func ambiguousIcebergInstant(t time.Time) bool {
+	start, end := t.ZoneBounds()
+	_, offset := t.Zone()
+	for i, bound := range []time.Time{start, end} {
+		if bound.IsZero() {
+			continue
+		}
+		if i == 0 {
+			bound = bound.Add(-time.Nanosecond)
+		}
+		_, other := bound.Zone()
+		if delta := offset - other; delta != 0 {
+			alternate := t.Add(time.Duration(delta) * time.Second)
+			_, actual := alternate.Zone()
+			if actual == other {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (e *icebergScanExec) applyBuildKeyFilter(result join.BuildKeyResult) {
+	e.buildWait = result.Wait
+	if result.Fallback != "" {
+		e.runtimeStatus, e.runtimeFallback = "fallback", result.Fallback
 		return
 	}
-	column := e.plan.IcebergJoinFilter.Column
-	var ranges strings.Builder
-	literals := make([]iceberg.Literal, 0, len(keys))
-	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		if column.GetType() == mysql.TypeLong {
-			if key < math.MinInt32 || key > math.MaxInt32 {
-				continue
+	f := e.plan.IcebergJoinFilter
+	e.runtimeKeys = len(result.Keys)
+	literals := make([]iceberg.Literal, 0, e.runtimeKeys)
+	for key := range result.Keys {
+		switch f.SourceType.(type) {
+		case iceberg.Int32Type:
+			if key.Number >= math.MinInt32 && key.Number <= math.MaxInt32 {
+				literals = append(literals, iceberg.NewLiteral(int32(key.Number)))
 			}
-			literals = append(literals, iceberg.NewLiteral(int32(key)))
-		} else {
-			literals = append(literals, iceberg.NewLiteral(key))
-		}
-		if e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl != nil {
-			if ranges.Len() > 0 {
-				ranges.WriteString(", ")
-			}
-			fmt.Fprintf(&ranges, "[%d,%d]", key, key)
+		case iceberg.Int64Type:
+			literals = append(literals, iceberg.NewLiteral(key.Number))
+		case iceberg.StringType:
+			literals = append(literals, iceberg.NewLiteral(key.Text))
+		case iceberg.DateType:
+			literals = append(literals, iceberg.NewLiteral(iceberg.Date(key.Number)))
+		case iceberg.TimestampType, iceberg.TimestampTzType:
+			literals = append(literals, iceberg.NewLiteral(iceberg.Timestamp(key.Number)))
 		}
 	}
 	if len(literals) == 0 {
 		e.skipScan = true
-		e.runtimeRanges = "empty"
+		e.runtimeStatus = "empty"
 		return
 	}
-	e.runtimeRanges = ranges.String()
-	dynamic := iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference(column.Name.O), literals)
-	if e.filter != nil {
-		dynamic = iceberg.NewAnd(e.filter, dynamic)
-	}
-	e.filter = dynamic
+	e.runtimeStatus = "applied"
+	e.runtimeFilter = &icebergcatalog.RuntimePartitionFilter{FieldID: int(f.Column.ID), Keys: literals}
 }
 
 func (e *icebergScanExec) openScan() error {
@@ -143,7 +210,7 @@ func (e *icebergScanExec) openScan() error {
 	for i, col := range e.plan.Columns {
 		fields[i] = col.Name.O
 	}
-	opened, err := e.plan.IcebergScan.Open(e.scanCtx, fields, e.filter, e.MaxChunkSize(), e.stats, e.tryMetadataCount)
+	opened, err := e.plan.IcebergScan.OpenWithRuntimeFilter(e.scanCtx, fields, e.filter, e.MaxChunkSize(), e.stats, e.tryMetadataCount, e.runtimeFilter)
 	if err != nil {
 		e.cancel()
 		return err
@@ -287,9 +354,15 @@ func (e *icebergScanExec) Close() error {
 	}
 	if coll := e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl; e.stats != nil && coll != nil {
 		firstIO, opens, bytesRead, peakArrow := e.stats.Snapshot()
+		dataFiles, dataBytes := e.stats.DataIO()
+		if e.stats.RuntimeFallback != "" {
+			e.runtimeStatus, e.runtimeFallback = "fallback", e.stats.RuntimeFallback
+		}
 		coll.RegisterStats(e.ID(), &icebergRuntimeStats{
 			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
-			runtimeRanges: e.runtimeRanges, planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes,
+			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
+			partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
+			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes,
 			readConcurrency: e.stats.ReadConcurrency, metadataCount: e.metadataCount != nil,
 		})
 	}
@@ -422,22 +495,30 @@ func withIcebergMetadataCount(agg, child exec.Executor, plan *plannercore.Physic
 }
 
 type icebergRuntimeStats struct {
-	firstIO, planTime                  time.Duration
-	plannedDataBytes                   int64
-	readConcurrency                    int
-	metadataCount                      bool
-	files, opens, bytesRead, peakArrow int64
-	runtimeRanges                      string
+	firstIO, planTime                     time.Duration
+	plannedDataBytes                      int64
+	readConcurrency                       int
+	metadataCount                         bool
+	files, opens, bytesRead, peakArrow    int64
+	runtimeStatus, runtimeFallback        string
+	runtimeKeys, partitions, droppedTasks int
+	dataFiles, dataBytes                  int64
+	buildWait                             time.Duration
 }
 
 func (s *icebergRuntimeStats) String() string {
 	info := fmt.Sprintf("iceberg: {first_io: %s, files: %d, opens: %d, read_bytes: %d, peak_arrow_bytes: %d, plan_time: %s, planned_data_bytes: %d, readers: %d",
 		execdetails.FormatDuration(s.firstIO), s.files, s.opens, s.bytesRead, s.peakArrow, execdetails.FormatDuration(s.planTime), s.plannedDataBytes, s.readConcurrency)
 	if s.metadataCount {
-		info += ", metadata_count: true, data_files_opened: 0"
+		info += ", metadata_count: true"
 	}
-	if s.runtimeRanges != "" {
-		info += ", runtime_ranges: " + s.runtimeRanges
+	info += fmt.Sprintf(", data_files_opened: %d, data_read_bytes: %d", s.dataFiles, s.dataBytes)
+	if s.runtimeStatus != "" {
+		info += fmt.Sprintf(", runtime_pruning: %s, build_keys: %d, matched_partitions: %d, dropped_tasks: %d, build_wait: %s",
+			s.runtimeStatus, s.runtimeKeys, s.partitions, s.droppedTasks, execdetails.FormatDuration(s.buildWait))
+		if s.runtimeFallback != "" {
+			info += ", fallback: " + s.runtimeFallback
+		}
 	}
 	return info + "}"
 }
@@ -455,8 +536,14 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.opens += n.opens
 	s.bytesRead += n.bytesRead
 	s.peakArrow = max(s.peakArrow, n.peakArrow)
-	if n.runtimeRanges != "" {
-		s.runtimeRanges = n.runtimeRanges
+	s.dataFiles += n.dataFiles
+	s.dataBytes += n.dataBytes
+	s.buildWait += n.buildWait
+	s.runtimeKeys += n.runtimeKeys
+	s.partitions += n.partitions
+	s.droppedTasks += n.droppedTasks
+	if n.runtimeStatus != "" {
+		s.runtimeStatus, s.runtimeFallback = n.runtimeStatus, n.runtimeFallback
 	}
 }
 

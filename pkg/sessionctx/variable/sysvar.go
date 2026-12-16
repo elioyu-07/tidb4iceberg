@@ -2600,6 +2600,10 @@ var defaultSysVars = []*SysVar{
 			s.AnalyzeVersion = tidbOptPositiveInt32(val, DefTiDBAnalyzeVersion)
 			return nil
 		}},
+	{Scope: ScopeSession, Name: TiDBIcebergDynamicPruning, Value: On, Type: TypeBool, SetSession: func(s *SessionVars, val string) error {
+		s.DisableIcebergDynamicPruning = !TiDBOptOn(val)
+		return nil
+	}},
 	{Scope: ScopeGlobal | ScopeSession, Name: TiDBHashJoinVersion, Value: DefTiDBHashJoinVersion, Type: TypeStr,
 		Validation: func(_ *SessionVars, normalizedValue string, originalValue string, _ ScopeFlag) (string, error) {
 			lowerValue := strings.ToLower(normalizedValue)

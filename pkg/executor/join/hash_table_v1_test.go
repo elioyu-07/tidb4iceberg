@@ -15,6 +15,7 @@
 package join
 
 import (
+	"context"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -210,4 +211,49 @@ func TestConcurrentMapHashTableMemoryUsage(t *testing.T) {
 	require.Equal(t, concurrentMapHashTableTrackedMemoryUsage(m), m.GetAndCleanMemoryDelta())
 	require.Greater(t, concurrentMapHashTableRealMemoryUsage(m), int64(0))
 	require.Equal(t, int64(0), m.GetAndCleanMemoryDelta())
+}
+
+func TestIcebergBuildKeyPublication(t *testing.T) {
+	newJoin := func() (*hashJoinCtxBase, *BuildKeyResult) {
+		var result BuildKeyResult
+		ctx := &hashJoinCtxBase{buildFinished: make(chan error, 1), closeCh: make(chan struct{}), joinResultCh: make(chan *hashjoinWorkerResult, 1)}
+		ctx.SetBuildKeyFilter(0, func(row chunk.Row, i int) (BuildKey, bool) { return BuildKey{Text: row.GetString(i)}, true },
+			func(r BuildKeyResult) { result = r })
+		ctx.buildKeyFilter.reset()
+		return ctx, &result
+	}
+	skip := func(ctx context.Context, join *hashJoinCtxBase, spilled bool) bool {
+		return wait4BuildSide(ctx, func() bool { return false }, func() bool { return spilled }, true, false, join)
+	}
+	jt, result := newJoin()
+	input := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeVarchar)}, 4)
+	input.AppendString(0, "before")
+	input.AppendString(0, "before")
+	input.AppendNull(0)
+	jt.buildKeyFilter.collect(input)
+	input.Reset()
+	input.AppendString(0, "after!")
+	jt.buildKeyFilter.complete = true
+	jt.buildFinished <- nil
+	require.False(t, skip(context.Background(), jt, false))
+	require.Equal(t, map[BuildKey]struct{}{{Text: "before"}: {}}, result.Keys)
+	jt, result = newJoin()
+	jt.buildKeyFilter.collect(input)
+	jt.buildFinished <- nil
+	require.False(t, skip(context.Background(), jt, false))
+	require.Equal(t, "incomplete build", result.Fallback)
+	require.Nil(t, result.Keys)
+	jt, result = newJoin()
+	jt.buildKeyFilter.collect(input)
+	jt.buildKeyFilter.complete = true
+	jt.buildFinished <- nil
+	require.False(t, skip(context.Background(), jt, true))
+	require.Equal(t, "spilled build", result.Fallback)
+	require.Nil(t, result.Keys)
+	jt, result = newJoin()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.True(t, skip(ctx, jt, false))
+	require.Equal(t, context.Canceled, (<-jt.joinResultCh).err)
+	require.Nil(t, result.Keys)
 }

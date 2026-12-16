@@ -1395,6 +1395,9 @@ type SessionVars struct {
 	// DisableHashJoin indicates whether to disable hash join.
 	DisableHashJoin bool
 
+	// DisableIcebergDynamicPruning leaves the physical plan and static filters unchanged.
+	DisableIcebergDynamicPruning bool
+
 	// UseHashJoinV2 indicates whether to use hash join v2.
 	UseHashJoinV2 bool
 

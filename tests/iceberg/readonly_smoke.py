@@ -146,7 +146,106 @@ def check_partition_pruning(client, output, case):
     print(f"{case['name']}: scan tasks {full_files} -> {files}, file opens {full_opens} -> {opens}")
 
 
-def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root, pruning_cases):
+def runtime_scan_stats(plan):
+    scan, = (line for line in plan if "[iceberg]" in line and "iceberg: {" in line)
+    result = {}
+    for name in ("files", "data_files_opened", "data_read_bytes", "build_keys", "matched_partitions", "dropped_tasks"):
+        value = re.search(rf"\b{name}: (\d+)", scan)
+        if value:
+            result[name] = int(value[1])
+    for name in ("runtime_pruning", "fallback", "build_wait"):
+        value = re.search(rf"\b{name}: ([^,}}]+)", scan)
+        if value:
+            result[name] = value[1]
+    return result
+
+
+def check_runtime_cases(client, output, runtime_cases, output_dir):
+    results = {}
+    for case in runtime_cases:
+        name = case["name"]
+        reference = case.get("reference", "unfiltered SQL semantics" if case.get("fallback") else "Spark")
+        check_results(client, output, f"SET time_zone='{case['zone']}'", [])
+        check_results(client, output, "DROP TABLE IF EXISTS test.runtime_dim", [])
+        check_results(client, output, f"CREATE TABLE test.runtime_dim(k {case['sql_type']}, grp INT)", [])
+        check_results(client, output, f"INSERT INTO test.runtime_dim VALUES {case['values_sql']}", [])
+        qualification = ""
+        if case["sql_type"].startswith("VARBINARY"):
+            qualification = " COLLATE binary"
+        statement = (
+            f"SELECT /*+ HASH_JOIN_BUILD(test.d) */ o.id FROM reporting.exports.{name} "
+            f"FOR VERSION AS OF {case['snapshot']} AS o JOIN test.runtime_dim d "
+            f"ON o.{case['key']}=d.k{qualification} WHERE d.grp=1"
+        )
+        result = {}
+        for mode in ("OFF", "ON"):
+            check_results(client, output, f"SET tidb_iceberg_dynamic_pruning={mode}", [])
+            rows = read_query_results(client, output, statement)
+            if sorted(rows) != case["rows"]:
+                raise RuntimeError(f"{name} {mode}: JOIN multiset {sorted(rows)} != {reference} {case['rows']}")
+            plan = read_query_results(client, output, "EXPLAIN " + statement)
+            analyzed = read_query_results(client, output, "EXPLAIN ANALYZE " + statement)
+            result[mode] = dict(plan=plan, analyzed=analyzed, stats=runtime_scan_stats(analyzed), rows=rows)
+        opens = [result[mode]["stats"]["data_files_opened"] for mode in ("OFF", "ON")]
+        fallback = case.get("fallback")
+        on_stats = result["ON"]["stats"]
+        if fallback == "ineligible":
+            if "runtime_pruning" in on_stats:
+                raise RuntimeError(f"{name}: unsafe comparison was eligible")
+        elif fallback and on_stats.get("fallback") != fallback:
+            raise RuntimeError(f"{name}: expected {fallback!r}, got {on_stats!r}")
+        if result["OFF"]["plan"] != result["ON"]["plan"]:
+            raise RuntimeError(f"{name}: enabling runtime pruning changed the physical plan")
+        if opens != case["opens"]:
+            raise RuntimeError(f"{name}: expected file opens {case['opens']}, got {opens}: {result}")
+        results[name] = result
+        (output_dir / "runtime-results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
+        print(f"{name}: actual data files opened {opens[0]} -> {opens[1]}, matches {reference}", flush=True)
+    check_results(client, output, "SET time_zone='+00:00'", [])
+
+
+def check_optimizer_gate(client, output, runtime_cases, output_dir):
+    if not runtime_cases:
+        return
+    by_name = {case["name"]: case for case in runtime_cases}
+    names = ("runtime_int_bucket", "runtime_date_old")
+    if not all(name in by_name for name in names):
+        return
+    # Small, analyzed dimensions (not pseudo stats). Native tables have no
+    # index on the join key so any eligible unhinted path is a hash join.
+    check_results(client, output, "CREATE TABLE test.runtime_cost (k INT, grp INT)", [])
+    check_results(client, output, "INSERT INTO test.runtime_cost VALUES " + ",".join(
+        ["(8,1)"] + [f"({key},2)" for key in range(700)]), [])
+    check_results(client, output, "ANALYZE TABLE test.runtime_cost", [])
+    sparse = ("SELECT o.id FROM reporting.exports.runtime_int_bucket o "
+              "JOIN test.runtime_cost d ON o.customer_id=d.k WHERE d.grp=1 ORDER BY o.id")
+    check_results(client, output, sparse, ["1", "4"])
+    sparse_plan = read_query_results(client, output, "EXPLAIN ANALYZE " + sparse)
+    # The build side is chosen by the optimizer; this is specifically testing
+    # a cost gate, not imposing a JOIN orientation to get a result.
+    sparse_stats = runtime_scan_stats(sparse_plan)
+    if sparse_stats.get("runtime_pruning") != "applied" or sparse_stats["data_files_opened"] != 2:
+        raise RuntimeError(f"unhinted sparse JOIN did not prune: {sparse_plan}")
+
+    # On the same bucket table, repeat the test without hints on a dense
+    # dimension. It matches every key and must retain all four data files.
+    check_results(client, output, "CREATE TABLE test.runtime_cost_dense (k INT)", [])
+    check_results(client, output, "INSERT INTO test.runtime_cost_dense VALUES " + ",".join(
+        ["(3)", "(5)", "(8)"] + [f"({key})" for key in range(100,600)]), [])
+    check_results(client, output, "ANALYZE TABLE test.runtime_cost_dense", [])
+    dense = ("SELECT o.id FROM reporting.exports.runtime_int_bucket o "
+             "JOIN test.runtime_cost_dense d ON o.customer_id=d.k ORDER BY o.id")
+    check_results(client, output, dense, ["1", "2", "3", "4", "5"])
+    dense_plan = read_query_results(client, output, "EXPLAIN ANALYZE " + dense)
+    dense_stats = runtime_scan_stats(dense_plan)
+    if dense_stats["data_files_opened"] != 4 or dense_stats.get("runtime_pruning") == "applied":
+        raise RuntimeError(f"unhinted dense JOIN should not prune: {dense_plan}")
+    (output_dir / "optimizer-results.json").write_text(json.dumps(
+        dict(sparse=sparse_plan, dense=dense_plan), indent=2) + "\n")
+    print(f"unhinted optimizer: sparse={sparse_stats}, dense={dense_stats}", flush=True)
+
+
+def exercise_mysql(stack, command, logs, cases, responses, publish, uri, secondary_uri, root, pruning_cases, runtime_cases, output_dir):
     # Keep one connection so both EXECUTEs use the same server-side prepared statement.
     client = stack.enter_context(subprocess.Popen(
         command + ["--unbuffered"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -172,7 +271,7 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
     check_results(client, output, "SHOW DATABASES IN reporting", ["checks", "exports"])
     check_results(client, output, "SHOW TABLES FROM reporting.checks", ["v1", "v2_pos"])
     check_results(client, output, "SHOW TABLES FROM reporting.exports",
-                  sorted(["v2_eq", *pruning_cases]))
+                  sorted(["v2_eq", *pruning_cases, *(case["name"] for case in runtime_cases)]))
     check_results(
         client, output,
         "SELECT a.id FROM reporting.checks.v1 a JOIN reporting.checks.v2_pos b ON a.id = b.id "
@@ -266,10 +365,15 @@ def exercise_mysql(stack, command, logs, cases, responses, publish, uri, seconda
             ["3"],
         )
 
+    check_runtime_cases(client, output, runtime_cases, output_dir)
+    check_optimizer_gate(client, output, runtime_cases, output_dir)
 
 def run(args, output_dir):
     cases_by_name = {case["name"]: case for case in json.loads((args.fixture_dir / "cases.json").read_text())}
     cases = [cases_by_name[name] for name in ("v2_pinned_before_delete", "v2_position_delete")]
+    runtime_manifest = args.fixture_dir / "runtime-cases.json"
+    runtime_cases = json.loads(runtime_manifest.read_text()) if runtime_manifest.is_file() else []
+    runtime_names = {c["name"] for c in runtime_cases}
     import boto3
     from botocore.config import Config
     from botocore.exceptions import BotoCoreError, ClientError
@@ -305,7 +409,7 @@ def run(args, output_dir):
                 body = {"identifiers": [{"namespace": ["checks"], "name": name} for name in ("v1", "v2_pos")]}
             elif route == "/catalog/v1/namespaces/exports/tables":
                 body = {"identifiers": [
-                    {"namespace": ["exports"], "name": name} for name in ["v2_eq", *pruning_cases]
+                    {"namespace": ["exports"], "name": name} for name in ["v2_eq", *pruning_cases, *sorted(runtime_names)]
                 ]}
             elif route == "/catalog/v1/namespaces/checks/tables/v2_pos":
                 body = responses["v1_current" if self.server.secondary else response]
@@ -313,7 +417,7 @@ def run(args, output_dir):
                 body = responses["v1_current"]
             elif route == "/catalog/v1/namespaces/exports/tables/v2_eq":
                 body = responses["v2_equality_delete"]
-            elif (name := route.removeprefix("/catalog/v1/namespaces/exports/tables/")) in pruning_cases:
+            elif (name := route.removeprefix("/catalog/v1/namespaces/exports/tables/")) in pruning_cases.keys() | runtime_names:
                 body = responses[name]
             else:
                 self.send_error(404)
@@ -424,7 +528,7 @@ def run(args, output_dir):
                               AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret,
                               AWS_ENDPOINT_URL_S3=endpoint, AWS_EC2_METADATA_DISABLED="true"))
         mysql = [args.mysql, "--no-defaults", "--protocol=TCP", "-h", "127.0.0.1",
-                 "-P", str(sql_port), "-u", "root", "-N", "-B"]
+                 "-P", str(sql_port), "-u", "root", "-N", "-B", "--comments", "--default-character-set=utf8mb4"]
 
         def mysql_ready():
             return subprocess.run(mysql + ["-e", "SELECT 1"], timeout=3, capture_output=True).returncode == 0
@@ -433,7 +537,7 @@ def run(args, output_dir):
         logs = stack.enter_context((output_dir / "mysql.log").open("wb"))
         exercise_mysql(
             stack, mysql, logs, cases, [responses[case["name"]] for case in cases],
-            publish, catalog_url, secondary_url, warehouse, pruning_cases,
+            publish, catalog_url, secondary_url, warehouse, pruning_cases, runtime_cases, output_dir,
         )
 
 
