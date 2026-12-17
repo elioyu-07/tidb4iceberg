@@ -241,6 +241,8 @@ build/probe direction for an A/B comparison. `EXPLAIN ANALYZE` reports:
 Generate the fixture with `--stage-smoke-s3`, then run `readonly_smoke.py`
 with a TiDB/PD/TiKV `--bin-dir` and `--rustfs`. It writes full on/off plans,
 scan counters, and rows to `runtime-results.json` in its output directory.
+The report stores an exact `build_keys` count as an integer and a lower bound
+such as `">4096"` as a string.
 For the repeated I/O and concurrent point-read benchmark, see
 [`mixed_join/README.md`](mixed_join/README.md).
 

@@ -25,6 +25,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+      - name: Test Iceberg smoke report parsing
+        run: python -m unittest discover -s tests/iceberg -p test_readonly_smoke.py
       - name: Generate Spark reference
         run: |
           python -m pip install pyspark==3.5.6

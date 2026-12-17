@@ -266,12 +266,16 @@ class ReadTrace:
 def runtime_scan_stats(plan):
     scan, = (line for line in plan if "[iceberg]" in line and "iceberg: {" in line)
     result = {}
-    for name in ("files", "opens", "read_bytes", "data_files_opened", "data_read_bytes", "build_keys", "matched_partitions", "dropped_tasks",
+    for name in ("files", "opens", "read_bytes", "data_files_opened", "data_read_bytes", "matched_partitions", "dropped_tasks",
                  "manifest_list_opens", "manifest_opens", "manifest_bytes", "footer_reads", "footer_bytes",
                  "footer_profiled_files", "row_groups_total", "row_groups_touched", "footer_cache_hits"):
         value = re.search(rf"\b{name}: (\d+)", scan)
         if value:
             result[name] = int(value[1])
+    build_keys = re.search(r"\bbuild_keys: (>?\d+)(?=\s*[,}])", scan)
+    if build_keys:
+        count = build_keys[1]
+        result["build_keys"] = count if count.startswith(">") else int(count)
     for name in ("runtime_pruning", "fallback", "build_wait", "runtime_stage", "runtime_row_group_filter"):
         value = re.search(rf"\b{name}: ([^,}}]+)", scan)
         if value:
