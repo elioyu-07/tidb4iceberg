@@ -23,7 +23,6 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/expression"
-	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -457,64 +456,26 @@ func (p *PhysicalMemTable) IcebergFilter() iceberg.BooleanExpression {
 	return nil
 }
 
-// IcebergMetadataCountScan identifies a single Iceberg scan under a complete
-// COUNT(*) aggregation. The scan must know all SQL predicates before it can
-// prove at execution time that every selected file contributes its full count.
-func (p *basePhysicalAgg) IcebergMetadataCountScan() *PhysicalMemTable {
-	if len(p.GroupByItems) != 0 || len(p.AggFuncs) != 1 || len(p.Children()) != 1 {
-		return nil
-	}
-	count := p.AggFuncs[0]
-	if count.Name != ast.AggFuncCount || count.Mode != aggregation.CompleteMode ||
-		count.HasDistinct || len(count.OrderByItems) != 0 || len(count.Args) != 1 {
-		return nil
-	}
-	// The parser represents COUNT(*) using the constant integer 1.
-	arg, ok := count.Args[0].(*expression.Constant)
-	if !ok || arg.DeferredExpr != nil || arg.ParamMarker != nil ||
-		arg.Value.Kind() != types.KindInt64 || arg.Value.GetInt64() != 1 {
-		return nil
-	}
-
-	child := p.Children()[0]
-	var conditions []expression.Expression
-	if selection, ok := child.(*PhysicalSelection); ok {
-		if len(selection.Children()) != 1 {
-			return nil
-		}
-		conditions = selection.Conditions
-		child = selection.Children()[0]
-	}
-	scan, ok := child.(*PhysicalMemTable)
-	if !ok || scan.ExternalRead == nil || scan.ExternalJoinFilter != nil {
-		return nil
-	}
-	extractor, ok := scan.Extractor.(*icebergPredicateExtractor)
-	if !ok {
-		return nil
-	}
-	pushed := scan.IcebergFilter()
+// metadataCountCandidate accepts only predicates the scan can prove from
+// file metadata. The reader still verifies whole-file eligibility and deletes.
+func (e *icebergPredicateExtractor) metadataCountCandidate(scan *PhysicalMemTable, conditions []expression.Expression) (string, bool) {
+	const label = "iceberg metadata count candidate"
+	pushed := icebergAnd(e.filter, e.integerFilter)
 	if len(conditions) == 0 {
-		if pushed == nil {
-			return scan
-		}
-		return nil
+		return label, pushed == nil
 	}
 
 	var exact iceberg.BooleanExpression = iceberg.AlwaysTrue{}
 	for _, condition := range conditions {
-		filter, isDate := icebergFilePredicate(extractor.source, scan.Schema(), condition, func(idx int) string {
+		filter, isDate := icebergFilePredicate(e.source, scan.Schema(), condition, func(idx int) string {
 			return scan.Columns[idx].Name.O
 		})
 		if filter == nil || !isDate {
-			return nil
+			return "", false
 		}
 		exact = iceberg.NewAnd(exact, filter)
 	}
-	if pushed == nil || !exact.Equals(pushed) {
-		return nil
-	}
-	return scan
+	return label, pushed != nil && exact.Equals(pushed)
 }
 
 // explainIcebergJoinSavings exposes the same inputs used by the physical

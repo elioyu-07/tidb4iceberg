@@ -20,6 +20,7 @@ package resolve
 import (
 	"time"
 
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 )
@@ -31,7 +32,7 @@ type TableNameW struct {
 	TableInfo         *model.TableInfo
 	ExternalPrivilege ExternalPrivilegeTarget
 	ExternalRead      ExternalTableRead
-	IcebergMetadata   any // Pinned source for SHOW ICEBERG metadata.
+	ExternalMetadata  externaltable.SnapshotMetadata
 	Snapshots         []Snapshot
 }
 

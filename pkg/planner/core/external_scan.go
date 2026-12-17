@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -29,6 +30,50 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/types"
 )
+
+// MetadataCountScan identifies a complete COUNT(*) over one scan and asks the
+// scan whether its predicate coverage allows trying a metadata count.
+func (p *basePhysicalAgg) MetadataCountScan() (*PhysicalMemTable, string) {
+	if len(p.GroupByItems) != 0 || len(p.AggFuncs) != 1 || len(p.Children()) != 1 {
+		return nil, ""
+	}
+	count := p.AggFuncs[0]
+	if count.Name != ast.AggFuncCount || count.Mode != aggregation.CompleteMode ||
+		count.HasDistinct || len(count.OrderByItems) != 0 || len(count.Args) != 1 {
+		return nil, ""
+	}
+	// The parser represents COUNT(*) using the constant integer 1.
+	arg, ok := count.Args[0].(*expression.Constant)
+	if !ok || arg.DeferredExpr != nil || arg.ParamMarker != nil ||
+		arg.Value.Kind() != types.KindInt64 || arg.Value.GetInt64() != 1 {
+		return nil, ""
+	}
+
+	child := p.Children()[0]
+	var conditions []expression.Expression
+	if selection, ok := child.(*PhysicalSelection); ok {
+		if len(selection.Children()) != 1 {
+			return nil, ""
+		}
+		conditions = selection.Conditions
+		child = selection.Children()[0]
+	}
+	scan, ok := child.(*PhysicalMemTable)
+	if !ok || scan.ExternalRead == nil || scan.ExternalJoinFilter != nil {
+		return nil, ""
+	}
+	provider, ok := scan.Extractor.(interface {
+		metadataCountCandidate(*PhysicalMemTable, []expression.Expression) (string, bool)
+	})
+	if !ok {
+		return nil, ""
+	}
+	label, eligible := provider.metadataCountCandidate(scan, conditions)
+	if !eligible {
+		return nil, ""
+	}
+	return scan, label
+}
 
 // GetPlanCostVer1 prices external scans using file or snapshot statistics when available.
 func (p *PhysicalMemTable) GetPlanCostVer1(taskType property.TaskType, option *optimizetrace.PlanCostOption) (float64, error) {

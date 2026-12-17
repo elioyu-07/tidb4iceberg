@@ -2,7 +2,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "externaltable",
-    srcs = ["scan.go"],
+    srcs = ["metadata.go", "scan.go"],
     importpath = "github.com/pingcap/tidb/pkg/externaltable",
     visibility = ["//visibility:public"],
 )

@@ -51,6 +51,7 @@ go_library(
         "load_stats.go",
         "mem_reader.go",
         "memtable_reader.go",
+        "metadata_count.go",
         "metrics_reader.go",
         "mpp_gather.go",
         "operate_ddl_jobs.go",

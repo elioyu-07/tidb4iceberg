@@ -461,48 +461,19 @@ func (e *icebergScanExec) appendTime(req *chunk.Chunk, col int, input time.Time,
 	return nil
 }
 
-// icebergMetadataCountExec can return a count obtained by the Iceberg scan
-// during Open. Delegate the ordinary path and resource ownership to the same
-// aggregate, including its source Selection and Iceberg scan.
-type icebergMetadataCountExec struct {
-	exec.Executor
-	scan    *icebergScanExec
-	emitted bool
+func (e *icebergScanExec) enableMetadataCountFor(plan *plannercore.PhysicalMemTable) bool {
+	if e.plan != plan {
+		return false
+	}
+	e.tryMetadataCount = true
+	return true
 }
 
-func (e *icebergMetadataCountExec) Open(ctx context.Context) error {
-	e.emitted = false
-	return e.Executor.Open(ctx)
-}
-
-func (e *icebergMetadataCountExec) Next(ctx context.Context, req *chunk.Chunk) error {
-	if e.scan.metadataCount == nil {
-		return e.Executor.Next(ctx, req)
+func (e *icebergScanExec) metadataRowCount() (int64, bool) {
+	if e.metadataCount == nil {
+		return 0, false
 	}
-	req.Reset()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !e.emitted {
-		req.AppendInt64(0, *e.scan.metadataCount)
-		e.emitted = true
-	}
-	return nil
-}
-
-func withIcebergMetadataCount(agg, child exec.Executor, plan *plannercore.PhysicalMemTable) exec.Executor {
-	if plan == nil {
-		return agg
-	}
-	if selection, ok := child.(*SelectionExec); ok {
-		child = selection.AllChildren()[0]
-	}
-	scan, ok := child.(*icebergScanExec)
-	if !ok || scan.plan != plan {
-		return agg
-	}
-	scan.tryMetadataCount = true
-	return &icebergMetadataCountExec{Executor: agg, scan: scan}
+	return *e.metadataCount, true
 }
 
 type icebergRuntimeStats struct {

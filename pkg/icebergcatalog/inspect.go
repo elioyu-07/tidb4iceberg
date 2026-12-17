@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/pingcap/tidb/pkg/externaltable"
 )
 
 const (
@@ -30,20 +31,18 @@ const (
 	inspectTimeout      = 30 * time.Second
 )
 
-// SnapshotFile is one live entry in the chosen Iceberg snapshot. RecordCount
-// is the physical file's record count, not a post-delete SQL row count.
-type SnapshotFile struct {
-	Version                int64
-	SpecID                 int32
-	Partition              string
-	Content                iceberg.ManifestEntryContent
-	Path, Format           string
-	RecordCount, SizeBytes int64
+// SnapshotVersion reports the identity of the bound snapshot, if it exists.
+func (s *ScanSource) SnapshotVersion() (int64, bool) {
+	snapshot := s.Snapshot()
+	if snapshot == nil {
+		return 0, false
+	}
+	return snapshot.SnapshotID, true
 }
 
 // WalkSnapshotFiles lists live entries through the configured read-only I/O.
 // It opens only manifest metadata, never the files listed by the manifests.
-func (s *ScanSource) WalkSnapshotFiles(ctx context.Context, visit func(SnapshotFile) error) error {
+func (s *ScanSource) WalkSnapshotFiles(ctx context.Context, visit func(externaltable.SnapshotFile) error) error {
 	metadata := s.Table.Metadata()
 	if metadata.Version() < 1 || metadata.Version() > 2 {
 		return fmt.Errorf("unsupported Iceberg format version %d", metadata.Version())
@@ -122,8 +121,8 @@ func (s *ScanSource) WalkSnapshotFiles(ctx context.Context, visit func(SnapshotF
 			if f.Count() < 0 || f.FileSizeBytes() < 0 {
 				return errors.New("Iceberg manifest has invalid file statistics")
 			}
-			if err := visit(SnapshotFile{
-				Version: snapshot.SnapshotID, SpecID: spec, Partition: partition, Content: f.ContentType(),
+			if err := visit(externaltable.SnapshotFile{
+				Version: snapshot.SnapshotID, SpecID: spec, Partition: partition, Content: snapshotFileContent(f.ContentType()),
 				Path: f.FilePath(), Format: string(f.FileFormat()), RecordCount: f.Count(), SizeBytes: f.FileSizeBytes(),
 			}); err != nil {
 				return err
@@ -131,6 +130,19 @@ func (s *ScanSource) WalkSnapshotFiles(ctx context.Context, visit func(SnapshotF
 		}
 	}
 	return ctx.Err()
+}
+
+func snapshotFileContent(content iceberg.ManifestEntryContent) externaltable.SnapshotFileContent {
+	switch content {
+	case iceberg.EntryContentData:
+		return externaltable.SnapshotDataFile
+	case iceberg.EntryContentPosDeletes:
+		return externaltable.SnapshotPositionDeleteFile
+	case iceberg.EntryContentEqDeletes:
+		return externaltable.SnapshotEqualityDeleteFile
+	default:
+		return externaltable.SnapshotFileContent(content.String())
+	}
 }
 
 type inspectionField struct {

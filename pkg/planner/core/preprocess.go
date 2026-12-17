@@ -1818,7 +1818,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		}
 	}
 	if showMetadata {
-		resolved.IcebergMetadata = source
+		resolved.ExternalMetadata = source
 		p.resolveCtx.AddTableName(resolved)
 		return nil
 	}

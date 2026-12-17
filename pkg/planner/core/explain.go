@@ -557,8 +557,10 @@ func (p *basePhysicalAgg) explainInfo(normalized bool) string {
 	if p.TiFlashFineGrainedShuffleStreamCount > 0 {
 		fmt.Fprintf(builder, ", stream_count: %d", p.TiFlashFineGrainedShuffleStreamCount)
 	}
-	if !normalized && p.IcebergMetadataCountScan() != nil {
-		builder.WriteString(", iceberg metadata count candidate")
+	if !normalized {
+		if scan, label := p.MetadataCountScan(); scan != nil {
+			builder.WriteString(", " + label)
+		}
 	}
 	return builder.String()
 }

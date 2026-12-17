@@ -2040,7 +2040,9 @@ func (b *executorBuilder) buildHashAgg(v *plannercore.PhysicalHashAgg) exec.Exec
 	if b.err != nil {
 		return nil
 	}
-	return withIcebergMetadataCount(b.buildHashAggFromChildExec(src, v), src, v.IcebergMetadataCountScan())
+	agg := b.buildHashAggFromChildExec(src, v)
+	scan, _ := v.MetadataCountScan()
+	return withMetadataCount(agg, src, scan)
 }
 
 func (b *executorBuilder) buildHashAggFromChildExec(childExec exec.Executor, v *plannercore.PhysicalHashAgg) *aggregate.HashAggExec {
@@ -2127,7 +2129,9 @@ func (b *executorBuilder) buildStreamAgg(v *plannercore.PhysicalStreamAgg) exec.
 	if b.err != nil {
 		return nil
 	}
-	return withIcebergMetadataCount(b.buildStreamAggFromChildExec(src, v), src, v.IcebergMetadataCountScan())
+	agg := b.buildStreamAggFromChildExec(src, v)
+	scan, _ := v.MetadataCountScan()
+	return withMetadataCount(agg, src, scan)
 }
 
 func (b *executorBuilder) buildStreamAggFromChildExec(childExec exec.Executor, v *plannercore.PhysicalStreamAgg) *aggregate.StreamAggExec {

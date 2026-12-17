@@ -26,7 +26,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apache/iceberg-go"
 	"github.com/docker/go-units"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/br/pkg/utils"
@@ -40,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -1730,14 +1730,14 @@ func (e *ShowExec) fetchShowIcebergMetadata(ctx context.Context) error {
 		!pm.RequestExternalTableSelect(vars.ActiveRoles, e.Table.ExternalPrivilege.Database, e.Table.Name.O, e.Table.ExternalPrivilege.Key) {
 		return e.tableAccessDenied("SELECT", e.Table.Name.O)
 	}
-	source, ok := e.Table.IcebergMetadata.(*icebergcatalog.ScanSource)
-	if !ok {
+	source := e.Table.ExternalMetadata
+	if source == nil {
 		return errors.New("SHOW ICEBERG requires an Iceberg table")
 	}
 	switch e.Tp {
 	case ast.ShowIcebergFiles:
-		return source.WalkSnapshotFiles(ctx, func(f icebergcatalog.SnapshotFile) error {
-			e.appendRow([]any{strconv.FormatInt(f.Version, 10), int64(f.SpecID), f.Partition, f.Content.String(), f.Path, f.Format, f.RecordCount, f.SizeBytes})
+		return source.WalkSnapshotFiles(ctx, func(f externaltable.SnapshotFile) error {
+			e.appendRow([]any{strconv.FormatInt(f.Version, 10), int64(f.SpecID), f.Partition, string(f.Content), f.Path, f.Format, f.RecordCount, f.SizeBytes})
 			return nil
 		})
 	case ast.ShowIcebergPartitions:
@@ -1746,8 +1746,9 @@ func (e *ShowExec) fetchShowIcebergMetadata(ctx context.Context) error {
 	return errors.New("unsupported SHOW ICEBERG metadata command")
 }
 
-func (e *ShowExec) showIcebergPartitions(ctx context.Context, source *icebergcatalog.ScanSource) error {
-	if source.Snapshot() == nil {
+func (e *ShowExec) showIcebergPartitions(ctx context.Context, source externaltable.SnapshotMetadata) error {
+	snapshotID, ok := source.SnapshotVersion()
+	if !ok {
 		return nil
 	}
 	type partitionKey struct {
@@ -1756,20 +1757,20 @@ func (e *ShowExec) showIcebergPartitions(ctx context.Context, source *icebergcat
 	}
 	type counts struct{ data, pos, eq, records, bytes int64 }
 	partitions := make(map[partitionKey]counts)
-	if err := source.WalkSnapshotFiles(ctx, func(f icebergcatalog.SnapshotFile) error {
+	if err := source.WalkSnapshotFiles(ctx, func(f externaltable.SnapshotFile) error {
 		key := partitionKey{f.SpecID, f.Partition}
 		count := partitions[key]
 		switch f.Content {
-		case iceberg.EntryContentData:
+		case externaltable.SnapshotDataFile:
 			count.data++
 			if f.RecordCount < 0 || f.SizeBytes < 0 || math.MaxInt64-count.records < f.RecordCount || math.MaxInt64-count.bytes < f.SizeBytes {
 				return errors.New("Iceberg partition has invalid or overflowing file statistics")
 			}
 			count.records += f.RecordCount
 			count.bytes += f.SizeBytes
-		case iceberg.EntryContentPosDeletes:
+		case externaltable.SnapshotPositionDeleteFile:
 			count.pos++
-		case iceberg.EntryContentEqDeletes:
+		case externaltable.SnapshotEqualityDeleteFile:
 			count.eq++
 		default:
 			return errors.New("unknown Iceberg file content")
@@ -1789,7 +1790,7 @@ func (e *ShowExec) showIcebergPartitions(ctx context.Context, source *icebergcat
 		}
 		return keys[i].values < keys[j].values
 	})
-	version := strconv.FormatInt(source.Snapshot().SnapshotID, 10)
+	version := strconv.FormatInt(snapshotID, 10)
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
