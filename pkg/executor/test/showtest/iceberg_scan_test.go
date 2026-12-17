@@ -282,6 +282,15 @@ func TestIcebergCompositeJoinPruning(t *testing.T) {
 	}
 	appendPartition()
 	require.EqualValues(t, 14, tbl.CurrentSnapshot().Summary.Properties.GetInt64("total-data-files", -1))
+	// The next two partitions reverse which of two different joins can skip
+	// more files. Each candidate build contributes exactly one key.
+	for i := range int64(8) {
+		group, id := 1+i/4, 1030+i
+		addPair([]int64{group, group}, []int64{id, id}, 3, int32(i))
+		group, id = 100+i, 2030+i/4
+		addPair([]int64{group, group}, []int64{id, id}, 4, int32(i))
+	}
+	appendPartition()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -368,6 +377,49 @@ func TestIcebergCompositeJoinPruning(t *testing.T) {
 		require.Contains(t, plan, "runtime file metrics filter for grp from HashJoin(Build)", unknown)
 		require.NotContains(t, plan, "est_saved_files:", unknown)
 	}
+
+	t.Run("default four-table order", func(t *testing.T) {
+		tk.MustExec("insert ignore into dim_one select n from dim_keys")
+		tk.MustExec("insert ignore into dim_two select n from dim_keys")
+		tk.MustExec("analyze table dim_one, dim_two all columns")
+		for _, tc := range []struct {
+			name, dimension, filter, count string
+			files                          int
+		}{
+			{"sparse", "dim_keys", " and d.active=4", "1", 1},
+			{"dense", "dim_keys", "", "10", 10},
+			{"missing stats", "no_stats", " and d.n=4", "1", 10},
+		} {
+			query := "select count(*) from " + lake + " join " + tc.dimension + " d on " + conditions[0] +
+				" join dim_one x on x.n=d.n join dim_two y on y.n=x.n where o.p=1" + tc.filter
+			tk.MustQuery(query).Check(testkit.Rows(tc.count))
+			plan := tk.MustQuery("explain analyze " + query).String()
+			require.Contains(t, plan, fmt.Sprintf("data_files_opened: %d,", tc.files), tc.name)
+		}
+	})
+
+	t.Run("first lake join with better pruning", func(t *testing.T) {
+		tk.MustExec("create table reorder_groups (id bigint primary key, market bigint, index(market))")
+		tk.MustExec("create table reorder_keys (id bigint primary key, selector bigint, band bigint, index(selector))")
+		tk.MustExec("create table reorder_bands (id bigint primary key)")
+		tk.MustExec("insert into reorder_groups values (1,1),(2,2),(100,100),(101,101),(102,102),(103,103),(104,104),(105,105),(106,106),(107,107)")
+		tk.MustExec("insert into reorder_keys values (1030,30,1),(1031,31,2),(1032,32,3),(1033,33,4),(1034,34,5),(1035,35,6),(1036,36,7),(1037,37,8),(2030,40,1),(2031,41,2)")
+		tk.MustExec("insert into reorder_bands values (1),(2),(3),(4),(5),(6),(7),(8)")
+		tk.MustExec("analyze table reorder_groups, reorder_keys, reorder_bands all columns")
+		const selectRows = "select count(*), sum(o.id) from lake.analytics.orders o"
+		const groupJoin = " join reorder_groups s on o.grp=s.id"
+		const keyJoin = " join reorder_keys c on o.id=c.id"
+		const bandJoin = " join reorder_bands b on c.band=b.id"
+		for _, tc := range []struct{ sql, result, key string }{
+			{selectRows + groupJoin + keyJoin + bandJoin + " where o.p=3 and s.market=1 and c.selector=32", "2 2064", "id"},
+			{selectRows + keyJoin + groupJoin + bandJoin + " where o.p=4 and s.market=104 and c.selector=41", "2 4062", "grp"},
+		} {
+			tk.MustQuery(tc.sql).Check(testkit.Rows(tc.result))
+			plan := tk.MustQuery("explain analyze " + tc.sql).String()
+			require.Contains(t, plan, "runtime file metrics filter for "+tc.key+" from HashJoin(Build)", tc.sql)
+			require.Contains(t, plan, "data_files_opened: 1,", tc.sql)
+		}
+	})
 }
 
 func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *table.Table) {

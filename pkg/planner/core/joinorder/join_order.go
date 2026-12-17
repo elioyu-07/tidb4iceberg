@@ -908,9 +908,8 @@ func makeBushyTree(ctx base.PlanContext, detector *ConflictDetector, cartesianNo
 	return cartesianNodes[0], nil
 }
 
-// optimizeSmallIcebergGroup completes the connected search for exactly four
-// relations when snapshot-local file statistics are available. No existing
-// hints, outer joins, cross joins, or global thresholds are changed.
+// optimizeSmallIcebergGroup compares connected orders for four relations
+// when snapshot-local file statistics are available.
 func optimizeSmallIcebergGroup(ctx base.PlanContext, group *joinGroup) (base.LogicalPlan, error) {
 	if len(group.vertexes) != 4 || !group.allInnerJoin || len(group.leadingHints) > 0 || len(group.vertexHints) > 0 {
 		return nil, nil
@@ -941,15 +940,17 @@ func optimizeSmallIcebergGroup(ctx base.PlanContext, group *joinGroup) (base.Log
 	if estimate == nil || !estimate.FromFiles || !estimate.FilterCoversFiles || estimate.Rows <= 0 || estimate.Files < 2 || estimate.Files > 32 {
 		return nil, nil
 	}
-	// Preserve the current greedy tree when it already starts the lake scan
-	// with a small build that has proven file-level pruning potential. A
-	// row-count score is not a reason to trade away that I/O advantage.
 	greedy, err := newJoinOrderGreedy(ctx, group).optimize()
 	if err != nil {
 		return nil, err
 	}
-	if icebergFirstJoinSaving(greedy, lake) > 0 {
-		return greedy, nil
+	greedySaving := icebergFirstJoinSaving(greedy, lake)
+	if greedySaving.rows > 0 {
+		for _, vertex := range group.vertexes {
+			if icebergReorderLeaf(vertex) != lake && vertex.StatsInfo().StatsVersion == 0 {
+				return greedy, nil
+			}
+		}
 	}
 	// Avoid topological changes on a scope our cost model does not understand.
 	for _, edge := range detector.innerEdges {
@@ -992,7 +993,14 @@ func optimizeSmallIcebergGroup(ctx base.PlanContext, group *joinGroup) (base.Log
 				for _, edge := range candidate.appliedInnerEdges {
 					conditions = append(conditions, edge.eqConds...)
 				}
-				node.cumCost -= icebergReorderReadSaving(lake, probe, build, conditions)
+				saving := icebergReorderReadSaving(lake, probe, build, conditions)
+				// The first lake join sets the pruning opportunity for
+				// the rest of the tree. Keep the greedy I/O benefit
+				// when comparing orders by cumulative row cost.
+				if saving.rows < greedySaving.rows || saving.files < greedySaving.files {
+					continue
+				}
+				node.cumCost -= saving.rows
 			}
 			if best[subset] == nil || node.cumCost < best[subset].cumCost {
 				best[subset] = node
@@ -1001,6 +1009,9 @@ func optimizeSmallIcebergGroup(ctx base.PlanContext, group *joinGroup) (base.Log
 	}
 	final := best[full]
 	if final == nil || detector.HasRemainingEdges(final.usedEdges) {
+		return greedy, nil
+	}
+	if greedySaving.rows > 0 && final.cumCost >= calcCumCostByChildren(greedy)-greedySaving.rows {
 		return greedy, nil
 	}
 	return final.p, nil
@@ -1022,7 +1033,11 @@ func icebergReorderLeaf(p base.LogicalPlan) base.LogicalPlan {
 	}
 }
 
-func icebergFirstJoinSaving(plan base.LogicalPlan, lake *logicalop.LogicalMemTable) float64 {
+type icebergReorderSaving struct {
+	rows, files float64
+}
+
+func icebergFirstJoinSaving(plan base.LogicalPlan, lake *logicalop.LogicalMemTable) icebergReorderSaving {
 	if join, ok := plan.(*logicalop.LogicalJoin); ok && join.JoinType == logicalop.InnerJoin {
 		left, right := join.Children()[0], join.Children()[1]
 		if icebergReorderLeaf(left) == lake {
@@ -1033,27 +1048,27 @@ func icebergFirstJoinSaving(plan base.LogicalPlan, lake *logicalop.LogicalMemTab
 		}
 	}
 	for _, child := range plan.Children() {
-		if v := icebergFirstJoinSaving(child, lake); v > 0 {
+		if v := icebergFirstJoinSaving(child, lake); v.rows > 0 {
 			return v
 		}
 	}
-	return 0
+	return icebergReorderSaving{}
 }
 
-func icebergReorderReadSaving(lake *logicalop.LogicalMemTable, probe, build base.LogicalPlan, conditions []*expression.ScalarFunction) float64 {
+func icebergReorderReadSaving(lake *logicalop.LogicalMemTable, probe, build base.LogicalPlan, conditions []*expression.ScalarFunction) icebergReorderSaving {
 	ds, ok := icebergReorderLeaf(build).(*logicalop.DataSource)
 	if !ok || !slices.ContainsFunc(ds.AllPossibleAccessPaths, func(p *util.AccessPath) bool { return p.StoreType == kv.TiKV }) {
-		return 0
+		return icebergReorderSaving{}
 	}
 	stats := build.StatsInfo()
 	if stats == nil || stats.StatsVersion == 0 || stats.RowCount <= 0 || stats.RowCount > 128 {
-		return 0
+		return icebergReorderSaving{}
 	}
 	estimate := lake.IcebergEstimate
 	if estimate == nil || estimate.ScanBytes <= 0 {
-		return 0
+		return icebergReorderSaving{}
 	}
-	var benefit float64
+	var best icebergReorderSaving
 	for _, cond := range conditions {
 		if cond.FuncName.L != ast.EQ || cond.Function.PbCode() != tipb.ScalarFuncSig_EQInt {
 			continue
@@ -1073,7 +1088,11 @@ func icebergReorderReadSaving(lake *logicalop.LogicalMemTable, probe, build base
 		}
 		ndv := min(stats.RowCount, stats.ColNDVs[buildKey.UniqueID])
 		savings := estimate.RuntimePruningSavings(lakeKey.ID, stats.RowCount, ndv, true)
-		benefit = max(benefit, savings.NetBytes(estimate.ScanBytes)*float64(estimate.Rows)/float64(estimate.ScanBytes))
+		rows := savings.NetBytes(estimate.ScanBytes) * float64(estimate.Rows) / float64(estimate.ScanBytes)
+		if rows > best.rows || rows == best.rows && rows > 0 && savings.FilesSaved > best.files {
+			best = icebergReorderSaving{rows: rows, files: savings.FilesSaved}
+		}
 	}
-	return min(benefit, float64(estimate.Rows))
+	best.rows = min(best.rows, float64(estimate.Rows))
+	return best
 }
