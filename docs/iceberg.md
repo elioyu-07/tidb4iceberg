@@ -69,10 +69,64 @@ registrations and startup connection definitions have been retired. Remove their
 three-part form. This release rejects persisted registrations; use a cluster
 without those registrations.
 
+## REST OAuth2 client credentials
+
+Use an OAuth2 profile instead of a token file when the provider supports the
+client-credentials grant. Configure the same profile on each serving TiDB
+node. The token endpoint may be on a separate trusted HTTPS origin; OAuth2
+credentials are sent only to that endpoint. Redirects are not allowed. The
+provider must return an expiring Bearer token.
+
+```toml
+[iceberg.auth-profiles.polaris]
+uri = "https://catalog.example.com/api/catalog"
+oauth2-token-url = "https://catalog.example.com/api/catalog/v1/oauth/tokens"
+oauth2-client-id = "tilake-reader"
+oauth2-client-secret-file = "/run/secrets/tilake-client-secret"
+oauth2-scope = "PRINCIPAL_ROLE:catalog_reader"
+```
+
+Use `AUTH_PROFILE = 'polaris'` and the profile's `URI` in `CREATE CATALOG`.
+The node shares a cached token across concurrent reads, renews before expiry,
+and retries one metadata request after HTTP 401 with a newly acquired token.
+Replace the client-secret file atomically to rotate it. The file contents are
+not persisted in SQL or returned by `SHOW CREATE CATALOG`.
+
+## Use a dedicated S3 read role
+
+For both REST and HMS, add a local deployment profile and use
+`STORAGE_PROFILE = 'sales_objects'` in `CREATE CATALOG` or `ALTER CATALOG`.
+The profile is bound to the SQL Catalog name and exact S3 `DATA_ROOT` (a trailing
+slash is optional). Do not put AWS keys or IAM trust secrets in SQL. An optional
+`external-id-file` supplies the IAM role's ExternalId.
+
+```toml
+[iceberg.storage-profiles.sales_objects]
+catalog = "sales_lake"
+data-root = "s3://example-warehouse/sales/"
+region = "us-east-1"
+role-arn = "arn:aws:iam::123456789012:role/TiLakeReadSales"
+# external-id-file = "/run/secrets/tilake-sales-external-id"
+```
+
+TiDB's process identity must be permitted to call `sts:AssumeRole` for this
+role. Give the assumed role only the S3 object reads and KMS decrypt needed
+for this prefix. For isolation, **do not** give the process identity direct
+reads on protected prefixes. TiLake signs metadata, manifest, file and range
+reads with the resulting temporary credentials and refreshes them; a failed
+assume-role does not fall back to process S3 credentials. Catalogs with no
+storage profile keep the previous process-identity behavior. Changing the
+SQL storage-profile name starts a new source identity and requires granting
+access again; rotate credentials within the same profile instead.
+
 ## Connect to Hive Metastore
 
-Use the Thrift endpoint of a Hive Metastore that serves the unframed binary
-protocol without SASL. The URI defaults to port 9083.
+For an unframed binary Thrift endpoint without SASL, omit `AUTH_PROFILE`.
+The default port is 9083. An ordered list of up to eight comma-separated
+`thrift://` endpoints can point at replicas of the **same** metastore.
+TiLake tries another endpoint on connection/transport failure; it does not
+retry a definitive table-not-found or authorization response. Use equivalent
+metadata and permissions on every endpoint; do not mix independent metastores.
 
 ```sql
 CREATE CATALOG hive_lake USING ICEBERG OPTIONS (
@@ -88,7 +142,39 @@ TiDB reads tables registered in the metastore with `table_type=ICEBERG`. The
 metastore's `metadata_location` and all files used by the scan must be inside
 `DATA_ROOT`. TiDB uses its process credentials to read S3. Use the same
 table-level SELECT grants, snapshot selectors, and read-only SQL rules as for
-a REST Catalog. `WAREHOUSE` and `AUTH_PROFILE` configure REST connections.
+a REST Catalog. `WAREHOUSE` is REST-only; `STORAGE_PROFILE` works with either
+type of Catalog.
+
+### Kerberos-authenticated Metastore
+
+Bind an `AUTH_PROFILE` to the exact ordered list of endpoints in SQL. The
+profile uses a TiDB principal, a local keytab, and a local `krb5.conf`.
+For an endpoint with DNS name `hms-a.example.com`, the service principal
+must be `hive/hms-a.example.com@EXAMPLE.COM` in the client's realm. Use the
+same service name for each replica (default `hive`). No fallback to
+unauthenticated Thrift occurs on negotiation failure.
+
+```toml
+[iceberg.auth-profiles.hms_reader]
+uri = "thrift://hms-a.example.com:9083,thrift://hms-b.example.com:9083"
+kerberos-principal = "tilake-reader@EXAMPLE.COM"
+kerberos-keytab = "/run/secrets/tilake-reader.keytab"
+kerberos-config = "/etc/krb5.conf"
+kerberos-service = "hive"
+```
+
+```sql
+CREATE CATALOG hive_lake USING ICEBERG OPTIONS (
+  URI = 'thrift://hms-a.example.com:9083,thrift://hms-b.example.com:9083',
+  DATA_ROOT = 's3://example-warehouse/sales/',
+  AUTH_PROFILE = 'hms_reader'
+);
+```
+
+TiLake currently supports GSSAPI mutual authentication with AES and SASL
+QOP `auth`, not `auth-int` or `auth-conf`. QOP `auth` does not encrypt HMS RPC
+payloads; deploy it on a protected network. Keytab and Kerberos configuration
+changes are detected when opening a new connection.
 
 ## Historical reads
 

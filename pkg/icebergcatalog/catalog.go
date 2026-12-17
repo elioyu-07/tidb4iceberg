@@ -24,7 +24,6 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,7 +54,7 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 		}
 		cfg := config.IcebergCatalog{
 			CatalogName: info.Name.O, URI: info.URI, Warehouse: info.Warehouse,
-			DataRoot: info.DataRoot, AuthProfile: info.AuthProfile,
+			DataRoot: info.DataRoot, AuthProfile: info.AuthProfile, StorageProfile: info.StorageProfile,
 		}
 		if namespace != "" {
 			if cfg.IsHiveMetastore() {
@@ -77,10 +76,24 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 func ValidateManagedCatalog(ctx context.Context, info *metamodel.IcebergCatalogInfo) error {
 	cfg := config.IcebergCatalog{
 		CatalogName: info.Name.O, URI: info.URI, Warehouse: info.Warehouse,
-		DataRoot: info.DataRoot, AuthProfile: info.AuthProfile,
+		DataRoot: info.DataRoot, AuthProfile: info.AuthProfile, StorageProfile: info.StorageProfile,
 	}
 	if err := cfg.ValidateManagedCatalog(); err != nil {
 		return err
+	}
+	if cfg.StorageProfile != "" {
+		storageCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		rooted, closer, err := openDataRoot(storageCtx, cfg)
+		if err != nil {
+			return err
+		}
+		defer closer.Close()
+		// Verify that the role can be acquired before publishing. A bucket
+		// listing is not required: a read-only policy may forbid it.
+		if _, err := rooted.credentials.Retrieve(storageCtx); err != nil {
+			return errors.New("Iceberg S3 storage role could not be assumed")
+		}
 	}
 	operationCtx, connection, closeCatalog, err := Open(ctx, cfg)
 	if err != nil {
@@ -107,49 +120,44 @@ type Catalog struct {
 
 // Open connects to the configured Catalog and bounds the metadata operation.
 func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Catalog, func(), error) {
+	var profile config.IcebergCatalogAuthProfile
+	if cfg.AuthProfile != "" {
+		var err error
+		profile, err = config.GetGlobalConfig().Iceberg.ManagedCatalogAuth(cfg.AuthProfile, cfg.URI)
+		if err != nil {
+			return ctx, nil, nil, err
+		}
+	}
 	if cfg.IsHiveMetastore() {
-		return openHiveCatalog(ctx, cfg)
+		return openHiveCatalog(ctx, cfg, profile)
+	}
+	if profile.OAuth2TokenURL != "" {
+		return openRESTCatalog(ctx, cfg, catalogTransport{oauth: oauthSource(profile)})
 	}
 	var token string
-	if cfg.AuthProfile != "" {
-		file, err := config.GetGlobalConfig().Iceberg.ManagedCatalogTokenFile(cfg.AuthProfile, cfg.URI)
-		if err != nil {
-			return ctx, nil, nil, err
-		}
-		token, err = readCatalogTokenFile(file)
-		if err != nil {
-			return ctx, nil, nil, err
+	if profile.TokenFile != "" {
+		var err error
+		token, err = readIcebergSecret(profile.TokenFile)
+		switch {
+		case errors.Is(err, errEmptyIcebergSecret):
+			return ctx, nil, nil, errors.New("Iceberg Catalog token file is empty")
+		case err != nil || !validCatalogBearer(token):
+			return ctx, nil, nil, errors.New("Iceberg Catalog token file could not be read or is invalid")
 		}
 	}
-	return openCatalog(ctx, cfg, token)
+	return openRESTCatalog(ctx, cfg, catalogTransport{token: token})
 }
 
-func readCatalogTokenFile(file string) (string, error) {
-	// Read the file for each Catalog connection so atomic replacement rotates the token.
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return "", errors.New("Iceberg Catalog token file could not be read")
-	}
-	token := strings.TrimSpace(string(data))
-	if token == "" {
-		return "", errors.New("Iceberg Catalog token file is empty")
-	}
-	return token, nil
-}
-
-func openCatalog(ctx context.Context, cfg config.IcebergCatalog, token string) (context.Context, *Catalog, func(), error) {
+func openRESTCatalog(ctx context.Context, cfg config.IcebergCatalog, transport catalogTransport) (context.Context, *Catalog, func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	origin, err := url.Parse(cfg.URI)
 	if err != nil {
 		cancel()
 		return ctx, nil, nil, errors.New("invalid Iceberg REST Catalog URI")
 	}
-	transport := catalogTransport{
-		origin:   origin,
-		basePath: strings.TrimSuffix(origin.EscapedPath(), "/") + "/v1/",
-		token:    token,
-	}
-	if origin.Scheme != "https" && transport.token != "" {
+	transport.origin = origin
+	transport.basePath = strings.TrimSuffix(origin.EscapedPath(), "/") + "/v1/"
+	if origin.Scheme != "https" && (transport.token != "" || transport.oauth != nil) {
 		cancel()
 		return ctx, nil, nil, errors.New("Iceberg REST Catalog bearer authentication requires HTTPS")
 	}
@@ -169,6 +177,7 @@ type catalogTransport struct {
 	origin   *url.URL
 	basePath string
 	token    string
+	oauth    *catalogOAuthSource
 }
 
 func (t catalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -185,10 +194,29 @@ func (t catalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// storage credentials. The SDK requests vending by default, which can
 	// make an otherwise-authorized metadata read fail on the Catalog.
 	req.Header.Del("X-Iceberg-Access-Delegation")
-	if t.token != "" {
-		req.Header.Set("Authorization", "Bearer "+t.token)
+	token := t.token
+	var err error
+	if t.oauth != nil {
+		token, err = t.oauth.accessToken(req.Context())
+		if err != nil {
+			return nil, err
+		}
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized && t.oauth != nil {
+		resp.Body.Close()
+		t.oauth.invalidate(token)
+		token, err = t.oauth.accessToken(req.Context())
+		if err != nil {
+			return nil, err
+		}
+		retry := req.Clone(req.Context())
+		retry.Header.Set("Authorization", "Bearer "+token)
+		resp, err = http.DefaultTransport.RoundTrip(retry)
+	}
 	if err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		resp.Body.Close()
 		return nil, errors.New("Iceberg REST Catalog redirects are disabled")

@@ -16,8 +16,11 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -27,58 +30,183 @@ import (
 type IcebergCatalog struct {
 	ReadConcurrency int                                  `toml:"read-concurrency" json:"read-concurrency"`
 	FooterCache     bool                                 `toml:"footer-cache" json:"footer-cache"`
+	StorageProfiles map[string]IcebergStorageProfile     `toml:"storage-profiles" json:"storage-profiles"`
 	AuthProfiles    map[string]IcebergCatalogAuthProfile `toml:"auth-profiles" json:"auth-profiles"`
 
-	URI         string   `toml:"-" json:"-"`
-	Warehouse   string   `toml:"-" json:"-"`
-	DataRoot    string   `toml:"-" json:"-"`
-	Namespace   []string `toml:"-" json:"-"`
-	CatalogName string   `toml:"-" json:"-"`
-	AuthProfile string   `toml:"-" json:"-"`
-	PrivilegeDB string   `toml:"-" json:"-"`
+	URI            string   `toml:"-" json:"-"`
+	Warehouse      string   `toml:"-" json:"-"`
+	DataRoot       string   `toml:"-" json:"-"`
+	Namespace      []string `toml:"-" json:"-"`
+	CatalogName    string   `toml:"-" json:"-"`
+	AuthProfile    string   `toml:"-" json:"-"`
+	StorageProfile string   `toml:"-" json:"-"`
+	PrivilegeDB    string   `toml:"-" json:"-"`
 }
 
-// IcebergCatalogAuthProfile binds a deployment-managed credential to one REST URL.
+// IcebergCatalogAuthProfile binds a deployment-managed identity to an exact
+// REST URL or an ordered set of Hive Metastore endpoints.
 type IcebergCatalogAuthProfile struct {
-	URI       string `toml:"uri" json:"uri"`
-	TokenFile string `toml:"token-file" json:"token-file"`
+	URI                    string `toml:"uri" json:"uri"`
+	TokenFile              string `toml:"token-file" json:"token-file"`
+	OAuth2TokenURL         string `toml:"oauth2-token-url" json:"oauth2-token-url"`
+	OAuth2ClientID         string `toml:"oauth2-client-id" json:"oauth2-client-id"`
+	OAuth2ClientSecretFile string `toml:"oauth2-client-secret-file" json:"oauth2-client-secret-file"`
+	OAuth2Scope            string `toml:"oauth2-scope" json:"oauth2-scope"`
+	KerberosPrincipal      string `toml:"kerberos-principal" json:"kerberos-principal"`
+	KerberosKeytab         string `toml:"kerberos-keytab" json:"kerberos-keytab"`
+	KerberosConfig         string `toml:"kerberos-config" json:"kerberos-config"`
+	KerberosService        string `toml:"kerberos-service" json:"kerberos-service"`
 }
 
-// ManagedCatalogTokenFile resolves a SQL catalog's authorized credential reference.
-func (c IcebergCatalog) ManagedCatalogTokenFile(name, uri string) (string, error) {
+// IcebergStorageProfile lets one SQL Catalog use a narrowly scoped S3 role.
+// TiDB's process identity assumes the role; SQL only persists the profile name.
+type IcebergStorageProfile struct {
+	Catalog        string `toml:"catalog" json:"catalog"`
+	DataRoot       string `toml:"data-root" json:"data-root"`
+	Region         string `toml:"region" json:"region"`
+	RoleARN        string `toml:"role-arn" json:"role-arn"`
+	ExternalIDFile string `toml:"external-id-file" json:"external-id-file"`
+}
+
+// ManagedCatalogAuth resolves a local profile only for its configured endpoint(s).
+func (c IcebergCatalog) ManagedCatalogAuth(name, uri string) (IcebergCatalogAuthProfile, error) {
 	profile, ok := c.AuthProfiles[name]
 	if !ok {
-		return "", fmt.Errorf("unknown Iceberg Catalog auth profile %q", name)
+		return profile, fmt.Errorf("unknown Iceberg Catalog auth profile %q", name)
 	}
-	configured, configErr := parseIcebergCatalogURI(profile.URI)
-	requested, requestErr := parseIcebergCatalogURI(uri)
-	if configErr != nil || requestErr != nil || configured.Scheme != "https" || requested.Scheme != "https" ||
-		!strings.EqualFold(configured.Host, requested.Host) ||
-		strings.TrimSuffix(configured.EscapedPath(), "/") != strings.TrimSuffix(requested.EscapedPath(), "/") {
-		return "", fmt.Errorf("Iceberg Catalog URI does not match its auth profile")
+	if err := profile.valid(); err != nil {
+		return IcebergCatalogAuthProfile{}, err
 	}
-	return profile.TokenFile, nil
+	if (IcebergCatalog{URI: uri}).IsHiveMetastore() && profile.KerberosPrincipal != "" {
+		configured, configErr := IcebergHMSEndpoints(profile.URI)
+		requested, requestErr := IcebergHMSEndpoints(uri)
+		if configErr == nil && requestErr == nil && slices.Equal(configured, requested) {
+			return profile, nil
+		}
+	} else if sameIcebergHTTPSURL(profile.URI, uri) {
+		return profile, nil
+	}
+	return IcebergCatalogAuthProfile{}, fmt.Errorf("Iceberg Catalog URI does not match its auth profile")
+}
+
+// ManagedCatalogTokenFile resolves a SQL catalog's authorized token file.
+func (c IcebergCatalog) ManagedCatalogTokenFile(name, uri string) (string, error) {
+	profile, err := c.ManagedCatalogAuth(name, uri)
+	if err == nil && profile.TokenFile == "" {
+		err = fmt.Errorf("Iceberg Catalog auth profile does not use a token file")
+	}
+	return profile.TokenFile, err
+}
+
+// ManagedCatalogStorage binds a profile to both the Catalog name and its
+// canonical S3 data root, preventing SQL from reusing the role elsewhere.
+func (c IcebergCatalog) ManagedCatalogStorage(cfg IcebergCatalog) (IcebergStorageProfile, error) {
+	profile, exists := c.StorageProfiles[cfg.StorageProfile]
+	if !exists {
+		return profile, fmt.Errorf("unknown Iceberg storage profile %q", cfg.StorageProfile)
+	}
+	if err := profile.valid(); err != nil {
+		return IcebergStorageProfile{}, err
+	}
+	configured, _ := (IcebergCatalog{DataRoot: profile.DataRoot}).DataRootURL()
+	requested, err := cfg.DataRootURL()
+	if err != nil || !strings.EqualFold(cfg.CatalogName, profile.Catalog) ||
+		configured.Scheme != requested.Scheme || configured.Host != requested.Host ||
+		configured.EscapedPath() != requested.EscapedPath() {
+		return IcebergStorageProfile{}, fmt.Errorf("Iceberg Catalog name or S3 data-root does not match its storage profile")
+	}
+	return profile, nil
+}
+
+func sameIcebergHTTPSURL(a, b string) bool {
+	u, uErr := parseIcebergCatalogURI(a)
+	v, vErr := parseIcebergCatalogURI(b)
+	return uErr == nil && vErr == nil && u.Scheme == "https" && v.Scheme == "https" &&
+		strings.EqualFold(u.Host, v.Host) && strings.TrimSuffix(u.EscapedPath(), "/") == strings.TrimSuffix(v.EscapedPath(), "/")
+}
+
+func (p IcebergCatalogAuthProfile) valid() error {
+	oauth := p.OAuth2TokenURL != "" || p.OAuth2ClientID != "" || p.OAuth2ClientSecretFile != "" || p.OAuth2Scope != ""
+	kerberos := p.KerberosPrincipal != "" || p.KerberosKeytab != "" || p.KerberosConfig != "" || p.KerberosService != ""
+	if kerberos && !oauth && p.TokenFile == "" {
+		client, realm, ok := strings.Cut(p.KerberosPrincipal, "@")
+		if _, err := IcebergHMSEndpoints(p.URI); err != nil || !ok || client == "" || realm == "" ||
+			strings.ContainsAny(realm, "@/ \t\r\n") || !path.IsAbs(p.KerberosKeytab) || !path.IsAbs(p.KerberosConfig) ||
+			strings.ContainsAny(p.KerberosService, "@/ \t\r\n") {
+			return fmt.Errorf("Kerberos requires Hive Metastore URI(s), a principal with realm, and absolute keytab/config paths")
+		}
+		return nil
+	}
+	if kerberos || !sameIcebergHTTPSURL(p.URI, p.URI) || oauth == (p.TokenFile != "") {
+		return fmt.Errorf("REST requires HTTPS and exactly one token file or OAuth2 client-credentials configuration")
+	}
+	if oauth && (!sameIcebergHTTPSURL(p.OAuth2TokenURL, p.OAuth2TokenURL) ||
+		p.OAuth2ClientID == "" || !path.IsAbs(p.OAuth2ClientSecretFile)) {
+		return fmt.Errorf("OAuth2 requires an HTTPS token URL, client ID, and absolute client-secret-file path")
+	}
+	return nil
+}
+
+func (p IcebergStorageProfile) valid() error {
+	root, err := (IcebergCatalog{DataRoot: p.DataRoot}).DataRootURL()
+	parts := strings.SplitN(p.RoleARN, ":", 6)
+	if err != nil || root.Scheme != "s3" || !ValidIcebergIdentifier(p.Catalog) || p.Region == "" ||
+		len(parts) != 6 || parts[0] != "arn" || !strings.HasPrefix(parts[1], "aws") ||
+		parts[2] != "iam" || parts[3] != "" || len(parts[4]) != 12 ||
+		strings.Trim(parts[4], "0123456789") != "" || !strings.HasPrefix(parts[5], "role/") ||
+		len(parts[5]) <= len("role/") || strings.ContainsAny(parts[5], " \t\r\n") ||
+		(p.ExternalIDFile != "" && !path.IsAbs(p.ExternalIDFile)) {
+		return fmt.Errorf("storage profile requires a Catalog name, S3 data-root, AWS region and IAM role ARN")
+	}
+	return nil
+}
+
+// IcebergHMSEndpoints normalizes an ordered list of trusted Thrift addresses.
+func IcebergHMSEndpoints(uri string) ([]string, error) {
+	raw := strings.Split(uri, ",")
+	if len(raw) > 8 {
+		return nil, fmt.Errorf("Iceberg Hive Metastore accepts at most eight endpoints")
+	}
+	endpoints := make([]string, 0, len(raw))
+	for _, v := range raw {
+		u, err := parseIcebergCatalogURI(strings.TrimSpace(v))
+		if err != nil || u.Scheme != "thrift" || (u.Path != "" && u.Path != "/") {
+			return nil, fmt.Errorf("Iceberg Hive Metastore URI must contain only the host and optional port")
+		}
+		port := u.Port()
+		if port == "" {
+			port = "9083"
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("invalid Iceberg Hive Metastore port")
+		}
+		address := net.JoinHostPort(strings.ToLower(u.Hostname()), strconv.Itoa(n))
+		if slices.Contains(endpoints, address) {
+			return nil, fmt.Errorf("duplicate Iceberg Hive Metastore endpoint")
+		}
+		endpoints = append(endpoints, address)
+	}
+	return endpoints, nil
 }
 
 // IsHiveMetastore reports whether the connection uses the Thrift metastore API.
 func (c IcebergCatalog) IsHiveMetastore() bool {
-	scheme, _, _ := strings.Cut(c.URI, ":")
+	scheme, _, _ := strings.Cut(strings.TrimSpace(c.URI), ":")
 	return strings.EqualFold(scheme, "thrift")
 }
 
 // ValidateManagedCatalog checks the options accepted by SQL Catalog DDL.
 func (c IcebergCatalog) ValidateManagedCatalog() error {
-	u, err := parseIcebergCatalogURI(c.URI)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "thrift") {
+	if c.IsHiveMetastore() {
+		if _, err := IcebergHMSEndpoints(c.URI); err != nil {
+			return err
+		}
+		if c.Warehouse != "" {
+			return fmt.Errorf("WAREHOUSE is available only for HTTPS REST Catalogs")
+		}
+	} else if u, err := parseIcebergCatalogURI(c.URI); err != nil || u.Scheme != "https" || strings.Contains(c.URI, ",") {
 		return fmt.Errorf("SQL Iceberg Catalogs require a valid HTTPS REST URI or thrift:// Hive Metastore URI")
-	}
-	if u.Scheme == "thrift" {
-		if u.Path != "" && u.Path != "/" {
-			return fmt.Errorf("Iceberg Hive Metastore URI must contain only the host and optional port")
-		}
-		if c.AuthProfile != "" || c.Warehouse != "" {
-			return fmt.Errorf("AUTH_PROFILE and WAREHOUSE are available only for HTTPS REST Catalogs")
-		}
 	}
 	root, err := c.DataRootURL()
 	if err != nil || root.Scheme != "s3" {
@@ -101,9 +229,19 @@ func (c IcebergCatalog) Valid() error {
 		return fmt.Errorf("iceberg read-concurrency must be between 1 and 8, or 0 for the default")
 	}
 	for name, profile := range c.AuthProfiles {
-		u, err := parseIcebergCatalogURI(profile.URI)
-		if !ValidIcebergIdentifier(name) || err != nil || u.Scheme != "https" || profile.TokenFile == "" {
-			return fmt.Errorf("Iceberg Catalog auth profile %q requires an HTTPS REST URI and token file", name)
+		if !ValidIcebergIdentifier(name) {
+			return fmt.Errorf("invalid Iceberg auth profile name")
+		}
+		if err := profile.valid(); err != nil {
+			return fmt.Errorf("Iceberg Catalog auth profile %q: %w", name, err)
+		}
+	}
+	for name, profile := range c.StorageProfiles {
+		if !ValidIcebergIdentifier(name) {
+			return fmt.Errorf("invalid Iceberg storage profile name")
+		}
+		if err := profile.valid(); err != nil {
+			return fmt.Errorf("Iceberg storage profile %q: %w", name, err)
 		}
 	}
 	return nil

@@ -46,6 +46,11 @@ func setIcebergCatalogOptions(catalog *model.IcebergCatalogInfo, options []ast.I
 				return fmt.Errorf("invalid Iceberg Catalog auth profile name")
 			}
 			catalog.AuthProfile = option.Value
+		case "storage_profile":
+			if option.Value != "" && !config.ValidIcebergIdentifier(option.Value) {
+				return fmt.Errorf("invalid Iceberg storage profile name")
+			}
+			catalog.StorageProfile = option.Value
 		default:
 			return fmt.Errorf("unknown Iceberg Catalog option %q", option.Name)
 		}
@@ -164,7 +169,7 @@ func onIcebergCatalog(jobCtx *jobContext, job *model.Job) (int64, error) {
 	} else {
 		info.Version = version
 		info.SourceID = version
-		if current != nil && current.SourceID > 0 && current.URI == info.URI && current.Warehouse == info.Warehouse && current.DataRoot == info.DataRoot {
+		if current != nil && current.SourceID > 0 && current.URI == info.URI && current.Warehouse == info.Warehouse && current.DataRoot == info.DataRoot && current.StorageProfile == info.StorageProfile {
 			info.SourceID = current.SourceID
 		}
 		err = jobCtx.metaMut.PutIcebergCatalog(&info)

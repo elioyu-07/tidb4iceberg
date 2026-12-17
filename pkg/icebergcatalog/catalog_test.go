@@ -76,7 +76,7 @@ func TestCatalogReadOnlyOrigin(t *testing.T) {
 	}
 	require.Zero(t, calls.Load())
 
-	_, _, _, err = openCatalog(context.Background(), cfg, "fixture-token")
+	_, _, _, err = openRESTCatalog(context.Background(), cfg, catalogTransport{token: "fixture-token"})
 	require.ErrorContains(t, err, "bearer authentication requires HTTPS")
 }
 

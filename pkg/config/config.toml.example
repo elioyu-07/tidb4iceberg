@@ -487,3 +487,27 @@ tidb_enable_ddl = true
 # [iceberg.auth-profiles.reporting]
 # uri = "https://catalog.example.com"
 # token-file = "/run/secrets/reporting-catalog-token"
+#
+# OAuth2 client credentials (instead of token-file):
+# [iceberg.auth-profiles.polaris]
+# uri = "https://catalog.example.com/api/catalog"
+# oauth2-token-url = "https://catalog.example.com/api/catalog/v1/oauth/tokens"
+# oauth2-client-id = "tilake-reader"
+# oauth2-client-secret-file = "/run/secrets/tilake-client-secret"
+# oauth2-scope = "PRINCIPAL_ROLE:catalog_reader"
+#
+# Kerberos HMS profile bound to the same ordered list used in CREATE CATALOG:
+# [iceberg.auth-profiles.hms_reader]
+# uri = "thrift://hms-a.example.com:9083,thrift://hms-b.example.com:9083"
+# kerberos-principal = "tilake-reader@EXAMPLE.COM"
+# kerberos-keytab = "/run/secrets/tilake-reader.keytab"
+# kerberos-config = "/etc/krb5.conf"
+# kerberos-service = "hive"
+#
+# Use a dedicated S3 identity with STORAGE_PROFILE = 'reporting_objects':
+# [iceberg.storage-profiles.reporting_objects]
+# catalog = "reporting"
+# data-root = "s3://example-warehouse/reports/"
+# region = "us-east-1"
+# role-arn = "arn:aws:iam::123456789012:role/TiLakeReadReporting"
+# external-id-file = "/run/secrets/tilake-reporting-external-id"

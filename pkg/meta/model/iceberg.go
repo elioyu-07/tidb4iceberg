@@ -19,13 +19,14 @@ import pmodel "github.com/pingcap/tidb/pkg/parser/model"
 // IcebergCatalogInfo is a SQL-managed Iceberg connection. Credentials are provided
 // by the local authentication profile and are never stored here.
 type IcebergCatalogInfo struct {
-	Name        pmodel.CIStr `json:"name"`
-	URI         string       `json:"uri"`
-	Warehouse   string       `json:"warehouse,omitempty"`
-	DataRoot    string       `json:"data_root"`
-	AuthProfile string       `json:"auth_profile,omitempty"`
-	Version     int64        `json:"version"`
-	SourceID    int64        `json:"source_id,omitempty"`
+	Name           pmodel.CIStr `json:"name"`
+	URI            string       `json:"uri"`
+	Warehouse      string       `json:"warehouse,omitempty"`
+	DataRoot       string       `json:"data_root"`
+	AuthProfile    string       `json:"auth_profile,omitempty"`
+	StorageProfile string       `json:"storage_profile,omitempty"`
+	Version        int64        `json:"version"`
+	SourceID       int64        `json:"source_id,omitempty"`
 }
 
 // IcebergCatalogArgs publishes a complete catalog revision atomically.

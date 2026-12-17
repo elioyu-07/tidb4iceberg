@@ -19,7 +19,6 @@ import (
 	"errors"
 	"iter"
 	"net"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -33,43 +32,129 @@ import (
 )
 
 type hiveCatalog struct {
-	cfg    config.IcebergCatalog
-	client *hive_metastore.ThriftHiveMetastoreClient
+	cfg       config.IcebergCatalog
+	profile   config.IcebergCatalogAuthProfile
+	endpoints []string
+	active    int
+	conn      net.Conn
+	client    *hive_metastore.ThriftHiveMetastoreClient
+	stop      func() bool
 }
 
-func openHiveCatalog(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Catalog, func(), error) {
+func openHiveCatalog(ctx context.Context, cfg config.IcebergCatalog, profile config.IcebergCatalogAuthProfile) (context.Context, *Catalog, func(), error) {
 	if err := cfg.ValidateManagedCatalog(); err != nil {
 		return ctx, nil, nil, err
 	}
-	endpoint, err := url.Parse(cfg.URI)
+	endpoints, err := config.IcebergHMSEndpoints(cfg.URI)
 	if err != nil {
 		return ctx, nil, nil, err
 	}
-	port := endpoint.Port()
-	if port == "" {
-		port = "9083"
-	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	dialer := net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(endpoint.Hostname(), port))
-	if err != nil {
-		safeErr := catalogError(ctx, cfg, "connect")
-		cancel()
-		return ctx, nil, nil, safeErr
-	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	socket := thrift.NewTSocketFromConnConf(conn, nil)
-	protocol := thrift.NewTBinaryProtocolConf(socket, nil)
-	client := hive_metastore.NewThriftHiveMetastoreClient(thrift.NewTStandardClient(protocol, protocol))
-	return ctx, &Catalog{cfg: cfg, reader: &hiveCatalog{cfg: cfg, client: client}}, func() {
-		stop()
-		_ = conn.Close()
+	client := &hiveCatalog{cfg: cfg, profile: profile, endpoints: endpoints}
+	return ctx, &Catalog{cfg: cfg, reader: client}, func() {
+		client.close()
 		cancel()
 	}, nil
 }
 
+func (c *hiveCatalog) close() {
+	if c.conn != nil {
+		c.stop()
+		_ = c.conn.Close()
+		c.conn = nil
+		c.client = nil
+	}
+}
+
+func (c *hiveCatalog) connect(ctx, attempt context.Context, endpoint string) error {
+	conn, err := (&net.Dialer{}).DialContext(attempt, "tcp", endpoint)
+	if err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	keep := false
+	defer func() {
+		if !keep {
+			stop()
+			_ = conn.Close()
+		}
+	}()
+	deadline, _ := attempt.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	// StreamTransport preserves the per-attempt conn deadlines. TSocket
+	// rewrites them on every Read/Write (including clearing a zero timeout).
+	var transport thrift.TTransport = thrift.NewStreamTransportRW(conn)
+	if c.profile.KerberosPrincipal != "" {
+		if err := negotiateHiveKerberos(attempt, conn, endpoint, c.profile); err != nil {
+			return err
+		}
+		// SASL QOP auth authenticates, but does not wrap application payloads.
+		transport = thrift.NewTFramedTransportConf(transport, nil)
+	}
+	protocol := thrift.NewTBinaryProtocolConf(transport, nil)
+	c.conn, c.stop = conn, stop
+	c.client = hive_metastore.NewThriftHiveMetastoreClient(thrift.NewTStandardClient(protocol, protocol))
+	keep = true
+	return nil
+}
+
+// rpc retries read-only operations only for an unavailable transport. An HMS
+// response such as NoSuchObject or access denied is authoritative, not a signal
+// to consult a potentially stale replica.
+func (c *hiveCatalog) rpc(ctx context.Context, call func(context.Context, *hive_metastore.ThriftHiveMetastoreClient) error) error {
+	var lastErr error
+	for range c.endpoints {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+		if c.client == nil {
+			if err := c.connect(ctx, attempt, c.endpoints[c.active]); err != nil {
+				cancel()
+				lastErr = err
+				c.active = (c.active + 1) % len(c.endpoints)
+				continue
+			}
+		}
+		deadline, _ := attempt.Deadline()
+		conn := c.conn
+		stopped := make(chan struct{})
+		stop := context.AfterFunc(attempt, func() {
+			defer close(stopped)
+			_ = conn.SetDeadline(time.Now())
+		})
+		lastErr = c.conn.SetDeadline(deadline)
+		if lastErr == nil {
+			lastErr = call(attempt, c.client)
+		}
+		if !stop() {
+			// Do not let a callback from this attempt set the next RPC's deadline.
+			<-stopped
+		}
+		cancel()
+		if lastErr == nil {
+			return nil
+		}
+		var transportErr thrift.TTransportException
+		var networkErr net.Error
+		if !errors.As(lastErr, &transportErr) && !errors.As(lastErr, &networkErr) &&
+			!errors.Is(lastErr, context.DeadlineExceeded) {
+			return lastErr
+		}
+		c.close()
+		c.active = (c.active + 1) % len(c.endpoints)
+	}
+	return lastErr
+}
+
 func (c *hiveCatalog) ListNamespaces(ctx context.Context, _ table.Identifier) ([]table.Identifier, error) {
-	databases, err := c.client.GetAllDatabases(ctx)
+	var databases []string
+	err := c.rpc(ctx, func(ctx context.Context, client *hive_metastore.ThriftHiveMetastoreClient) (err error) {
+		databases, err = client.GetAllDatabases(ctx)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -87,14 +172,22 @@ func (c *hiveCatalog) ListTables(ctx context.Context, namespace table.Identifier
 			return
 		}
 		database := namespace[0]
-		names, err := c.client.GetAllTables(ctx, database)
+		var names []string
+		err := c.rpc(ctx, func(ctx context.Context, client *hive_metastore.ThriftHiveMetastoreClient) (err error) {
+			names, err = client.GetAllTables(ctx, database)
+			return err
+		})
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 		for batch := range slices.Chunk(names, 100) {
-			result, err := c.client.GetTableObjectsByNameReq(ctx, &hive_metastore.GetTablesRequest{
-				DbName: database, TblNames: batch,
+			var result *hive_metastore.GetTablesResult_
+			err := c.rpc(ctx, func(ctx context.Context, client *hive_metastore.ThriftHiveMetastoreClient) (err error) {
+				result, err = client.GetTableObjectsByNameReq(ctx, &hive_metastore.GetTablesRequest{
+					DbName: database, TblNames: batch,
+				})
+				return err
 			})
 			if err != nil {
 				yield(nil, err)
@@ -116,8 +209,12 @@ func (c *hiveCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*t
 	if len(ident) != 2 {
 		return nil, catalog.ErrNoSuchTable
 	}
-	result, err := c.client.GetTableReq(ctx, &hive_metastore.GetTableRequest{
-		DbName: ident[0], TblName: ident[1],
+	var result *hive_metastore.GetTableResult_
+	err := c.rpc(ctx, func(ctx context.Context, client *hive_metastore.ThriftHiveMetastoreClient) (err error) {
+		result, err = client.GetTableReq(ctx, &hive_metastore.GetTableRequest{
+			DbName: ident[0], TblName: ident[1],
+		})
+		return err
 	})
 	var missing *hive_metastore.NoSuchObjectException
 	if errors.As(err, &missing) {

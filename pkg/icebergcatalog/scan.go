@@ -44,7 +44,6 @@ import (
 	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	"github.com/apache/iceberg-go/table"
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/pingcap/tidb/pkg/config"
 	"gocloud.dev/blob/s3blob"
@@ -483,6 +482,7 @@ func scanError(ctx context.Context, operation string, cause error) error {
 var errIcebergPath = errors.New("Iceberg file is outside the configured data-root")
 
 type rootedIcebergIO struct {
+	credentials       aws.CredentialsProvider
 	root              *url.URL
 	s3Context         context.Context
 	open              func(string) (icebergio.File, error)
@@ -506,6 +506,9 @@ func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIceber
 		return nil, nil, err
 	}
 	if root.Scheme == "file" {
+		if cfg.StorageProfile != "" {
+			return nil, nil, errIcebergPath
+		}
 		dir, err := os.OpenRoot(root.Path)
 		if err != nil {
 			return nil, nil, scanError(ctx, "open data-root for", err)
@@ -515,7 +518,7 @@ func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIceber
 		}}
 		return fsys, dir, nil
 	}
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
+	awsCfg, identityScope, err := icebergS3Config(ctx, cfg)
 	if err != nil {
 		return nil, nil, scanError(ctx, "configure S3 for", err)
 	}
@@ -527,7 +530,7 @@ func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIceber
 	extractLocation := blobfs.DefaultObjectLocationExtractor(root.Host, "s3")
 	extractKey := blobfs.KeyExtractorFromObjectLocation(extractLocation)
 	blob := blobfs.New(ctx, bucket, extractLocation)
-	fsys := &rootedIcebergIO{root: root, open: blob.Open, s3Context: ctx}
+	fsys := &rootedIcebergIO{root: root, open: blob.Open, s3Context: ctx, credentials: awsCfg.Credentials}
 	getRange := func(ctx context.Context, key string, offset, length int64, validator, version string) (*s3.GetObjectOutput, error) {
 		return openS3ObjectRange(ctx, bucket, key, offset, length, validator, version)
 	}
@@ -539,7 +542,7 @@ func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIceber
 		return readPinnedS3Range(ctx, getRange, key, object, p, offset)
 	}
 	if config.GetGlobalConfig().Iceberg.FooterCache {
-		fsys.endpointScope = identityDigest([]string{awsCfg.Region, aws.ToString(client.Options().BaseEndpoint)}, 32)
+		fsys.endpointScope = identityDigest([]string{awsCfg.Region, aws.ToString(client.Options().BaseEndpoint), identityScope}, 32)
 	}
 	return fsys, bucket, nil
 }

@@ -566,6 +566,9 @@ func (e *ShowExec) fetchShowIcebergCatalogs(ctx context.Context) error {
 		if catalog.AuthProfile != "" {
 			options = append(options, ast.IcebergTableOption{Name: "AUTH_PROFILE", Value: catalog.AuthProfile})
 		}
+		if catalog.StorageProfile != "" {
+			options = append(options, ast.IcebergTableOption{Name: "STORAGE_PROFILE", Value: catalog.StorageProfile})
+		}
 		var sql strings.Builder
 		restore := parserformat.NewRestoreCtx(parserformat.DefaultRestoreFlags, &sql)
 		create := &ast.IcebergCatalogStmt{Action: ast.CreateIcebergCatalog, Name: catalog.Name, Options: options}

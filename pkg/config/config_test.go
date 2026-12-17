@@ -1399,6 +1399,63 @@ token-file = "/run/secrets/sales-catalog"
 	require.Equal(t, "/run/secrets/sales-catalog", tokenFile)
 }
 
+func TestIcebergProductionAccessProfiles(t *testing.T) {
+	conf := NewConfig()
+	_, err := toml.Decode(`
+[iceberg.auth-profiles.rest]
+uri = "https://catalog.example.com/api"
+oauth2-token-url = "https://login.example.com/token"
+oauth2-client-id = "tilake"
+oauth2-client-secret-file = "/run/secrets/client"
+oauth2-scope = "catalog.read"
+
+[iceberg.auth-profiles.hms]
+uri = "thrift://metastore1.example.com,thrift://metastore2.example.com:9083"
+kerberos-principal = "tilake@EXAMPLE.COM"
+kerberos-keytab = "/run/secrets/client.keytab"
+kerberos-config = "/etc/krb5.conf"
+
+[iceberg.storage-profiles.sales]
+catalog = "sales"
+data-root = "s3://sales-warehouse/prefix/"
+region = "us-east-1"
+role-arn = "arn:aws:iam::123456789012:role/ReadSales"
+`, conf)
+	require.NoError(t, err)
+	require.NoError(t, conf.Valid())
+	ice := conf.Iceberg
+	_, err = ice.ManagedCatalogAuth("rest", "https://catalog.example.com/api/")
+	require.NoError(t, err)
+	_, err = ice.ManagedCatalogAuth("rest", "https://catalog.example.com/api/other")
+	require.Error(t, err)
+	_, err = ice.ManagedCatalogAuth("hms", "thrift://metastore1.example.com:9083, thrift://metastore2.example.com")
+	require.NoError(t, err)
+	_, err = ice.ManagedCatalogAuth("hms", "thrift://metastore2.example.com,thrift://metastore1.example.com")
+	require.Error(t, err)
+	_, err = IcebergHMSEndpoints("thrift://metastore1.example.com,thrift://metastore1.example.com:9083/")
+	require.ErrorContains(t, err, "duplicate")
+
+	cfg := IcebergCatalog{CatalogName: "Sales", DataRoot: "s3://sales-warehouse/prefix", StorageProfile: "sales"}
+	_, err = ice.ManagedCatalogStorage(cfg)
+	require.NoError(t, err)
+	cfg.CatalogName = "another"
+	_, err = ice.ManagedCatalogStorage(cfg)
+	require.Error(t, err)
+	cfg.CatalogName = "sales"
+	cfg.DataRoot += "/deeper"
+	_, err = ice.ManagedCatalogStorage(cfg)
+	require.Error(t, err)
+
+	profile := ice.AuthProfiles["rest"]
+	profile.TokenFile = "/tmp/unrelated-bearer"
+	ice.AuthProfiles["rest"] = profile
+	require.ErrorContains(t, ice.Valid(), "exactly one")
+	profile.TokenFile = ""
+	profile.OAuth2TokenURL = "http://login.example.com/token"
+	ice.AuthProfiles["rest"] = profile
+	require.ErrorContains(t, ice.Valid(), "HTTPS token URL")
+}
+
 func TestStatsLoadLimit(t *testing.T) {
 	conf := NewConfig()
 	checkConcurrencyValid := func(concurrency int, shouldBeValid bool) {
