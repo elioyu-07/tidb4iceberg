@@ -60,11 +60,25 @@ func (c IcebergCatalog) ManagedCatalogTokenFile(name, uri string) (string, error
 	return profile.TokenFile, nil
 }
 
+// IsHiveMetastore reports whether the connection uses the Thrift metastore API.
+func (c IcebergCatalog) IsHiveMetastore() bool {
+	scheme, _, _ := strings.Cut(c.URI, ":")
+	return strings.EqualFold(scheme, "thrift")
+}
+
 // ValidateManagedCatalog checks the options accepted by SQL Catalog DDL.
 func (c IcebergCatalog) ValidateManagedCatalog() error {
 	u, err := parseIcebergCatalogURI(c.URI)
-	if err != nil || u.Scheme != "https" {
-		return fmt.Errorf("SQL Iceberg Catalogs require a valid HTTPS REST URI")
+	if err != nil || (u.Scheme != "https" && u.Scheme != "thrift") {
+		return fmt.Errorf("SQL Iceberg Catalogs require a valid HTTPS REST URI or thrift:// Hive Metastore URI")
+	}
+	if u.Scheme == "thrift" {
+		if u.Path != "" && u.Path != "/" {
+			return fmt.Errorf("Iceberg Hive Metastore URI must contain only the host and optional port")
+		}
+		if c.AuthProfile != "" || c.Warehouse != "" {
+			return fmt.Errorf("AUTH_PROFILE and WAREHOUSE are available only for HTTPS REST Catalogs")
+		}
 	}
 	root, err := c.DataRootURL()
 	if err != nil || root.Scheme != "s3" {

@@ -127,6 +127,27 @@ registrations and startup connection definitions have been retired. Remove their
 three-part form. This release rejects persisted registrations; use a cluster
 without those registrations.
 
+## Connect to Hive Metastore
+
+Use the Thrift endpoint of a Hive Metastore that serves the unframed binary
+protocol without SASL. The URI defaults to port 9083.
+
+```sql
+CREATE CATALOG hive_lake USING ICEBERG OPTIONS (
+  URI = 'thrift://metastore.example.com:9083',
+  DATA_ROOT = 's3://example-warehouse/sales/'
+);
+SHOW DATABASES IN hive_lake;
+SHOW TABLES IN hive_lake.sales;
+SELECT * FROM hive_lake.sales.orders;
+```
+
+TiDB reads tables registered in the metastore with `table_type=ICEBERG`. The
+metastore's `metadata_location` and all files used by the scan must be inside
+`DATA_ROOT`. TiDB uses its process credentials to read S3. Use the same
+table-level SELECT grants, snapshot selectors, and read-only SQL rules as for
+a REST Catalog. `WAREHOUSE` and `AUTH_PROFILE` configure REST connections.
+
 ## Historical reads
 
 ```sql
