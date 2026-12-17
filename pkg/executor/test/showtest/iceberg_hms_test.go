@@ -147,7 +147,11 @@ func TestIcebergHiveMetastoreSQL(t *testing.T) {
 	reader := testkit.NewTestKit(t, store)
 	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "hms_reader", Hostname: "%"}, nil, nil, nil))
 	reader.MustGetErrCode("select id from hms_lake.test.orders", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("show create table hms_lake.test.orders", mysql.ErrTableaccessDenied)
+	reader.MustQuery("show catalogs").Check(testkit.Rows())
 	admin.MustExec("grant select on hms_lake.test.orders to hms_reader")
+	reader.MustQuery("show catalogs").Check(testkit.Rows("hms_lake"))
+	require.Contains(t, reader.MustQuery("show create table hms_lake.TEST.ORDERS").Rows()[0][1], "`hms_lake`.`TEST`.`orders`")
 	reader.MustQuery("select id,title from hms_lake.TEST.ORDERS for version as of 1 order by id").
 		Check(testkit.Rows("1 red", "2 <nil>"))
 	admin.MustQuery("select d.label,o.title from hms_lake.test.orders o join test.hms_dimension d on o.id=d.id order by d.id").

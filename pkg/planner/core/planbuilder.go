@@ -3695,7 +3695,7 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 	buildPattern := true
 
 	switch show.Tp {
-	case ast.ShowCatalogs, ast.ShowCreateCatalog:
+	case ast.ShowCreateCatalog:
 		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or " + privilege.IcebergCatalogAdmin)
 		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{privilege.IcebergCatalogAdmin}, false, err)
 	case ast.ShowDatabases, ast.ShowVariables, ast.ShowTables, ast.ShowColumns, ast.ShowTableStatus, ast.ShowCollation, ast.ShowAffinity:
@@ -3707,6 +3707,11 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			buildPattern = false
 		}
 	case ast.ShowCreateTable, ast.ShowCreateSequence, ast.ShowPlacementForTable, ast.ShowPlacementForPartition:
+		if show.Table.Catalog.L != "" {
+			// The external relation was authorized during binding, and SHOW
+			// checks the same UUID-bound privilege again before emitting rows.
+			break
+		}
 		var err error
 		if table, err := b.is.TableByName(ctx, show.Table.Schema, show.Table.Name); err == nil {
 			isView = table.Meta().IsView()

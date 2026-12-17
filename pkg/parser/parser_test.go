@@ -1334,6 +1334,8 @@ func TestDBAStmt(t *testing.T) {
 		{`SHOW EXTENDED FULL FIELDS FROM City;`, true, "SHOW EXTENDED FULL COLUMNS IN `City`"},
 		// for show create table
 		{"show create table test.t", true, "SHOW CREATE TABLE `test`.`t`"},
+		{"show create table lake.sales.orders", true, "SHOW CREATE TABLE `lake`.`sales`.`orders`"},
+		{"create table lake.sales.orders (id int)", false, ""},
 		{"show create table t", true, "SHOW CREATE TABLE `t`"},
 		// for show create view
 		{"show create view test.t", true, "SHOW CREATE VIEW `test`.`t`"},

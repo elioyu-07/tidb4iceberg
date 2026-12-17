@@ -56,6 +56,10 @@ type Manager interface {
 	// RequestExternalTableSelect checks SELECT in an external catalog grant scope.
 	RequestExternalTableSelect(roles []*auth.RoleIdentity, db, table, key string) bool
 
+	// ExternalTableSelectScopes returns candidate namespace scopes from table
+	// grants. A candidate is not proof that any live table is authorized.
+	ExternalTableSelectScopes(roles []*auth.RoleIdentity) map[string]struct{}
+
 	// ShowGrants shows granted privileges for user.
 	ShowGrants(sctx sessionctx.Context, user *auth.UserIdentity, roles []*auth.RoleIdentity) ([]string, error)
 

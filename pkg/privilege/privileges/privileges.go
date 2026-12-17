@@ -157,6 +157,33 @@ func (p *UserPrivileges) RequestExternalTableSelect(activeRoles []*auth.RoleIden
 	return p.requestVerification(activeRoles, db, table, key, "", mysql.SelectPriv)
 }
 
+// ExternalTableSelectScopes returns candidate namespaces for authorized discovery.
+func (p *UserPrivileges) ExternalTableSelectScopes(activeRoles []*auth.RoleIdentity) map[string]struct{} {
+	mysqlPriv := p.Handle.Get()
+	roles := mysqlPriv.FindAllUserEffectiveRoles(p.user, p.host, activeRoles)
+	roles = append(roles, &auth.RoleIdentity{Username: p.user, Hostname: p.host})
+
+	var scopes map[string]struct{}
+	for _, role := range roles {
+		item, ok := mysqlPriv.tablesPriv.Get(itemTablesPriv{username: role.Username})
+		if !ok {
+			continue
+		}
+		for _, grant := range item.data {
+			if grant.TablePriv&mysql.SelectPriv != 0 &&
+				strings.HasPrefix(grant.DB, privilege.IcebergCatalogGrantDBPrefix) &&
+				strings.HasPrefix(grant.TableName, privilege.IcebergTableGrantPrefix) &&
+				grant.baseRecord.match(role.Username, role.Hostname) {
+				if scopes == nil {
+					scopes = make(map[string]struct{})
+				}
+				scopes[grant.DB] = struct{}{}
+			}
+		}
+	}
+	return scopes
+}
+
 func (p *UserPrivileges) requestVerification(activeRoles []*auth.RoleIdentity, db, table, key, column string, priv mysql.PrivilegeType) bool {
 	if SkipWithGrant {
 		return true

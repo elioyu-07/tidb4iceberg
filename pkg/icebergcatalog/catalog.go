@@ -181,6 +181,10 @@ func (t catalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	req = req.Clone(req.Context())
 	req.Header.Del("Authorization")
+	// TiLake uses its own S3 credentials and does not consume delegated
+	// storage credentials. The SDK requests vending by default, which can
+	// make an otherwise-authorized metadata read fail on the Catalog.
+	req.Header.Del("X-Iceberg-Access-Delegation")
 	if t.token != "" {
 		req.Header.Set("Authorization", "Bearer "+t.token)
 	}
@@ -244,6 +248,27 @@ func (c *Catalog) Names(ctx context.Context) ([]model.CIStr, error) {
 		names = append(names, name)
 	}
 	return names, nil
+}
+
+// HasVisibleTable checks live table identities in a namespace of this catalog.
+func (c *Catalog) HasVisibleTable(ctx context.Context, namespace []string, scope string, allowed func(name, key string) bool) bool {
+	scoped := *c
+	scoped.cfg.Namespace = namespace
+	scoped.cfg.PrivilegeDB = scope
+	names, err := scoped.Names(ctx)
+	if err != nil {
+		return false
+	}
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return false
+		}
+		tbl, err := scoped.Load(ctx, name)
+		if err == nil && allowed(name.O, scoped.PrivilegeKey(tbl)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Resolve binds a SQL table name to the current catalog table and its UUID.

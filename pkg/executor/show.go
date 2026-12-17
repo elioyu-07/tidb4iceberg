@@ -197,7 +197,7 @@ func (e *ShowExec) fetchAll(ctx context.Context) error {
 	case ast.ShowIcebergFiles, ast.ShowIcebergPartitions:
 		return e.fetchShowIcebergMetadata(ctx)
 	case ast.ShowCatalogs, ast.ShowCreateCatalog:
-		return e.fetchShowIcebergCatalogs()
+		return e.fetchShowIcebergCatalogs(ctx)
 	case ast.ShowCreateTable:
 		return e.fetchShowCreateTable()
 	case ast.ShowCreateSequence:
@@ -526,12 +526,25 @@ func (e *ShowExec) fetchIcebergNamespaces(ctx context.Context) error {
 	return nil
 }
 
-func (e *ShowExec) fetchShowIcebergCatalogs() error {
+func (e *ShowExec) fetchShowIcebergCatalogs(ctx context.Context) error {
 	catalogs := e.is.IcebergCatalogs()
 	if e.Tp == ast.ShowCatalogs {
+		pm := privilege.GetPrivilegeManager(e.Ctx())
+		roles := e.Ctx().GetSessionVars().ActiveRoles
+		all := pm == nil || pm.RequestDynamicVerification(roles, privilege.IcebergCatalogAdmin, false) ||
+			pm.RequestExternalTableSelect(roles, "", "", "")
+		var scopes map[string]struct{}
+		if !all {
+			scopes = pm.ExternalTableSelectScopes(roles)
+		}
 		var names []string
 		for _, catalog := range catalogs {
-			names = append(names, catalog.Name.O)
+			if all || (len(scopes) > 0 && e.icebergCatalogVisible(ctx, catalog.Name, scopes)) {
+				names = append(names, catalog.Name.O)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		slices.Sort(names)
 		for _, name := range names {
@@ -563,6 +576,44 @@ func (e *ShowExec) fetchShowIcebergCatalogs() error {
 		return nil
 	}
 	return fmt.Errorf("Iceberg Catalog %q does not exist", e.CatalogName.O)
+}
+
+// icebergCatalogVisible checks live identities, not just saved grants. Discovery
+// is best effort: failed lookups prove no access and must not expose connection
+// errors for a Catalog the caller may not be authorized to see.
+func (e *ShowExec) icebergCatalogVisible(ctx context.Context, name pmodel.CIStr, scopes map[string]struct{}) bool {
+	cfg, err := icebergcatalog.Qualified(e.is, name, "")
+	if err != nil {
+		return false
+	}
+	ctx, catalog, closeCatalog, err := icebergcatalog.Open(ctx, cfg)
+	if err != nil {
+		return false
+	}
+	defer closeCatalog()
+	namespaces, err := catalog.Namespaces(ctx)
+	if err != nil {
+		return false
+	}
+
+	pm := privilege.GetPrivilegeManager(e.Ctx())
+	roles := e.Ctx().GetSessionVars().ActiveRoles
+	for _, namespace := range namespaces {
+		ns, err := icebergcatalog.Qualified(e.is, name, namespace)
+		if err != nil {
+			continue
+		}
+		if _, ok := scopes[ns.PrivilegeDB]; !ok {
+			continue
+		}
+		// Reuse the connection and the parent metadata deadline.
+		if catalog.HasVisibleTable(ctx, ns.Namespace, ns.PrivilegeDB, func(tableName, key string) bool {
+			return pm.RequestExternalTableSelect(roles, ns.PrivilegeDB, tableName, key)
+		}) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *ShowExec) fetchShowProcessList() error {
@@ -1823,6 +1874,9 @@ func (e *ShowExec) fetchShowSnapshots() error {
 }
 
 func (e *ShowExec) fetchShowCreateTable() error {
+	if e.Table != nil && e.Table.ExternalPrivilege.Key != "" {
+		return e.fetchShowCreateExternalTable()
+	}
 	tb, err := e.getTable()
 	if err != nil {
 		return errors.Trace(err)
@@ -1840,6 +1894,46 @@ func (e *ShowExec) fetchShowCreateTable() error {
 	}
 
 	e.appendRow([]any{tableInfo.Name.O, buf.String()})
+	return nil
+}
+
+func (e *ShowExec) fetchShowCreateExternalTable() error {
+	vars := e.Ctx().GetSessionVars()
+	target := e.Table.ExternalPrivilege
+	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
+		!pm.RequestExternalTableSelect(vars.ActiveRoles, target.Database, e.Table.Name.O, target.Key) {
+		return e.tableAccessDenied("SELECT", e.Table.Name.O)
+	}
+
+	// This is a descriptive SQL schema, not replayable TiDB DDL. Do not
+	// invent a local engine, constraints, defaults, or expose storage options.
+	info := e.Table.TableInfo
+	var buf strings.Builder
+	escape := func(s string) string { return stringutil.Escape(s, vars.SQLMode) }
+	fmt.Fprintf(&buf, "CREATE TABLE %s.%s.%s (\n", escape(e.Table.Catalog.O), escape(e.Table.Schema.O), escape(info.Name.O))
+	flags := parserformat.DefaultRestoreFlags
+	if !vars.SQLMode.HasNoBackslashEscapesMode() {
+		flags |= parserformat.RestoreStringEscapeBackslash
+	}
+	restore := parserformat.NewRestoreCtx(flags, &buf)
+	for i, col := range info.Columns {
+		if i != 0 {
+			buf.WriteString(",\n")
+		}
+		fmt.Fprintf(&buf, "  %s %s", escape(col.Name.O), col.GetTypeDesc())
+		if field_types.HasCharset(&col.FieldType) {
+			fmt.Fprintf(&buf, " CHARACTER SET %s COLLATE %s", col.GetCharset(), col.GetCollate())
+		}
+		if mysql.HasNotNullFlag(col.GetFlag()) {
+			buf.WriteString(" NOT NULL")
+		}
+		if col.Comment != "" {
+			buf.WriteString(" COMMENT ")
+			restore.WriteString(col.Comment)
+		}
+	}
+	buf.WriteString("\n) /* read-only external table; schema display only */")
+	e.appendRow([]any{info.Name.O, buf.String()})
 	return nil
 }
 

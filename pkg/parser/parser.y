@@ -11664,7 +11664,7 @@ ShowStmt:
 	{
 		$$ = &ast.ShowStmt{Tp: ast.ShowCreateCatalog, CatalogName: $4}
 	}
-|	"SHOW" "CREATE" "TABLE" TableName
+|	"SHOW" "CREATE" "TABLE" ReadTableName
 	{
 		$$ = &ast.ShowStmt{
 			Tp:    ast.ShowCreateTable,

@@ -87,6 +87,10 @@ func TestIcebergCatalogCredentialRotation(t *testing.T) {
 	expected.Store(original)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if len(r.Header.Values("X-Iceberg-Access-Delegation")) != 0 {
+			http.Error(w, "storage credential delegation is not enabled", http.StatusForbidden)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer "+expected.Load().(string) {
 			w.WriteHeader(http.StatusUnauthorized)
 			fmt.Fprint(w, `{"error":{"code":401,"type":"NotAuthorizedException","message":"fixture-private-message"}}`)

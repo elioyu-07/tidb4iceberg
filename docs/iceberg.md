@@ -6,7 +6,8 @@ Use an existing Iceberg table registered in a REST Catalog or Hive Metastore. Ti
 
 An administrator with `ICEBERG_CATALOG_ADMIN` (or `SUPER`) can connect an
 HTTPS REST Catalog. Use an S3 `DATA_ROOT` that covers the table locations.
-TiDB uses the process's AWS environment or IAM role to read S3. For a REST
+TiDB uses the process's AWS environment or IAM role to read S3. TiDB does not
+request storage credential delegation from the REST Catalog. For a REST
 Catalog that accepts bearer authentication, configure the same profile on the
 serving TiDB nodes. The profile binds a token file to the HTTPS Catalog URI.
 
@@ -29,8 +30,13 @@ GRANT SELECT ON app.customers TO 'report_reader'@'%';
 ```
 
 A user with global SELECT and GRANT OPTION can delegate table-level SELECT on
-a Catalog. `SHOW DATABASES` and `SHOW TABLES` scoped to the Catalog show only
-namespaces and tables the reader can access. Use the remote namespace's exact
+a Catalog. Readers can run `SHOW CATALOGS` without Catalog administration
+privileges. Catalog administrators and users with global SELECT can see every
+configured Catalog; a table-level reader sees a Catalog only if at least one
+current table still matches a SELECT grant for the user or an active role.
+Unavailable Catalogs or tables may be omitted from this best-effort discovery;
+`SHOW CREATE CATALOG` remains administrative. `SHOW DATABASES` and `SHOW TABLES`
+scoped to the Catalog show only namespaces and tables the reader can access. Use the remote namespace's exact
 spelling. The three-part form addresses top-level namespaces. Use table aliases
 to qualify columns when joining tables of the same name.
 
@@ -38,12 +44,18 @@ to qualify columns when joining tables of the same name.
 SHOW DATABASES IN sales_lake;
 SHOW TABLES IN sales_lake.sales;
 DESC sales_lake.sales.orders;
+SHOW CREATE TABLE sales_lake.sales.orders;
 
 SELECT c.region, COUNT(*)
 FROM sales_lake.sales.orders AS o
 JOIN app.customers AS c ON c.id = o.customer_id
 GROUP BY c.region;
 ```
+
+`SHOW CREATE TABLE` requires SELECT on the external table and shows its current
+SQL-facing columns, types, nullability and comments. The result is for
+inspection, not replayable DDL: it does not create or describe remote storage
+or reproduce the full Iceberg schema.
 
 `WAREHOUSE` is optional. Anonymous connections omit `AUTH_PROFILE`. Use
 `ALTER CATALOG … SET OPTIONS (…)` to revise connection options. Changing the
