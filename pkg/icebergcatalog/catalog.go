@@ -54,7 +54,7 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 			return config.IcebergCatalog{}, fmt.Errorf("Iceberg Catalog %q has no source identity", info.Name.O)
 		}
 		cfg := config.IcebergCatalog{
-			CatalogName: info.Name.O, URI: info.URI, Warehouse: info.Warehouse,
+			CatalogName: info.Name.O, SourceID: info.SourceID, URI: info.URI, Warehouse: info.Warehouse,
 			DataRoot: info.DataRoot, AuthProfile: info.AuthProfile,
 		}
 		if namespace != "" {
@@ -71,6 +71,19 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 		return cfg, nil
 	}
 	return config.IcebergCatalog{}, fmt.Errorf("Iceberg Catalog %q does not exist", name.O)
+}
+
+// StatementTableKey identifies one table lookup in a qualified SQL Catalog.
+// It is not the persisted grant identity and does not select a snapshot.
+type StatementTableKey struct {
+	SourceID         int64
+	Namespace, Table string
+}
+
+// StatementKey uses the namespace returned by Qualified and the same
+// case-insensitive SQL table lookup as Resolve. REST namespace case is retained.
+func StatementKey(cfg config.IcebergCatalog, name model.CIStr) StatementTableKey {
+	return StatementTableKey{SourceID: cfg.SourceID, Namespace: strings.Join(cfg.Namespace, "\x00"), Table: name.L}
 }
 
 // ValidateManagedCatalog checks the connection before publishing SQL DDL.

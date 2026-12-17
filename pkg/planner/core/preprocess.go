@@ -263,7 +263,7 @@ type preprocessor struct {
 	*PreprocessorReturn
 	err error
 
-	icebergTables map[[3]string]*icebergcatalog.ScanSource
+	icebergTables map[icebergcatalog.StatementTableKey]*icebergcatalog.ScanSource
 	resolveCtx    *resolve.Context
 	root          ast.Node
 }
@@ -1779,7 +1779,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		return icebergcatalog.ErrReadOnly
 	}
 
-	cacheKey := [3]string{tn.Catalog.L, tn.Schema.O, tn.Name.L}
+	cacheKey := icebergcatalog.StatementKey(cfg, tn.Name)
 	source := p.icebergTables[cacheKey]
 	if source == nil {
 		var err error
@@ -1789,7 +1789,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		}
 		if scanTable {
 			if p.icebergTables == nil {
-				p.icebergTables = make(map[[3]string]*icebergcatalog.ScanSource)
+				p.icebergTables = make(map[icebergcatalog.StatementTableKey]*icebergcatalog.ScanSource)
 			}
 			p.icebergTables[cacheKey] = source
 		}
