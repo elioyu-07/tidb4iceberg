@@ -353,7 +353,7 @@ func pruneIntegerMetricTasks(ctx context.Context, tasks []table.FileScanTask, fi
 	slices.Sort(values)
 	retained := make([]table.FileScanTask, 0, len(tasks))
 	decisions := make(map[string]bool, len(tasks))
-	comparable := false
+	hasComparableBounds := false
 	for i, task := range tasks {
 		if i%256 == 0 && ctx.Err() != nil {
 			return tasks
@@ -366,7 +366,7 @@ func pruneIntegerMetricTasks(ctx context.Context, tasks []table.FileScanTask, fi
 			low, lowOK := estimateIntegerBound(typ, f.LowerBoundValues()[fieldID])
 			high, highOK := estimateIntegerBound(typ, f.UpperBoundValues()[fieldID])
 			if lowOK && highOK && low <= high {
-				comparable = true
+				hasComparableBounds = true
 				pos, _ := slices.BinarySearch(values, low)
 				keep = pos < len(values) && values[pos] <= high
 			}
@@ -379,7 +379,7 @@ func pruneIntegerMetricTasks(ctx context.Context, tasks []table.FileScanTask, fi
 	if stats != nil {
 		stats.RuntimeFileMetrics = true
 		switch {
-		case !comparable:
+		case !hasComparableBounds:
 			stats.RuntimeFallback = "no comparable file metrics"
 		case len(retained) == len(tasks):
 			stats.RuntimeFallback = "high candidate coverage"

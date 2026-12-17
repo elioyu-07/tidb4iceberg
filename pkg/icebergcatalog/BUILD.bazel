@@ -8,6 +8,7 @@ go_library(
         "estimate.go",
         "footer_cache.go",
         "inspect.go",
+        "runtime_bucket_filter.go",
         "runtime_filter.go",
         "scan.go",
     ],
@@ -43,7 +44,11 @@ go_library(
 
 go_test(
     name = "icebergcatalog_test",
-    srcs = ["catalog_test.go", "scan_reader_test.go"],
+    srcs = [
+        "catalog_test.go",
+        "estimate_test.go",
+        "scan_reader_test.go",
+    ],
     embed = [":icebergcatalog"],
     deps = [
         "//pkg/config",

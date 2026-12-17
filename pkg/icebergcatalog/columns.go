@@ -115,7 +115,7 @@ func fieldType(iceType iceberg.Type) (*types.FieldType, error) {
 		if length <= 0 || uint64(length) > mysql.MaxLongBlobWidth {
 			return nil, fmt.Errorf("unsupported Iceberg fixed length %d", length)
 		}
-		t := byte(mysql.TypeVarchar)
+		t := mysql.TypeVarchar
 		if length > mysql.MaxFieldVarCharLength {
 			t = mysql.TypeLongBlob
 		}

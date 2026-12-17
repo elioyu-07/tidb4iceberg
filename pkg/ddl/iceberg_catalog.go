@@ -64,8 +64,8 @@ func (e *executor) ChangeIcebergCatalog(ctx context.Context, sctx sessionctx.Con
 	current := findIcebergCatalog(catalogs, stmt.Name.L)
 	info := &model.IcebergCatalogInfo{Name: stmt.Name}
 	if current != nil {
-		copy := *current
-		info = &copy
+		catalogCopy := *current
+		info = &catalogCopy
 	}
 
 	checkConnection := false
