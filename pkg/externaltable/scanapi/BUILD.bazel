@@ -10,5 +10,7 @@ go_library(
         "//pkg/externaltable",
         "//pkg/meta/model",
         "//pkg/types",
+        "//pkg/util/chunk",
+        "//pkg/util/execdetails",
     ],
 )

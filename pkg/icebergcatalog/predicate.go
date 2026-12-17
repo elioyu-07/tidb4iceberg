@@ -426,12 +426,8 @@ func (e *icebergPredicateExtractor) HasFilter() bool {
 	return e.filter != nil || e.integerFilter != nil
 }
 
-// ScanFilter is the transition bridge to the Iceberg executor.
-func ScanFilter(planner scanapi.Planner) iceberg.BooleanExpression {
-	if e, ok := planner.(*icebergPredicateExtractor); ok {
-		return icebergAnd(e.filter, e.integerFilter)
-	}
-	return nil
+func (e *icebergPredicateExtractor) BuildScan() scanapi.BatchPlan {
+	return icebergBatchPlan{source: e.source, filter: icebergAnd(e.filter, e.integerFilter)}
 }
 
 // MetadataCountCandidate accepts only predicates the scan can prove from

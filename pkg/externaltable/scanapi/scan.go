@@ -23,6 +23,8 @@ import (
 	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/execdetails"
 )
 
 // BoundTable exposes the schema of an already selected read version. It must
@@ -44,6 +46,7 @@ type Planner interface {
 	PlanFilters(FilterOptions, *expression.Schema, []*types.FieldName, []expression.Expression)
 	HasFilter() bool
 	ExplainScan(ExplainInput) string
+	BuildScan() BatchPlan
 }
 
 // ExplainInput contains already-selected plan evidence, not a physical plan.
@@ -51,4 +54,50 @@ type ExplainInput struct {
 	Columns    []*model.ColumnInfo
 	Estimate   *externaltable.ScanEstimate
 	JoinFilter *externaltable.JoinFilter
+}
+
+// BatchPlan is a scan against the bound version. NewReader must not perform
+// I/O; TiDB builds executors before opening them. Each reader owns its state.
+type BatchPlan interface {
+	NewReader(ReadOptions) Reader
+}
+
+// ReadOptions carry the final ordered projection and statement-local hooks.
+// The reader may borrow Columns but may not mutate it.
+type ReadOptions struct {
+	Columns                                 []*model.ColumnInfo
+	BatchSize                               int
+	Location                                *time.Location
+	TypeContext                             types.Context
+	JoinFilter                              *externaltable.JoinFilter
+	DisableRuntimePruning, ProfileRowGroups bool
+	TrackBytes                              func(int64)
+	PublishStats                            func(execdetails.RuntimeStats)
+}
+
+// Reader fills the caller-owned Chunk, up to its requested rows. An empty
+// Chunk with nil error means EOF; read failures must not be hidden. A zero-
+// column projection still returns its row count. Data in the Chunk must
+// remain valid after the reader closes. Close must release partial Open
+// state and be safe when Open fails. TiDB cancels the Open context on Close.
+type Reader interface {
+	Open(context.Context) error
+	Next(context.Context, *chunk.Chunk) error
+	Close() error
+}
+
+// MetadataCounter can try an exact count during Open. Its caller must also
+// establish eligibility from the final SQL plan. If no count is available,
+// Next still returns ordinary rows.
+type MetadataCounter interface {
+	EnableMetadataCount()
+	MetadataRowCount() (int64, bool)
+}
+
+// RuntimePruner consumes a complete, compatible build key set. A fallback
+// result must not exclude any rows. This interface is optional.
+type RuntimePruner interface {
+	EncodeBuildKey(chunk.Row, int) (externaltable.BuildKey, bool)
+	ApplyBuildKeys(externaltable.BuildKeyResult)
+	BuildKeyProjection() (reset func(), add func(externaltable.BuildKey) bool)
 }

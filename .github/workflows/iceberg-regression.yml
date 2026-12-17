@@ -51,7 +51,7 @@ jobs:
       - name: Test Arrow to Chunk batch boundaries
         run: |
           go test -tags=intest -count=1 -run '^(TestAppendNonNullBatches|TestIcebergAppendBatch|TestIcebergBatchEarlyClose)$' \
-            ./pkg/util/chunk ./pkg/executor
+            ./pkg/util/chunk ./pkg/icebergcatalog
       - name: Compare SQL rows and exercise failures
         run: |
           go test -tags=intest -count=1 -v -run '^(TestIceberg|TestCatalogReadOnlyOrigin|TestNativeRollup$|TestRollupExpand$)' \

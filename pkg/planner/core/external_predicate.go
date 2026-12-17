@@ -44,7 +44,7 @@ func (b *PlanBuilder) buildExternalDataSource(ctx context.Context, resolved *res
 		return nil, fmt.Errorf("external read %T does not provide scan planning", resolved.ExternalRead)
 	}
 	extractor := &externalPredicateExtractor{planner: read.NewScanPlanner(ctx, b.externalJoinDepth > 0)}
-	scan, err := b.buildMemTable(ctx, resolved.Schema, resolved.TableInfo, read, extractor)
+	scan, err := b.buildMemTable(ctx, resolved.Schema, resolved.TableInfo, resolved, extractor)
 	if err != nil {
 		return nil, err
 	}

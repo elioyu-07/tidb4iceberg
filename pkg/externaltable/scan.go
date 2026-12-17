@@ -16,6 +16,8 @@
 // and external table readers.
 package externaltable
 
+import "time"
+
 // ScanEstimate describes the candidates before row deletes and residual SQL
 // filters. Bytes and Rows cover distinct data files. ScanBytes covers the
 // planned ranges and excludes any projected-column discount.
@@ -75,4 +77,20 @@ type JoinFilter struct {
 	FieldName string
 	KeyKind   JoinKeyKind
 	Fallback  string
+}
+
+// BuildKey represents a supported SQL equality key. Its encoding is fixed by
+// the consumer for the lifetime of the join (integer, microseconds, or text).
+type BuildKey struct {
+	Number int64
+	Text   string
+}
+
+// BuildKeyResult is published once in the probe goroutine. Only a complete
+// result (no fallback) can be used to exclude probe data.
+type BuildKeyResult struct {
+	Keys      map[BuildKey]struct{}
+	Fallback  string
+	Wait      time.Duration
+	Projected bool
 }

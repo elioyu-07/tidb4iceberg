@@ -44,12 +44,13 @@ import (
 type LogicalMemTable struct {
 	LogicalSchemaProducer
 
-	Extractor        base.MemTablePredicateExtractor
-	DBName           pmodel.CIStr
-	TableInfo        *model.TableInfo
-	ExternalRead     resolve.ExternalTableRead
-	ExternalEstimate *externaltable.ScanEstimate
-	Columns          []*model.ColumnInfo
+	Extractor         base.MemTablePredicateExtractor
+	DBName            pmodel.CIStr
+	TableInfo         *model.TableInfo
+	ExternalRead      resolve.ExternalTableRead
+	ExternalPrivilege resolve.ExternalPrivilegeTarget
+	ExternalEstimate  *externaltable.ScanEstimate
+	Columns           []*model.ColumnInfo
 	// QueryTimeRange is used to specify the time range for metrics summary tables and inspection tables
 	// e.g: select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary;
 	//      select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary_by_label;

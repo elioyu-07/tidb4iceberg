@@ -31,6 +31,7 @@ go_library(
         "//pkg/executor/aggregate",
         "//pkg/executor/internal/applycache",
         "//pkg/executor/internal/exec",
+        "//pkg/externaltable",
         "//pkg/executor/internal/testutil",
         "//pkg/executor/internal/vecgroupchecker",
         "//pkg/executor/join/joinversion",

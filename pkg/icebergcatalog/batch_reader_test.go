@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package executor
+package icebergcatalog
 
 import (
 	"context"
@@ -21,11 +21,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,8 +56,8 @@ func TestIcebergAppendBatch(t *testing.T) {
 	second := makeRecord([]int64{10, 11}, []string{"second", ""}, []bool{false, true})
 	empty := second.NewSlice(0, 0)
 	records := []arrow.RecordBatch{empty, sliced, second}
-	ctx, cancel := context.WithCancel(context.Background())
-	e := &icebergScanExec{BaseExecutor: exec.NewBaseExecutor(mock.NewContext(), nil, 0), cancel: cancel, ordinals: []int{0, 1, 2, 3, 4},
+	ctx := context.Background()
+	e := &batchReader{ordinals: []int{0, 1, 2, 3, 4},
 		next: func() (arrow.RecordBatch, error, bool) {
 			if len(records) == 0 {
 				return nil, nil, false
@@ -115,8 +113,8 @@ func TestIcebergBatchEarlyClose(t *testing.T) {
 	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
 	rec := array.NewRecordBatch(schema, []arrow.Array{a}, 3)
 	a.Release()
-	ctx, cancel := context.WithCancel(context.Background())
-	e := &icebergScanExec{BaseExecutor: exec.NewBaseExecutor(mock.NewContext(), nil, 0), cancel: cancel, ordinals: []int{0}, record: rec,
+	ctx := context.Background()
+	e := &batchReader{ordinals: []int{0}, record: rec,
 		next: func() (arrow.RecordBatch, error, bool) {
 			t.Fatal("LIMIT should not pull another batch")
 			return nil, nil, false

@@ -948,6 +948,7 @@ type PhysicalMemTable struct {
 	DBName             pmodel.CIStr
 	Table              *model.TableInfo
 	ExternalRead       resolve.ExternalTableRead
+	ExternalPrivilege  resolve.ExternalPrivilegeTarget
 	ExternalJoinFilter *externaltable.JoinFilter
 	ExternalEstimate   *externaltable.ScanEstimate
 	Columns            []*model.ColumnInfo
