@@ -214,7 +214,7 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFil
 		return nil, err
 	}
 	fsys.stats = stats
-	if config.GetGlobalConfig().Iceberg.FooterCache {
+	if fsys.endpointScope != "" {
 		fsys.cacheScope = identityDigest([]string{s.PrivilegeKey, s.Config.PrivilegeDB, s.Config.CatalogName, s.Config.URI, s.Config.DataRoot}, 32)
 	}
 	if snap := s.Snapshot(); snap != nil {
@@ -374,6 +374,9 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	if stats != nil || p.fsys.readObjectRange != nil {
 		// Classify against the tasks, not the path suffix: deletes are also Parquet.
 		p.fsys.dataPaths = make(map[string]int64, len(tasks))
+		if p.fsys.readObjectRange != nil {
+			p.fsys.deletePaths = make(map[string]struct{})
+		}
 		for _, task := range tasks {
 			location := task.File.FilePath()
 			if p.fsys.root.Scheme == "file" {
@@ -384,6 +387,13 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 				location = u.Path
 			}
 			p.fsys.dataPaths[location] = task.File.FileSizeBytes()
+			if p.fsys.deletePaths != nil {
+				for _, files := range [][]iceberg.DataFile{task.DeleteFiles, task.EqualityDeleteFiles} {
+					for _, file := range files {
+						p.fsys.deletePaths[file.FilePath()] = struct{}{}
+					}
+				}
+			}
 		}
 	}
 	schema, records, err := scan.ReadTasks(p.ctx, tasks)
@@ -463,6 +473,9 @@ func scanError(ctx context.Context, operation string, cause error) error {
 	if errors.Is(cause, errIcebergObjectChanged) {
 		return errIcebergObjectChanged
 	}
+	if errors.Is(cause, errIcebergObjectIdentity) {
+		return errIcebergObjectIdentity
+	}
 	// Storage errors may include signed URLs or other authentication details.
 	return fmt.Errorf("Iceberg scan could not %s files", operation)
 }
@@ -477,13 +490,14 @@ type rootedIcebergIO struct {
 	estimateRemaining *atomic.Int64
 	estimateContext   context.Context
 	dataPaths         map[string]int64
+	deletePaths       map[string]struct{}
 	manifestList      string
 	readPhase         atomic.Bool
 	cacheScope        string
-	readObjectRange   func(parquetFooterKey, []byte, int64) (int, error)
+	readObjectRange   func(string, s3ObjectIdentity, []byte, int64) (int, error)
 	endpointScope     string
 	openedData        sync.Map
-	dataVersions      sync.Map
+	objectVersions    sync.Map
 }
 
 func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIcebergIO, io.Closer, error) {
@@ -510,17 +524,22 @@ func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIceber
 	if err != nil {
 		return nil, nil, scanError(ctx, "open S3 for", err)
 	}
-	blob := blobfs.New(ctx, bucket, blobfs.DefaultObjectLocationExtractor(root.Host, "s3"))
+	extractLocation := blobfs.DefaultObjectLocationExtractor(root.Host, "s3")
+	extractKey := blobfs.KeyExtractorFromObjectLocation(extractLocation)
+	blob := blobfs.New(ctx, bucket, extractLocation)
 	fsys := &rootedIcebergIO{root: root, open: blob.Open, s3Context: ctx}
+	getRange := func(ctx context.Context, key string, offset, length int64, validator, version string) (*s3.GetObjectOutput, error) {
+		return openS3ObjectRange(ctx, bucket, key, offset, length, validator, version)
+	}
+	fsys.readObjectRange = func(location string, object s3ObjectIdentity, p []byte, offset int64) (int, error) {
+		key, err := extractKey(location)
+		if err != nil {
+			return 0, errIcebergPath
+		}
+		return readPinnedS3Range(ctx, getRange, key, object, p, offset)
+	}
 	if config.GetGlobalConfig().Iceberg.FooterCache {
 		fsys.endpointScope = identityDigest([]string{awsCfg.Region, aws.ToString(client.Options().BaseEndpoint)}, 32)
-		fsys.readObjectRange = func(opened parquetFooterKey, p []byte, offset int64) (int, error) {
-			_, key, ok := strings.Cut(opened.location, root.Scheme+"://"+root.Host+"/")
-			if !ok {
-				return 0, errIcebergPath
-			}
-			return readPinnedS3Range(ctx, client.GetObject, root.Host, key, opened.object, p, offset)
-		}
 	}
 	return fsys, bucket, nil
 }
@@ -586,24 +605,25 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 		return nil, err
 	}
 	size, isData := fsys.dataPaths[location]
+	_, isDelete := fsys.deletePaths[location]
 	var footerKey parquetFooterKey
-	if isData && fsys.cacheScope != "" && fsys.readObjectRange != nil {
-		var identity s3ObjectIdentity
-		// The blob driver escapes unusual keys before issuing S3 requests.
-		// Only use conditional range GET on paths with the same raw encoding.
-		if reader, ok := file.(interface{ As(any) bool }); ok && !strings.Contains(location, "../") && !strings.ContainsFunc(location, func(r rune) bool { return r < 32 }) {
-			var object s3.GetObjectOutput
-			if reader.As(&object) {
-				identity = s3ObjectIdentity{validator: aws.ToString(object.ETag), version: aws.ToString(object.VersionId), size: aws.ToInt64(object.ContentLength)}
-			}
+	var readRange func([]byte, int64) (int, error)
+	if (isData || isDelete) && fsys.readObjectRange != nil {
+		identity, err := openedS3Object(file)
+		if err != nil {
+			_ = file.Close()
+			return nil, err
 		}
-		// Separate scan tasks can open the same data path. Reject a change
+		// Separate scan tasks can open the same Parquet file. Reject a change
 		// between their opens before handing out a reader for a new version.
-		if previous, _ := fsys.dataVersions.LoadOrStore(location, identity); previous != identity {
+		if previous, _ := fsys.objectVersions.LoadOrStore(location, identity); previous != identity {
 			_ = file.Close()
 			return nil, errIcebergObjectChanged
 		}
-		if identity.validator != "" && identity.size == size {
+		readRange = func(p []byte, offset int64) (int, error) {
+			return fsys.readObjectRange(location, identity, p, offset)
+		}
+		if isData && fsys.cacheScope != "" && identity.validator != "" && identity.size == size {
 			footerKey = parquetFooterKey{scope: fsys.cacheScope, endpoint: fsys.endpointScope, location: location, object: identity}
 		}
 	}
@@ -633,7 +653,7 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 	if fsys.stats == nil && fsys.s3Context == nil {
 		return file, nil
 	}
-	return &icebergScanFile{File: file, stats: fsys.stats, s3Context: fsys.s3Context, isData: isData, size: size, objectKind: meta, path: location, footerKey: footerKey, readObjectRange: fsys.readObjectRange}, nil
+	return &icebergScanFile{File: file, stats: fsys.stats, s3Context: fsys.s3Context, isData: isData, size: size, objectKind: meta, path: location, footerKey: footerKey, readObjectRange: readRange}, nil
 }
 
 func (*rootedIcebergIO) Remove(string) error { return errors.New("Iceberg data-root is read-only") }
@@ -809,7 +829,7 @@ type icebergScanFile struct {
 	plainFooter     atomic.Bool
 	footerStart     atomic.Int64
 	footerKey       parquetFooterKey
-	readObjectRange func(parquetFooterKey, []byte, int64) (int, error)
+	readObjectRange func([]byte, int64) (int, error)
 }
 
 func (f *icebergScanFile) Read(p []byte) (int, error) {
@@ -839,8 +859,8 @@ func (f *icebergScanFile) ReadAt(p []byte, offset int64) (int, error) {
 	}
 	var start time.Time
 	lower := f.footerStart.Load()
-	pinned := f.footerKey.object.validator != ""
-	if (f.stats != nil || pinned) && f.isData && (offset >= f.size-8 || lower > 0 && offset >= lower) {
+	cacheable := f.footerKey.scope != ""
+	if (f.stats != nil || cacheable) && f.isData && (offset >= f.size-8 || lower > 0 && offset >= lower) {
 		start = time.Now()
 	}
 	var n int
@@ -848,7 +868,7 @@ func (f *icebergScanFile) ReadAt(p []byte, offset int64) (int, error) {
 	if f.s3Context != nil && f.s3Context.Err() != nil {
 		return 0, f.s3Context.Err()
 	}
-	footerRange := pinned && (offset == f.size-8 && len(p) == 8 || f.plainFooter.Load() && lower > 0 && offset == lower && int64(len(p)) == f.size-8-lower && len(p) <= maxFooterCacheEntry)
+	footerRange := cacheable && (offset == f.size-8 && len(p) == 8 || f.plainFooter.Load() && lower > 0 && offset == lower && int64(len(p)) == f.size-8-lower && len(p) <= maxFooterCacheEntry)
 	if footerRange {
 		key := f.footerKey
 		key.offset, key.length = offset, len(p)
@@ -859,13 +879,13 @@ func (f *icebergScanFile) ReadAt(p []byte, offset int64) (int, error) {
 			}
 			n = copy(p, raw)
 		} else {
-			n, err = f.readObjectRange(key, p, offset)
+			n, err = f.readObjectRange(p, offset)
 			if err == nil && (offset != f.size-8 || n == 8 && bytes.Equal(p[4:8], []byte("PAR1"))) {
 				parquetFooters.put(key, p[:n])
 			}
 		}
-	} else if pinned {
-		n, err = f.readObjectRange(f.footerKey, p, offset)
+	} else if f.readObjectRange != nil {
+		n, err = f.readObjectRange(p, offset)
 	} else {
 		n, err = f.File.ReadAt(p, offset)
 	}

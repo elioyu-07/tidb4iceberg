@@ -19,8 +19,10 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -28,6 +30,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -259,9 +262,11 @@ func TestIcebergPinnedS3Range(t *testing.T) {
 	for _, test := range []struct {
 		name, originalVersion, currentVersion string
 		currentError, oldVersionError         s3RangeStatusError
+		versionOnly                           bool
 		want                                  error
 	}{
 		{name: "current", originalVersion: "v1", currentVersion: "v1"},
+		{name: "version without ETag", originalVersion: "v1", currentVersion: "v2", versionOnly: true},
 		{name: "replaced unversioned", currentError: http.StatusPreconditionFailed, want: errIcebergObjectChanged},
 		{name: "retained null version", originalVersion: "null", currentError: http.StatusPreconditionFailed},
 		{name: "replaced versioned", originalVersion: "v1", currentError: http.StatusPreconditionFailed},
@@ -273,11 +278,15 @@ func TestIcebergPinnedS3Range(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			object := s3ObjectIdentity{validator: "etag-a", version: test.originalVersion, size: 10}
+			if test.versionOnly {
+				object.validator = ""
+			}
 			var requests []string
-			getObject := func(_ context.Context, input *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
-				require.Equal(t, "etag-a", aws.ToString(input.IfMatch))
-				require.Equal(t, "bytes=4-7", aws.ToString(input.Range))
-				version := aws.ToString(input.VersionId)
+			getRange := func(_ context.Context, key string, offset, length int64, validator, version string) (*s3.GetObjectOutput, error) {
+				require.Equal(t, "path.parquet", key)
+				require.Equal(t, object.validator, validator)
+				require.EqualValues(t, 4, offset)
+				require.EqualValues(t, 4, length)
 				requests = append(requests, version)
 				if version == "" {
 					if test.currentError != 0 {
@@ -295,13 +304,13 @@ func TestIcebergPinnedS3Range(t *testing.T) {
 					body = "next"
 				}
 				return &s3.GetObjectOutput{
-					ETag: aws.String("etag-a"), VersionId: aws.String(version),
+					ETag: aws.String(object.validator), VersionId: aws.String(version),
 					ContentLength: aws.Int64(4), ContentRange: aws.String("bytes 4-7/10"),
 					Body: io.NopCloser(strings.NewReader(body)),
 				}, nil
 			}
 			buf := make([]byte, 4)
-			n, err := readPinnedS3Range(context.Background(), getObject, "bucket", "path.parquet", object, buf, 4)
+			n, err := readPinnedS3Range(context.Background(), getRange, "path.parquet", object, buf, 4)
 			if test.want != nil {
 				require.ErrorIs(t, err, test.want)
 				require.Zero(t, n)
@@ -346,14 +355,15 @@ func TestIcebergScanDoesNotSwitchVersionsBetweenSplits(t *testing.T) {
 	version := "v1"
 	var file *openS3TestFile
 	fsys := rootedIcebergIO{
-		root: root, s3Context: context.Background(), cacheScope: t.Name(),
+		root: root, s3Context: context.Background(),
 		dataPaths: map[string]int64{location: 12},
 		open: func(string) (icebergio.File, error) {
 			file = &openS3TestFile{version: version}
 			return file, nil
 		},
-		readObjectRange: func(key parquetFooterKey, p []byte, offset int64) (int, error) {
-			require.Equal(t, "v1", key.object.version)
+		readObjectRange: func(path string, object s3ObjectIdentity, p []byte, offset int64) (int, error) {
+			require.Equal(t, location, path)
+			require.Equal(t, "v1", object.version)
 			require.Zero(t, offset)
 			return copy(p, "data"), nil
 		},
@@ -372,4 +382,68 @@ func TestIcebergScanDoesNotSwitchVersionsBetweenSplits(t *testing.T) {
 	_, err = fsys.Open(location)
 	require.ErrorIs(t, err, errIcebergObjectChanged)
 	require.True(t, file.closed)
+}
+
+func TestIcebergS3RangePinsObjectWithoutFooterCache(t *testing.T) {
+	const location = "s3://bucket/data/customer../file.parquet"
+	const oldETag = `"original"`
+	restore := config.RestoreFunc()
+	t.Cleanup(restore)
+	config.UpdateGlobal(func(cfg *config.Config) { cfg.Iceberg.FooterCache = false })
+
+	var overwritten atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/bucket/data/customer..__0x2f__file.parquet" {
+			t.Errorf("unexpected S3 request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("ETag", oldETag)
+		switch r.Header.Get("Range") {
+		case "":
+			w.Header().Set("Content-Length", "8")
+			_, _ = io.WriteString(w, "AAAAAAAA")
+		case "bytes=0-3":
+			if r.Header.Get("If-Match") != oldETag {
+				t.Error("initial range did not use the opened ETag")
+			}
+			w.Header().Set("Content-Range", "bytes 0-3/8")
+			w.Header().Set("Content-Length", "4")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "AAAA")
+		case "bytes=4-7":
+			if !overwritten.Load() || r.Header.Get("If-Match") != oldETag {
+				t.Error("range after overwrite did not use the opened ETag")
+			}
+			w.Header().Set("ETag", `"replacement"`)
+			w.WriteHeader(http.StatusPreconditionFailed)
+		default:
+			t.Errorf("unexpected S3 range: %s", r.Header.Get("Range"))
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+
+	fsys, closer, err := openDataRoot(t.Context(), config.IcebergCatalog{DataRoot: "s3://bucket/data"})
+	require.NoError(t, err)
+	defer closer.Close()
+	fsys.dataPaths = map[string]int64{location: 8}
+	file, err := fsys.Open(location)
+	require.NoError(t, err)
+	defer file.Close()
+	require.Empty(t, fsys.cacheScope)
+
+	buf := make([]byte, 4)
+	n, err := file.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, "AAAA", string(buf[:n]))
+	overwritten.Store(true)
+	n, err = file.ReadAt(buf, 4)
+	require.ErrorIs(t, err, errIcebergObjectChanged)
+	require.Zero(t, n)
 }

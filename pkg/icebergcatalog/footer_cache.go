@@ -16,16 +16,8 @@ package icebergcatalog
 
 import (
 	"container/list"
-	"context"
-	"errors"
-	"fmt"
-	"io"
-	"net/http"
 	"slices"
 	"sync"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 const (
@@ -34,19 +26,6 @@ const (
 	maxFooterCacheEntries = 1024
 )
 
-var errIcebergObjectChanged = errors.New("Iceberg data object changed during the scan")
-
-type s3ObjectIdentity struct {
-	validator string
-	version   string
-	size      int64
-}
-
-func (id s3ObjectIdentity) matches(output *s3.GetObjectOutput) bool {
-	return aws.ToString(output.ETag) == id.validator &&
-		(id.version == "" || aws.ToString(output.VersionId) == id.version)
-}
-
 // A hit requires a fresh authorized S3 open with the same object identity.
 // Range reads on that handle must use the same identity, including data pages.
 type parquetFooterKey struct {
@@ -54,63 +33,6 @@ type parquetFooterKey struct {
 	object                    s3ObjectIdentity
 	offset                    int64
 	length                    int
-}
-
-type getS3Object func(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error)
-
-func readPinnedS3Range(ctx context.Context, getObject getS3Object, bucket, key string, object s3ObjectIdentity, p []byte, offset int64) (int, error) {
-	if offset < 0 {
-		return 0, errors.New("negative S3 range offset")
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if offset >= object.size {
-		return 0, io.EOF
-	}
-	length := min(int64(len(p)), object.size-offset)
-	byteRange := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
-	input := &s3.GetObjectInput{
-		Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(object.validator),
-		Range: aws.String(byteRange),
-	}
-	output, err := getObject(ctx, input)
-	if err != nil {
-		var status interface{ HTTPStatusCode() int }
-		if !errors.As(err, &status) || (status.HTTPStatusCode() != http.StatusPreconditionFailed &&
-			status.HTTPStatusCode() != http.StatusNotFound) {
-			return 0, err
-		}
-	}
-	if err != nil || !object.matches(output) {
-		if output != nil {
-			_ = output.Body.Close()
-		}
-		if object.version == "" {
-			return 0, errIcebergObjectChanged
-		}
-		// Use GetObject on the current version in the common case. If the
-		// object changed, an authorized reader can still fetch the old version.
-		input.VersionId = aws.String(object.version)
-		output, err = getObject(ctx, input)
-		if err != nil {
-			return 0, errIcebergObjectChanged
-		}
-		if !object.matches(output) {
-			_ = output.Body.Close()
-			return 0, errIcebergObjectChanged
-		}
-	}
-	defer output.Body.Close()
-	if aws.ToInt64(output.ContentLength) != length ||
-		aws.ToString(output.ContentRange) != fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, object.size) {
-		return 0, errors.New("Iceberg S3 range does not match the requested bytes")
-	}
-	n, err := io.ReadFull(output.Body, p[:length])
-	if err == nil && n < len(p) {
-		err = io.EOF
-	}
-	return n, err
 }
 
 type cachedFooterRange struct {
