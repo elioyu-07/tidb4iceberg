@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package core
+package icebergcatalog
 
 import (
 	"strings"
@@ -22,7 +22,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/expression"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -30,7 +29,7 @@ import (
 	"github.com/pingcap/tipb/go-tipb"
 )
 
-func icebergTypedPredicate(source *icebergcatalog.ScanSource, schema *expression.Schema, pred expression.Expression, name func(int) string, loc *time.Location) iceberg.BooleanExpression {
+func icebergTypedPredicate(source *ScanSource, schema *expression.Schema, pred expression.Expression, name func(int) string, loc *time.Location) iceberg.BooleanExpression {
 	cmp, ok := pred.(*expression.ScalarFunction)
 	if !ok || len(cmp.GetArgs()) != 2 {
 		return nil

@@ -185,7 +185,7 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 	admin.MustQuery("select count(*),max(a.id),max(b.id) from isolation_lake.test.orders a cross join isolation_lake.TEST.orders b").Check(testkit.Rows("6 2 3"))
 }
 
-func icebergVersionedFixture(t *testing.T, root string, includeSecond bool) (map[string][]byte, table.Metadata, table.Metadata) {
+func icebergVersionedFixture(t testing.TB, root string, includeSecond bool) (map[string][]byte, table.Metadata, table.Metadata) {
 	t.Helper()
 	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
 	first, second := makeIcebergScanFixture(t, warehouse)

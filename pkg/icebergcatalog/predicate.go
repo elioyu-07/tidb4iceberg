@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package core
+package icebergcatalog
 
 import (
 	"context"
@@ -24,65 +24,42 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/externaltable"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	"github.com/pingcap/tidb/pkg/planner/core/base"
-	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/types"
-	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tipb/go-tipb"
 )
 
-// buildExternalDataSource attaches the provider's bound reader to its scan plan.
-func (b *PlanBuilder) buildExternalDataSource(ctx context.Context, resolved *resolve.TableNameW) (base.LogicalPlan, error) {
-	source, ok := resolved.ExternalRead.(*icebergcatalog.ScanSource)
-	if !ok {
-		return nil, fmt.Errorf("unsupported external scan binding %T", resolved.ExternalRead)
-	}
-	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
-	target := resolved.ExternalPrivilege
-	b.visitInfo = append(b.visitInfo, visitInfo{
-		privilege: mysql.SelectPriv, db: target.Database, table: resolved.TableInfo.Name.O,
-		externalTableKey: target.Key,
-		err:              plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, resolved.Name.O),
-	})
-	extractor := &icebergPredicateExtractor{ctx: ctx, source: source, joinInput: b.icebergJoinDepth > 0}
-	scan, err := b.buildMemTable(ctx, resolved.Schema, resolved.TableInfo, source, extractor)
-	if err != nil {
-		return nil, err
-	}
-	for _, name := range scan.OutputNames() {
-		name.SelectPrivilegeAtRelation = true
-	}
-	return scan, nil
+// NewScanPlanner creates independent predicate state for this relation.
+func (s *ScanSource) NewScanPlanner(ctx context.Context, joinInput bool) scanapi.Planner {
+	return &icebergPredicateExtractor{ctx: ctx, source: s, joinInput: joinInput}
 }
 
 type icebergPredicateExtractor struct {
 	ctx                context.Context
-	source             *icebergcatalog.ScanSource
+	source             *ScanSource
 	filter             iceberg.BooleanExpression
 	integerFilter      iceberg.BooleanExpression
 	estimatePredicates []expression.Expression
 	joinInput          bool
 }
 
-func (e *icebergPredicateExtractor) Extract(ctx base.PlanContext, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) []expression.Expression {
+func (e *icebergPredicateExtractor) PlanFilters(opts scanapi.FilterOptions, schema *expression.Schema, names []*types.FieldName, predicates []expression.Expression) {
 	e.filter = nil
 	e.integerFilter = nil
 	e.estimatePredicates = e.estimatePredicates[:0]
 	for _, pred := range predicates {
 		columnName := func(idx int) string { return names[idx].OrigColName.O }
-		if !ctx.GetSessionVars().StmtCtx.InPreparedPlanBuilding {
-			if filter := icebergTypedPredicate(e.source, schema, pred, columnName, ctx.GetSessionVars().Location()); filter != nil {
+		if !opts.Prepared {
+			if filter := icebergTypedPredicate(e.source, schema, pred, columnName, opts.Location); filter != nil {
 				e.filter = icebergAnd(e.filter, filter)
 				continue
 			}
 		}
 		if filter := icebergNonPartitionIntegerPredicate(e.source, schema, pred, columnName); filter != nil {
-			if !ctx.GetSessionVars().DisableIcebergIntegerPushdown && !ctx.GetSessionVars().StmtCtx.InPreparedPlanBuilding {
+			if !opts.DisableIntegerPushdown && !opts.Prepared {
 				e.integerFilter = icebergAnd(e.integerFilter, filter)
 			}
 			continue
@@ -94,8 +71,6 @@ func (e *icebergPredicateExtractor) Extract(ctx base.PlanContext, schema *expres
 			e.filter = icebergAnd(e.filter, filter)
 		}
 	}
-	// Keep TiDB's predicate as the final SQL evaluation.
-	return predicates
 }
 
 func (e *icebergPredicateExtractor) EstimateExternalScan(columns []*model.ColumnInfo) *externaltable.ScanEstimate {
@@ -144,7 +119,7 @@ func (e *icebergPredicateExtractor) SelectionCoveredByEstimate(est *externaltabl
 
 // icebergFilePredicate translates a SQL comparison. The second result reports
 // whether it was a DATE comparison eligible for metadata COUNT(*).
-func icebergFilePredicate(source *icebergcatalog.ScanSource, schema *expression.Schema, pred expression.Expression, columnName func(int) string) (iceberg.BooleanExpression, bool) {
+func icebergFilePredicate(source *ScanSource, schema *expression.Schema, pred expression.Expression, columnName func(int) string) (iceberg.BooleanExpression, bool) {
 	comparison, ok := pred.(*expression.ScalarFunction)
 	if ok && comparison.FuncName.L == ast.In {
 		return icebergIntegerIn(source, schema, comparison, columnName), false
@@ -217,7 +192,7 @@ func icebergAnd(a, b iceberg.BooleanExpression) iceberg.BooleanExpression {
 	return iceberg.NewAnd(a, b)
 }
 
-func icebergNonPartitionIntegerPredicate(source *icebergcatalog.ScanSource, schema *expression.Schema, pred expression.Expression, name func(int) string) iceberg.BooleanExpression {
+func icebergNonPartitionIntegerPredicate(source *ScanSource, schema *expression.Schema, pred expression.Expression, name func(int) string) iceberg.BooleanExpression {
 	cmp, ok := pred.(*expression.ScalarFunction)
 	if !ok {
 		return nil
@@ -273,7 +248,7 @@ func icebergNonPartitionIntegerPredicate(source *icebergcatalog.ScanSource, sche
 
 // Only accept SQL's exact signed integer IN signature. A coercion, parameter,
 // or NULL follows the normal SQL filter rather than changing scan semantics.
-func icebergIntegerIn(source *icebergcatalog.ScanSource, schema *expression.Schema, fn *expression.ScalarFunction, name func(int) string) iceberg.BooleanExpression {
+func icebergIntegerIn(source *ScanSource, schema *expression.Schema, fn *expression.ScalarFunction, name func(int) string) iceberg.BooleanExpression {
 	args := fn.GetArgs()
 	if fn.Function.PbCode() != tipb.ScalarFuncSig_InInt || len(args) < 2 || len(args) > 33 {
 		return nil
@@ -309,7 +284,7 @@ func icebergIntegerIn(source *icebergcatalog.ScanSource, schema *expression.Sche
 	return iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference(name(idx)), keys)
 }
 
-func icebergIntegerPredicate[T int32 | int64](source *icebergcatalog.ScanSource, fieldID int, op string, ref iceberg.UnboundTerm, value, minimum T) iceberg.BooleanExpression {
+func icebergIntegerPredicate[T int32 | int64](source *ScanSource, fieldID int, op string, ref iceberg.UnboundTerm, value, minimum T) iceberg.BooleanExpression {
 	filter := icebergOrderedPredicate(op, ref, value)
 	if filter == nil || op == ast.EQ {
 		return filter
@@ -400,8 +375,7 @@ func icebergOrderedPredicate[T iceberg.LiteralType](op string, ref iceberg.Unbou
 	return nil
 }
 
-func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
-	scan := p.(*PhysicalMemTable)
+func (e *icebergPredicateExtractor) ExplainScan(scan scanapi.ExplainInput) string {
 	info := "empty snapshot"
 	if snapshot := e.source.Snapshot(); snapshot != nil {
 		info = fmt.Sprintf("snapshot:%d", snapshot.SnapshotID)
@@ -409,14 +383,14 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 	if f := icebergAnd(e.filter, e.integerFilter); f != nil {
 		info += ", file filter:" + f.String()
 	}
-	if filter := scan.ExternalJoinFilter; filter != nil {
+	if filter := scan.JoinFilter; filter != nil {
 		stage := "partition"
 		if e.source.RuntimePartitionType(int(filter.FieldID)) == nil {
 			stage = "file metrics"
 		}
 		info += ", runtime " + stage + " filter for " + filter.FieldName + " from HashJoin(Build)"
 	}
-	if estimate := scan.ExternalEstimate; estimate != nil {
+	if estimate := scan.Estimate; estimate != nil {
 		source := "snapshot"
 		if estimate.FromFiles {
 			source = "files"
@@ -448,17 +422,21 @@ func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 	return info
 }
 
-// IcebergFilter returns the SQL comparisons eligible for file pruning.
-func (p *PhysicalMemTable) IcebergFilter() iceberg.BooleanExpression {
-	if extractor, ok := p.Extractor.(*icebergPredicateExtractor); ok {
-		return icebergAnd(extractor.filter, extractor.integerFilter)
+func (e *icebergPredicateExtractor) HasFilter() bool {
+	return e.filter != nil || e.integerFilter != nil
+}
+
+// ScanFilter is the transition bridge to the Iceberg executor.
+func ScanFilter(planner scanapi.Planner) iceberg.BooleanExpression {
+	if e, ok := planner.(*icebergPredicateExtractor); ok {
+		return icebergAnd(e.filter, e.integerFilter)
 	}
 	return nil
 }
 
-// metadataCountCandidate accepts only predicates the scan can prove from
+// MetadataCountCandidate accepts only predicates the scan can prove from
 // file metadata. The reader still verifies whole-file eligibility and deletes.
-func (e *icebergPredicateExtractor) metadataCountCandidate(scan *PhysicalMemTable, conditions []expression.Expression) (string, bool) {
+func (e *icebergPredicateExtractor) MetadataCountCandidate(schema *expression.Schema, columns []*model.ColumnInfo, conditions []expression.Expression) (string, bool) {
 	const label = "iceberg metadata count candidate"
 	pushed := icebergAnd(e.filter, e.integerFilter)
 	if len(conditions) == 0 {
@@ -467,8 +445,8 @@ func (e *icebergPredicateExtractor) metadataCountCandidate(scan *PhysicalMemTabl
 
 	var exact iceberg.BooleanExpression = iceberg.AlwaysTrue{}
 	for _, condition := range conditions {
-		filter, isDate := icebergFilePredicate(e.source, scan.Schema(), condition, func(idx int) string {
-			return scan.Columns[idx].Name.O
+		filter, isDate := icebergFilePredicate(e.source, schema, condition, func(idx int) string {
+			return columns[idx].Name.O
 		})
 		if filter == nil || !isDate {
 			return "", false
@@ -478,20 +456,9 @@ func (e *icebergPredicateExtractor) metadataCountCandidate(scan *PhysicalMemTabl
 	return label, pushed != nil && exact.Equals(pushed)
 }
 
-// explainIcebergJoinSavings exposes the same inputs used by the physical
-// cost model; this is an estimate, not an execution counter.
-func (p *PhysicalHashJoin) explainIcebergJoinSavings() string {
-	scan, savings := p.externalJoinSavings()
-	if scan == nil {
-		return ""
-	}
-	_, bytes, _ := scan.externalScanCostInputs()
-	return fmt.Sprintf(", iceberg candidate pruning: est_saved_files: %.0f, est_saved_bytes: %.0f, wait_cost_bytes: %.0f", savings.FilesSaved, bytes*savings.CostByteFraction(), savings.WaitBytes)
-}
-
-// runtimeJoinKeyKind validates that TiDB's equality semantics can safely
+// RuntimeJoinKeyKind validates that TiDB's equality semantics can safely
 // attribute complete build keys to this Iceberg field.
-func (e *icebergPredicateExtractor) runtimeJoinKeyKind(cond *expression.ScalarFunction, build, probe *types.FieldType, source *model.ColumnInfo) (externaltable.JoinKeyKind, bool) {
+func (e *icebergPredicateExtractor) RuntimeJoinKeyKind(cond *expression.ScalarFunction, build, probe *types.FieldType, source *model.ColumnInfo) (externaltable.JoinKeyKind, bool) {
 	if probe.GetType() != source.FieldType.GetType() {
 		return 0, false
 	}

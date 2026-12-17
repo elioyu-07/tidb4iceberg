@@ -84,7 +84,7 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 		return exeerrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, e.plan.Table.Name.O)
 	}
 	e.scanCtx, e.cancel = context.WithCancel(ctx)
-	e.filter = e.plan.IcebergFilter()
+	e.filter = icebergcatalog.ScanFilter(e.plan.ExternalScanPlanner())
 	e.runtimeFilter = nil
 	e.runtimeStatus, e.runtimeFallback = "", ""
 	e.runtimeKeys, e.buildWait = 0, 0

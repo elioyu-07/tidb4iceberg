@@ -62,13 +62,13 @@ func (p *basePhysicalAgg) MetadataCountScan() (*PhysicalMemTable, string) {
 	if !ok || scan.ExternalRead == nil || scan.ExternalJoinFilter != nil {
 		return nil, ""
 	}
-	provider, ok := scan.Extractor.(interface {
-		metadataCountCandidate(*PhysicalMemTable, []expression.Expression) (string, bool)
+	provider, ok := scan.ExternalScanPlanner().(interface {
+		MetadataCountCandidate(*expression.Schema, []*model.ColumnInfo, []expression.Expression) (string, bool)
 	})
 	if !ok {
 		return nil, ""
 	}
-	label, eligible := provider.metadataCountCandidate(scan, conditions)
+	label, eligible := provider.MetadataCountCandidate(scan.Schema(), scan.Columns, conditions)
 	if !eligible {
 		return nil, ""
 	}
@@ -178,14 +178,14 @@ func (p *PhysicalHashJoin) externalJoinRuntimeTarget() externalJoinCandidate {
 		if scan == nil || scan.ExternalJoinFilter != nil && scan.ExternalJoinFilter.JoinID != p.ID() {
 			continue
 		}
-		provider, ok := scan.Extractor.(interface {
-			runtimeJoinKeyKind(*expression.ScalarFunction, *types.FieldType, *types.FieldType, *model.ColumnInfo) (externaltable.JoinKeyKind, bool)
+		provider, ok := scan.ExternalScanPlanner().(interface {
+			RuntimeJoinKeyKind(*expression.ScalarFunction, *types.FieldType, *types.FieldType, *model.ColumnInfo) (externaltable.JoinKeyKind, bool)
 		})
 		if !ok {
 			continue
 		}
 		key := buildKeys[i]
-		kind, compatible := provider.runtimeJoinKeyKind(cond, key.RetType, probeKeys[i].RetType, col)
+		kind, compatible := provider.RuntimeJoinKeyKind(cond, key.RetType, probeKeys[i].RetType, col)
 		if !compatible {
 			continue
 		}

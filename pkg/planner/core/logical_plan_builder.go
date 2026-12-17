@@ -731,8 +731,8 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 	if joinNode.Right == nil {
 		return b.buildResultSetNode(ctx, joinNode.Left, false)
 	}
-	b.icebergJoinDepth++
-	defer func() { b.icebergJoinDepth-- }()
+	b.externalJoinDepth++
+	defer func() { b.externalJoinDepth-- }()
 
 	// Detect whether the right subtree contains any LATERAL table source.
 	// This is used only to decide whether to push outerSchemas before building

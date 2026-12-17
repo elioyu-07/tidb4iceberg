@@ -114,7 +114,7 @@ func TestIcebergHiveMetastoreSQL(t *testing.T) {
 		Check(testkit.Rows("first red", "second <nil>"))
 }
 
-func setupIcebergHiveMetastore(t *testing.T, versioned bool) (*testkit.TestKit, *hiveMetastoreFixture, *atomic.Int64, kv.Storage) {
+func setupIcebergHiveMetastore(t testing.TB, versioned bool) (*testkit.TestKit, *hiveMetastoreFixture, *atomic.Int64, kv.Storage) {
 	t.Helper()
 	const root = "s3://fixture-bucket/warehouse"
 	const metadataName = "/metadata/v1.metadata.json"
@@ -189,4 +189,49 @@ func TestIcebergHiveMetastoreStatementSnapshot(t *testing.T) {
 	require.EqualValues(t, 1, hive.loads.Load())
 	admin.MustQuery("execute self_join").Check(testkit.Rows("9 3 3"))
 	require.EqualValues(t, 2, hive.loads.Load())
+}
+
+// BenchmarkTiLakeExternalBoundary compares the same native and Iceberg queries
+// before and after changing the scan boundary. Network endpoints are local.
+func BenchmarkTiLakeExternalBoundary(b *testing.B) {
+	for _, tc := range []struct {
+		name, sql string
+		rows      int
+		firstOnly bool
+	}{
+		{"native-plan", "explain select label from test.hms_dimension where id > 0", 0, false},
+		{"iceberg-plan", "explain select title from hms_lake.test.orders where id > 0", 0, false},
+		{"iceberg-first-batch", "select title from hms_lake.test.orders where id > 0", 2, true},
+		{"iceberg-drain", "select title from hms_lake.test.orders where id > 0", 2, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			admin, hive, objects, _ := setupIcebergHiveMetastore(b, false)
+			admin.MustQuery(tc.sql)
+			beforeHMS, beforeS3 := hive.requests.Load(), objects.Load()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				rs, err := admin.ExecWithContext(b.Context(), tc.sql)
+				if err != nil {
+					b.Fatal(err)
+				}
+				req := rs.NewChunk(nil)
+				rows := 0
+				for {
+					err = rs.Next(b.Context(), req)
+					rows += req.NumRows()
+					if err != nil || tc.firstOnly || req.NumRows() == 0 {
+						break
+					}
+				}
+				closeErr := rs.Close()
+				if err != nil || closeErr != nil || tc.rows != 0 && rows != tc.rows {
+					b.Fatalf("rows=%d; read: %v; close: %v", rows, err, closeErr)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(hive.requests.Load()-beforeHMS)/float64(b.N), "hms/op")
+			b.ReportMetric(float64(objects.Load()-beforeS3)/float64(b.N), "s3/op")
+		})
+	}
 }
