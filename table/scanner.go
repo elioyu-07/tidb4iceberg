@@ -19,6 +19,7 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -41,6 +42,10 @@ import (
 )
 
 const ScanNoLimit = -1
+
+// ErrScanPlanningFileLimit means local scan planning found more matching data
+// files than its configured limit. No partial plan is returned.
+var ErrScanPlanningFileLimit = errors.New("scan planning data file limit exceeded")
 
 type keyDefaultMap[K comparable, V any] struct {
 	defaultFactory func(K) V
@@ -385,17 +390,18 @@ func openManifestWithProjection(
 	dropColumnStats bool,
 ) ([]iceberg.ManifestEntry, error) {
 	return openManifestWithReadOptions(
-		io, manifest, partitionFilter, metricsEval, projection, dropColumnStats, true, false)
+		context.Background(), io, manifest, partitionFilter, metricsEval, projection, dropColumnStats, true, false)
 }
 
 func openManifestWithOptions(io io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error), discardDeleted, discardExisting bool,
 ) ([]iceberg.ManifestEntry, error) {
 	return openManifestWithReadOptions(
-		io, manifest, partitionFilter, metricsEval, nil, false, discardDeleted, discardExisting)
+		context.Background(), io, manifest, partitionFilter, metricsEval, nil, false, discardDeleted, discardExisting)
 }
 
 func openManifestWithReadOptions(
+	ctx context.Context,
 	io io.IO,
 	manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
@@ -419,7 +425,7 @@ func openManifestWithReadOptions(
 	}
 	out := make([]iceberg.ManifestEntry, 0, capacity)
 	if err := streamManifestWithReadOptions(
-		io, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
+		ctx, io, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
 		discardDeleted, discardExisting, func(entry iceberg.ManifestEntry) error {
 			out = append(out, entry)
 
@@ -435,14 +441,14 @@ func openManifestWithReadOptions(
 // metrics filters before passing each match to visit. It deliberately does not
 // retain the entries, so callers can choose the smallest representation needed
 // for the next planning step.
-func streamManifest(manifestIO io.IO, manifest iceberg.ManifestFile,
+func streamManifest(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
 	projection *iceberg.ManifestEntryProjection,
 	dropColumnStats bool,
 	visit func(iceberg.ManifestEntry) error,
 ) error {
 	return streamManifestWithReadOptions(
-		manifestIO, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
+		ctx, manifestIO, manifest, partitionFilter, metricsEval, projection, dropColumnStats,
 		true, false, visit)
 }
 
@@ -451,25 +457,33 @@ func streamManifestWithOptions(manifestIO io.IO, manifest iceberg.ManifestFile,
 	visit func(iceberg.ManifestEntry) error,
 ) error {
 	return streamManifestWithReadOptions(
-		manifestIO, manifest, partitionFilter, metricsEval, nil, false,
+		context.Background(), manifestIO, manifest, partitionFilter, metricsEval, nil, false,
 		discardDeleted, discardExisting, visit)
 }
 
-func streamManifestWithReadOptions(manifestIO io.IO, manifest iceberg.ManifestFile,
+func streamManifestWithReadOptions(ctx context.Context, manifestIO io.IO, manifest iceberg.ManifestFile,
 	partitionFilter, metricsEval func(iceberg.DataFile) (bool, error),
 	projection *iceberg.ManifestEntryProjection,
 	dropColumnStats, discardDeleted, discardExisting bool,
 	visit func(iceberg.ManifestEntry) error,
 ) error {
-	entries := manifest.Entries(manifestIO, discardDeleted)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Check cancellation even when a run consists entirely of deleted entries.
+	entries := manifest.Entries(manifestIO, false)
 	if projection != nil {
-		entries = iceberg.EntriesWithProjection(manifestIO, manifest, discardDeleted, *projection)
+		entries = iceberg.EntriesWithProjection(manifestIO, manifest, false, *projection)
 	}
 	for entry, err := range entries {
 		if err != nil {
 			return err
 		}
-		if discardExisting && entry.Status() == iceberg.EntryStatusEXISTING {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if (discardDeleted && entry.Status() == iceberg.EntryStatusDELETED) ||
+			(discardExisting && entry.Status() == iceberg.EntryStatusEXISTING) {
 			continue
 		}
 
@@ -566,10 +580,11 @@ type Scan struct {
 	// scans. A branch ref deliberately keeps the table's current schema. A nil
 	// value preserves the historical behavior for scans assembled directly in
 	// package tests with snapshotID/asOfTimestamp fields set.
-	useSnapshotSchema *bool
-	options           iceberg.Properties
-	limit             int64
-	selectorErr       error
+	useSnapshotSchema   *bool
+	options             iceberg.Properties
+	limit               int64
+	maxPlannedDataFiles int
+	selectorErr         error
 
 	includeRowLineage bool
 
@@ -1056,7 +1071,7 @@ func (scan *Scan) fetchPartitionSpecFilteredManifestsWithSchema(
 		return nil, err
 	}
 
-	return scan.filterManifestsWithSchema(manifestSet.allManifests(), schema, acc, partitionFilters)
+	return scan.filterManifestsWithSchemaOptions(ctx, manifestSet.allManifests(), schema, acc, partitionFilters, false)
 }
 
 func (scan *Scan) manifestSet(
@@ -1086,13 +1101,14 @@ func (scan *Scan) filterManifestsWithSchema(
 	partitionFilters *keyDefaultMapErr[int, iceberg.BooleanExpression],
 ) ([]iceberg.ManifestFile, error) {
 	return scan.filterManifestsWithSchemaOptions(
-		manifestList, schema, acc, partitionFilters, false)
+		context.Background(), manifestList, schema, acc, partitionFilters, false)
 }
 
 // filterManifestsWithSchemaOptions is filterManifestsWithSchema with an
 // option for changelog scans, which must retain data manifests containing
 // deleted entries even when they have no live entries.
 func (scan *Scan) filterManifestsWithSchemaOptions(
+	ctx context.Context,
 	manifestList []iceberg.ManifestFile,
 	schema *iceberg.Schema,
 	acc *scanMetricsAccumulator,
@@ -1105,6 +1121,9 @@ func (scan *Scan) filterManifestsWithSchemaOptions(
 	})
 	filtered := make([]iceberg.ManifestFile, 0, len(manifestList))
 	for _, mf := range manifestList {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		isDelete := mf.ManifestContent() == iceberg.ManifestContentDeletes
 		if isDelete {
 			acc.totalDeleteManifests++
@@ -1272,6 +1291,9 @@ func (scan *Scan) collectManifestEntriesWithSchemaOptionsAndMinSequenceNum(
 	})
 
 	for manifestIndex, mf := range manifestList {
+		if gctx.Err() != nil {
+			break
+		}
 		if !scan.checkSequenceNumber(minSeqNum, mf) {
 			continue
 		}
@@ -1292,7 +1314,7 @@ func (scan *Scan) collectManifestEntriesWithSchemaOptionsAndMinSequenceNum(
 				projection = &iceberg.ManifestEntryProjection{IncludePruningStats: true}
 			}
 			manifestEntries, err := openManifestWithReadOptions(
-				fs, mf, partEval, metricsEval, projection, false, discardDeleted, discardExisting)
+				gctx, fs, mf, partEval, metricsEval, projection, false, discardDeleted, discardExisting)
 			if err != nil {
 				return err
 			}
@@ -1307,6 +1329,9 @@ func (scan *Scan) collectManifestEntriesWithSchemaOptionsAndMinSequenceNum(
 	}
 
 	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -1391,7 +1416,13 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 	taskBatches := make([][]FileScanTask, len(manifestList))
 	taskCapacities := make([]int, len(manifestList))
 	taskOffsets := make([]int, len(manifestList))
-	directBuffer := scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{})
+	directBuffer := scan.maxPlannedDataFiles == 0 &&
+		(scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{}))
+	var budgetMu sync.Mutex
+	var paths map[string]struct{}
+	if scan.maxPlannedDataFiles > 0 {
+		paths = make(map[string]struct{})
+	}
 	totalCapacity := 0
 	maxInt := int(^uint(0) >> 1)
 	if directBuffer {
@@ -1427,6 +1458,9 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 	})
 
 	for index, manifest := range manifestList {
+		if gctx.Err() != nil {
+			break
+		}
 		if !scan.checkSequenceNumber(minSeqNum, manifest) {
 			continue
 		}
@@ -1447,7 +1481,7 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 				capacity := taskCapacities[index]
 				tasks = taskBuffer[offset : offset+capacity : offset+capacity]
 				tasks = tasks[:0]
-			} else {
+			} else if paths == nil {
 				tasks = make([]FileScanTask, 0,
 					max(0, int(manifest.AddedDataFiles())+int(manifest.ExistingDataFiles())))
 			}
@@ -1460,13 +1494,24 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 				stripTaskColumnStats = p.IncludePruningStats && !dropColumnStats
 				projection = &p
 			}
-			err = streamManifest(fs, manifest, partEval, metricsEval, projection, dropColumnStats, func(entry iceberg.ManifestEntry) error {
+			err = streamManifest(gctx, fs, manifest, partEval, metricsEval, projection, dropColumnStats, func(entry iceberg.ManifestEntry) error {
 				dataFile := entry.DataFile()
 				if dataFile.ContentType() != iceberg.EntryContentData {
 					return fmt.Errorf("%w: data manifest contains %s file %q",
 						ErrInvalidMetadata, dataFile.ContentType(), dataFile.FilePath())
 				}
 
+				if paths != nil {
+					budgetMu.Lock()
+					path := dataFile.FilePath()
+					if _, seen := paths[path]; !seen && len(paths) >= scan.maxPlannedDataFiles {
+						budgetMu.Unlock()
+
+						return ErrScanPlanningFileLimit
+					}
+					paths[path] = struct{}{}
+					budgetMu.Unlock()
+				}
 				task, err := fileScanTaskForDataEntry(entry, posDeleteIndex, dvIndex, eqDeleteIndex)
 				if err != nil {
 					return err
@@ -1491,6 +1536,9 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 	}
 
 	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -1627,6 +1675,9 @@ func (scan *Scan) planFiles(ctx context.Context, projectScanColumns bool) ([]Fil
 		scan.asOfTimestamp = nil
 	}
 
+	if scan.maxPlannedDataFiles > 0 && scan.planningMode != ScanPlanningLocal {
+		return nil, fmt.Errorf("%w: the planned data file limit requires local scan planning", iceberg.ErrInvalidArgument)
+	}
 	switch scan.planningMode {
 	case ScanPlanningRemote:
 		return scan.planFilesRemote(ctx)
@@ -1792,6 +1843,9 @@ func (scan *Scan) planFilesLocal(
 		ReadSplitTargetSizeKey, ReadSplitTargetSizeDefault)
 	acc.resultDataFiles = int64(len(plannedTasks))
 	for _, task := range plannedTasks {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if boundRowFilter != nil {
 			specID := int(task.File.SpecID())
 			residualEvaluator, found := residualEvaluators[specID]

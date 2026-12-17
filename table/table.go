@@ -1263,6 +1263,21 @@ func WithLimit(n int64) ScanOption {
 	}
 }
 
+// WithMaxPlannedDataFiles sets a limit on distinct data file paths that pass
+// partition and file-metrics pruning during local planning. If another matching
+// file is found, planning returns ErrScanPlanningFileLimit, with no partial plan.
+// Delete files and splits do not count toward this limit. A nonpositive value
+// leaves planning unlimited.
+func WithMaxPlannedDataFiles(n int) ScanOption {
+	if n <= 0 {
+		return noopOption
+	}
+
+	return func(scan *Scan) {
+		scan.maxPlannedDataFiles = n
+	}
+}
+
 // WithMaxConcurrency sets the maximum concurrency for table scan and plan
 // operations. When unset it defaults to runtime.GOMAXPROCS. Above one, a
 // scan holds the decoded batches of up to n tasks at once while it returns

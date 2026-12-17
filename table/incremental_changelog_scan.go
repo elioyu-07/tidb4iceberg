@@ -231,7 +231,7 @@ func (s *IncrementalChangelogScan) PlanFiles(ctx context.Context) ([]ChangelogSc
 	})
 	partitionFilters := planningScan.partitionFiltersForSchema(schema)
 	manifestList, err = planningScan.filterManifestsWithSchemaOptions(
-		manifestList, schema, &acc, partitionFilters,
+		ctx, manifestList, schema, &acc, partitionFilters,
 		/* includeDeleted= */ true)
 	if err != nil {
 		return nil, err
