@@ -5710,12 +5710,9 @@ def go_deps():
         name = "io_etcd_go_etcd_server_v3",
         build_file_proto_mode = "disable_global",
         importpath = "go.etcd.io/etcd/server/v3",
-        patch_args = ["-p1"],
-        patches = [
-            "//build/patches:io_etcd_go_etcd_server_v3.patch",
-        ],
-        sum = "h1:x35jrWnZgsRwMsFsUJIUdT1bvzIz1B+29HjMfRYVN/E=",
-        version = "v3.5.15",
+        replace = "github.com/elioyu-07/tidb4iceberg/server/v3",
+        sum = "h1:X6oaKFSA5YVbD5dh58OjGzfSyulV+3NKmE8PdT8GR9A=",
+        version = "v3.0.0-20261217131213-ac77b311ec5d",
     )
     go_repository(
         name = "io_etcd_go_etcd_tests_v3",

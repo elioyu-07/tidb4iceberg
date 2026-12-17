@@ -389,3 +389,6 @@ replace (
 
 // Iceberg v0.7.0 with an opt-in file budget for local scan planning.
 replace github.com/apache/iceberg-go => github.com/elioyu-07/tidb4iceberg v0.0.0-20261217030357-8d061a01ab32
+
+// Use the v3.5.15 server with the OpenTelemetry gRPC stats handler for Go and Bazel.
+replace go.etcd.io/etcd/server/v3 v3.5.15 => github.com/elioyu-07/tidb4iceberg/server/v3 v3.0.0-20261217131213-ac77b311ec5d
