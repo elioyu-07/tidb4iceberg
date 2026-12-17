@@ -1,0 +1,204 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package showtest
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
+	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/stretchr/testify/require"
+)
+
+func TestIcebergNativeCatalogIsolation(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) { c.Iceberg = config.IcebergCatalog{} })
+	const dataRoot = "s3://fixture-bucket/warehouse"
+	objects, metadata := icebergIsolationFixture(t, dataRoot)
+	var catalogRequests, objectRequests, parquetRequests atomic.Int64
+	objectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		objectRequests.Add(1)
+		object, ok := objects[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, ".parquet") {
+			parquetRequests.Add(1)
+		}
+		w.Header().Set("ETag", fmt.Sprintf("%q", r.URL.Path))
+		http.ServeContent(w, r, r.URL.Path, time.Time{}, bytes.NewReader(object))
+	}))
+	defer objectServer.Close()
+	t.Setenv("AWS_ENDPOINT_URL_S3", objectServer.URL)
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_ACCESS_KEY_ID", "fixture")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+
+	catalogServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		catalogRequests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/test/tables":
+			fmt.Fprint(w, `{"identifiers":[{"namespace":["test"],"name":"orders"}]}`)
+		case "/v1/namespaces/test/tables/orders":
+			err := json.NewEncoder(w).Encode(map[string]any{
+				"metadata-location": dataRoot + "/metadata/v1.metadata.json",
+				"metadata":          metadata,
+			})
+			if err != nil {
+				t.Errorf("encode Iceberg metadata: %v", err)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer catalogServer.Close()
+	originalTransport := http.DefaultTransport
+	transport := catalogServer.Client().Transport.(*http.Transport).Clone()
+	http.DefaultTransport = transport
+	defer func() {
+		http.DefaultTransport = originalTransport
+		transport.CloseIdleConnections()
+	}()
+
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	admin.MustExec("use test")
+	admin.MustExec("create table orders (id bigint primary key, dim int, amount int, confidential int)")
+	admin.MustExec("create table dims (id int primary key, label varchar(10))")
+	admin.MustExec("insert into orders values (1,10,5,100),(2,10,9,200),(3,20,2,300)")
+	admin.MustExec("insert into dims values (10,'first'),(20,'second')")
+	admin.MustExec("create user isolation_reader")
+	admin.MustExec("grant select (id,amount) on test.orders to isolation_reader")
+	admin.MustExec("prepare native_statement from 'select amount from test.orders where id = ?'")
+	admin.MustExec("set @id = 2")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "isolation_reader", Hostname: "%"}, nil, nil, nil))
+
+	const point = "select amount from test.orders where id=2"
+	const join = "select d.label,sum(o.amount) from orders o join dims d on o.dim=d.id group by d.label order by d.label"
+	const group = "select dim,count(*) from orders group by dim order by dim"
+	checkNative := func() [][]string {
+		admin.MustQuery(point).Check(testkit.Rows("9"))
+		admin.MustQuery(join).Check(testkit.Rows("first 14", "second 2"))
+		admin.MustQuery(group).Check(testkit.Rows("10 2", "20 1"))
+		admin.MustQuery("with filtered as (select id from orders where amount>2) select count(*) from filtered").
+			Check(testkit.Rows("2"))
+		admin.MustQuery("execute native_statement using @id").Check(testkit.Rows("9"))
+		reader.MustQuery(point).Check(testkit.Rows("9"))
+		reader.MustGetErrCode("select confidential from test.orders where id=2", mysql.ErrColumnaccessDenied)
+
+		shapes := make([][]string, 0, 3)
+		for _, sql := range []string{point, join, group} {
+			for _, row := range admin.MustQuery("explain format='brief' " + sql).Rows() {
+				// Compare operator, task and access object independently of row estimates.
+				shapes = append(shapes, []string{row[0].(string), row[2].(string), row[3].(string)})
+			}
+		}
+		return shapes
+	}
+
+	admin.MustQuery("show catalogs").Check(testkit.Rows())
+	before := checkNative()
+	require.Zero(t, catalogRequests.Load())
+	require.Zero(t, objectRequests.Load())
+	admin.MustExec(fmt.Sprintf("create catalog isolation_lake using iceberg options (uri='%s', data_root='%s')",
+		catalogServer.URL, dataRoot))
+	admin.MustQuery("show catalogs").Check(testkit.Rows("isolation_lake"))
+	catalogBefore, objectsBefore := catalogRequests.Load(), objectRequests.Load()
+	require.Equal(t, before, checkNative())
+	require.Equal(t, catalogBefore, catalogRequests.Load(), "native queries contacted the external Catalog")
+	require.Equal(t, objectsBefore, objectRequests.Load(), "native queries contacted object storage")
+
+	// A successful external read must reach both counters and open real Parquet data.
+	admin.MustQuery("select id,title from isolation_lake.test.orders order by id").Check(testkit.Rows("1 red", "2 <nil>"))
+	require.Greater(t, catalogRequests.Load(), catalogBefore)
+	require.Greater(t, objectRequests.Load(), objectsBefore)
+	require.Positive(t, parquetRequests.Load())
+}
+
+func icebergIsolationFixture(t *testing.T, root string) (map[string][]byte, table.Metadata) {
+	t.Helper()
+	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
+	source, _ := makeIcebergScanFixture(t, warehouse)
+	files, err := source.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	const snapshotID int64 = 1
+	sequence := int64(1)
+	objects := make(map[string][]byte)
+	put := func(name string, contents []byte) string {
+		location := root + "/" + name
+		parsed, err := url.Parse(location)
+		require.NoError(t, err)
+		objects["/"+parsed.Host+parsed.Path] = contents
+		return location
+	}
+
+	snapshot := *source.CurrentSnapshot()
+	snapshot.SnapshotID, snapshot.SequenceNumber = snapshotID, sequence
+	snapshot.ParentSnapshotID = nil
+	spec, schema := source.Spec(), source.Schema()
+	var entries []iceberg.ManifestEntry
+	for i, task := range files {
+		file := task.File
+		local, err := url.Parse(file.FilePath())
+		require.NoError(t, err)
+		data, err := os.ReadFile(local.Path)
+		require.NoError(t, err)
+		location := put(fmt.Sprintf("data/%d.parquet", i), data)
+		builder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, location, iceberg.ParquetFile,
+			file.Partition(), nil, nil, file.Count(), int64(len(data)))
+		require.NoError(t, err)
+		entries = append(entries, iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshot.SnapshotID, builder.Build()).Build())
+	}
+	var manifest, list bytes.Buffer
+	manifestName := "metadata/manifest.avro"
+	manifestFile, err := iceberg.WriteManifest(root+"/"+manifestName, &manifest, 2, spec, schema, snapshotID, entries)
+	require.NoError(t, err)
+	put(manifestName, manifest.Bytes())
+	require.NoError(t, iceberg.WriteManifestList(2, &list, snapshotID, nil, &sequence, 0, []iceberg.ManifestFile{manifestFile}))
+	snapshot.ManifestList = put("metadata/snapshot.avro", list.Bytes())
+
+	base, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, root, iceberg.Properties{"format-version": "2"})
+	require.NoError(t, err)
+	builder, err := table.MetadataBuilderFromBase(base, "")
+	require.NoError(t, err)
+	require.NoError(t, builder.AddSnapshot(&snapshot))
+	require.NoError(t, builder.SetSnapshotRef(table.MainBranch, snapshotID, table.BranchRef))
+	metadata, err := builder.Build()
+	require.NoError(t, err)
+	return objects, metadata
+}
