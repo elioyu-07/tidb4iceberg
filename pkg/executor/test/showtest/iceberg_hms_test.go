@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -116,9 +118,14 @@ func TestIcebergHiveMetastoreSQL(t *testing.T) {
 
 func setupIcebergHiveMetastore(t testing.TB, versioned bool) (*testkit.TestKit, *hiveMetastoreFixture, *atomic.Int64, kv.Storage) {
 	t.Helper()
+	return setupSizedIcebergHiveMetastore(t, versioned, 2)
+}
+
+func setupSizedIcebergHiveMetastore(t testing.TB, versioned bool, rows int) (*testkit.TestKit, *hiveMetastoreFixture, *atomic.Int64, kv.Storage) {
+	t.Helper()
 	const root = "s3://fixture-bucket/warehouse"
 	const metadataName = "/metadata/v1.metadata.json"
-	objects, metadata, next := icebergVersionedFixture(t, root, versioned)
+	objects, metadata, next := icebergSizedFixture(t, root, versioned, rows)
 	encoded, err := json.Marshal(metadata)
 	require.NoError(t, err)
 	objects["/fixture-bucket/warehouse"+metadataName] = encoded
@@ -194,23 +201,43 @@ func TestIcebergHiveMetastoreStatementSnapshot(t *testing.T) {
 // BenchmarkTiLakeExternalBoundary compares the same native and Iceberg queries
 // before and after changing the scan boundary. Network endpoints are local.
 func BenchmarkTiLakeExternalBoundary(b *testing.B) {
+	const readSQL = "select title from hms_lake.test.orders where id > 0"
+	peakPattern := regexp.MustCompile(`peak_arrow_bytes: ([0-9]+)`)
 	for _, tc := range []struct {
-		name, sql string
-		rows      int
-		firstOnly bool
+		name, sql    string
+		expectedRows int
+		fixtureRows  int
+		firstOnly    bool
 	}{
-		{"native-plan", "explain select label from test.hms_dimension where id > 0", 0, false},
-		{"iceberg-plan", "explain select title from hms_lake.test.orders where id > 0", 0, false},
-		{"iceberg-first-batch", "select title from hms_lake.test.orders where id > 0", 2, true},
-		{"iceberg-drain", "select title from hms_lake.test.orders where id > 0", 2, false},
+		{"native-plan", "explain select label from test.hms_dimension where id > 0", 0, 2, false},
+		{"iceberg-plan", "explain " + readSQL, 0, 2, false},
+		{"iceberg-first-batch", readSQL, 2, 2, true},
+		{"iceberg-drain", readSQL, 2, 2, false},
+		{"iceberg-dense-first", readSQL, 32768, 32768, true},
+		{"iceberg-dense-drain", readSQL, 32768, 32768, false},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			admin, hive, objects, _ := setupIcebergHiveMetastore(b, false)
+			admin, hive, objects, _ := setupSizedIcebergHiveMetastore(b, false, tc.fixtureRows)
 			admin.MustQuery(tc.sql)
+			var peak uint64
+			if tc.expectedRows > 0 {
+				info := admin.MustQuery("explain analyze " + tc.sql).String()
+				matches := peakPattern.FindStringSubmatch(info)
+				if len(matches) != 2 {
+					b.Fatalf("scan did not report Arrow peak: %s", info)
+				}
+				var err error
+				peak, err = strconv.ParseUint(matches[1], 10, 64)
+				if err != nil || peak == 0 {
+					b.Fatalf("invalid peak Arrow bytes: %v (%v)", peak, err)
+				}
+			}
 			beforeHMS, beforeS3 := hive.requests.Load(), objects.Load()
+			var first time.Duration
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
+				start := time.Now()
 				rs, err := admin.ExecWithContext(b.Context(), tc.sql)
 				if err != nil {
 					b.Fatal(err)
@@ -224,14 +251,26 @@ func BenchmarkTiLakeExternalBoundary(b *testing.B) {
 						break
 					}
 				}
+				if tc.firstOnly {
+					first += time.Since(start)
+				}
 				closeErr := rs.Close()
-				if err != nil || closeErr != nil || tc.rows != 0 && rows != tc.rows {
+				wrong := tc.expectedRows != 0 && (rows == 0 || rows > tc.expectedRows || !tc.firstOnly && rows != tc.expectedRows)
+				if err != nil || closeErr != nil || wrong {
 					b.Fatalf("rows=%d; read: %v; close: %v", rows, err, closeErr)
 				}
 			}
 			b.StopTimer()
 			b.ReportMetric(float64(hive.requests.Load()-beforeHMS)/float64(b.N), "hms/op")
 			b.ReportMetric(float64(objects.Load()-beforeS3)/float64(b.N), "s3/op")
+			if peak != 0 {
+				b.ReportMetric(float64(peak), "peak-arrow-B")
+				if tc.firstOnly {
+					b.ReportMetric(float64(first.Nanoseconds())/float64(b.N), "ns/first")
+				} else {
+					b.ReportMetric(float64(tc.expectedRows*b.N)/b.Elapsed().Seconds(), "rows/s")
+				}
+			}
 		})
 	}
 }

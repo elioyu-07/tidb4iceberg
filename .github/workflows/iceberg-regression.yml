@@ -25,6 +25,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+      - name: Check external scan dependency boundaries
+        run: go run ./tests/iceberg/check_scan_boundary.go
       - name: Test Iceberg smoke report parsing
         run: python -m unittest discover -s tests/iceberg -p test_readonly_smoke.py
       - name: Generate Spark reference
@@ -54,5 +56,5 @@ jobs:
             ./pkg/util/chunk ./pkg/icebergcatalog
       - name: Compare SQL rows and exercise failures
         run: |
-          go test -tags=intest -count=1 -v -run '^(TestIceberg|TestCatalogReadOnlyOrigin|TestNativeRollup$|TestRollupExpand$)' \
-            ./pkg/config ./pkg/icebergcatalog ./pkg/executor/join ./pkg/executor/test/showtest ./pkg/planner/core
+          go test -tags=intest -count=1 -v -run '^(TestExternal|TestIceberg|TestCatalogReadOnlyOrigin|TestNativeRollup$|TestRollupExpand$)' \
+            ./pkg/config ./pkg/icebergcatalog ./pkg/executor/join ./pkg/executor/test/showtest ./pkg/planner/core ./pkg/privilege

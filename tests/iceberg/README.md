@@ -21,6 +21,27 @@ TILAKE_ICEBERG_FIXTURE_DIR="$fixture_dir" go test -tags=intest -count=1 -v \
 
 Iceberg prepared statements resolve Catalog metadata at each execution and bypass the plan cache. Explicit transactions and locking reads return the autocommit SELECT error. Registered tables are tested with anonymous and authenticated Catalogs. Object storage coverage uses a local S3-compatible HTTP fixture.
 
+## External scan contract
+
+The SQL path is exercised with a separate in-memory reader that has no Iceberg
+dependency. Its tests cover final SQL predicates, projection, mixed joins,
+ordinary counts, early close, cancellation, errors, and grant isolation. The
+dependency guard permits Iceberg-specific Catalog administration and inspection
+at their compatibility entry points; shared planning and batch execution must
+not import the SDK.
+
+```sh
+go run ./tests/iceberg/check_scan_boundary.go
+go test -tags=intest -count=1 -run '^TestExternal' ./pkg/executor/test/showtest ./pkg/privilege
+GOMAXPROCS=4 go test -tags=intest -run '^$' -bench '^BenchmarkTiLakeExternalBoundary$'   -benchtime=60x -count=5 ./pkg/executor/test/showtest
+```
+
+The benchmark uses loopback HMS and S3 fixtures, with 2-row and 32,768-row
+external scans. It reports planning workload wall time and allocations, first
+batch latency, drain throughput, Arrow peak, and request counts. Compare
+identical fixtures, runtime settings, and hardware; these are not production
+cluster measurements.
+
 ## UUID, fixed bytes, and nested values
 
 See [UUID, fixed bytes, and nested values](../../docs/iceberg.md#uuid-fixed-bytes-and-nested-values) in the Iceberg guide.

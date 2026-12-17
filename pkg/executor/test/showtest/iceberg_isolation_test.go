@@ -187,8 +187,21 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 
 func icebergVersionedFixture(t testing.TB, root string, includeSecond bool) (map[string][]byte, table.Metadata, table.Metadata) {
 	t.Helper()
+	return icebergSizedFixture(t, root, includeSecond, 2)
+}
+
+func icebergSizedFixture(t testing.TB, root string, includeSecond bool, rows int) (map[string][]byte, table.Metadata, table.Metadata) {
+	t.Helper()
 	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
-	first, second := makeIcebergScanFixture(t, warehouse)
+	ids, titles, valid := []int64{1, 2}, []string{"red", ""}, []bool{true, false}
+	if rows > 2 {
+		ids, titles, valid = make([]int64, rows), make([]string, rows), nil
+		for i := range rows {
+			ids[i] = 1 + int64(i%2)
+			titles[i] = "dense test row"
+		}
+	}
+	first, second := makeIcebergScanFixtureWithRows(t, warehouse, ids, titles, valid)
 	objects := make(map[string][]byte)
 	put := func(name string, contents []byte) string {
 		location := root + "/" + name
