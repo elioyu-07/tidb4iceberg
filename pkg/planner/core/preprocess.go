@@ -1801,6 +1801,9 @@ func (p *preprocessor) resolveHostExternalTable(tn *ast.TableName, catalog scana
 		if binding.Read == nil {
 			return errors.New("external catalog returned no bound reader")
 		}
+		if !privilege.IsExternalGrantNamespace(binding.PrivilegeDB) || !privilege.IsExternalTableGrantKey(binding.PrivilegeKey) {
+			return errors.New("external catalog returned no valid authorization identity")
+		}
 		if p.externalTables == nil {
 			p.externalTables = make(map[[2]string]scanapi.Binding)
 		}

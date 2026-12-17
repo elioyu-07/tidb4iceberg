@@ -742,7 +742,7 @@ func (p *PhysicalHashJoin) explainInfo(normalized bool) string {
 		}
 	}
 	if !normalized {
-		buffer.WriteString(p.explainIcebergJoinSavings())
+		buffer.WriteString(p.explainExternalJoinSavings())
 	}
 	return buffer.String()
 }
@@ -1012,7 +1012,7 @@ func explainNormalizedByItems(buffer *bytes.Buffer, byItems []*util.ByItems) *by
 	return buffer
 }
 
-// ExplainID uses the Iceberg scan's access method and storage source in EXPLAIN.
+// ExplainID uses the external scan's access method and storage source in EXPLAIN.
 func (p *PhysicalMemTable) ExplainID() fmt.Stringer {
 	if p.ExternalRead == nil {
 		return p.BasePhysicalPlan.ExplainID()
@@ -1025,7 +1025,7 @@ func (p *PhysicalMemTable) ExplainID() fmt.Stringer {
 		if p.SCtx() == nil || !p.SCtx().GetSessionVars().StmtCtx.IgnoreExplainIDSuffix {
 			name += "_" + strconv.Itoa(p.ID())
 		}
-		return name + " [iceberg]"
+		return name + " [" + p.externalSourceName() + "]"
 	})
 }
 

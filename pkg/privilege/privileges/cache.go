@@ -1638,9 +1638,9 @@ func (p *MySQLPrivilege) RequestVerification(activeRoles []*auth.RoleIdentity, u
 		return true
 	}
 
-	// A SQL-managed Iceberg namespace accepts global privileges and its
-	// UUID-bound table grants. Local database wildcard grants cannot cover it.
-	if !strings.HasPrefix(db, privilege.IcebergCatalogGrantDBPrefix) {
+	// An external namespace accepts global privileges and its
+	// identity-bound table grants. Local database wildcard grants cannot cover it.
+	if !privilege.IsExternalGrantNamespace(db) {
 		for _, r := range roleList {
 			dbRecord := p.matchDB(r.Username, r.Hostname, db)
 			if dbRecord != nil {
@@ -1703,7 +1703,7 @@ func (p *MySQLPrivilege) DBIsVisible(user, host, db string) bool {
 	if item, exists := p.tablesPriv.Get(itemTablesPriv{username: user}); exists {
 		for _, record := range item.data {
 			if record.baseRecord.match(user, host) &&
-				strings.EqualFold(record.DB, db) && !strings.HasPrefix(record.TableName, privilege.IcebergTableGrantPrefix) {
+				strings.EqualFold(record.DB, db) && !privilege.IsExternalTableGrantKey(record.TableName) {
 				if record.TablePriv != 0 || record.ColumnPriv != 0 {
 					return true
 				}

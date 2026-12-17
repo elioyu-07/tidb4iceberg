@@ -192,7 +192,7 @@ func (p PhysicalIndexScan) Init(ctx base.PlanContext, offset int) *PhysicalIndex
 func (p PhysicalMemTable) Init(ctx base.PlanContext, stats *property.StatsInfo, offset int) *PhysicalMemTable {
 	tp := plancodec.TypeMemTableScan
 	if p.ExternalRead != nil {
-		tp = plancodec.TypeIcebergScan
+		tp = plancodec.TypeExternalScan
 	}
 	p.BasePhysicalPlan = physicalop.NewBasePhysicalPlan(ctx, tp, &p, offset)
 	p.SetStats(stats)

@@ -64,7 +64,7 @@ type LogicalMemTable struct {
 func (p LogicalMemTable) Init(ctx base.PlanContext, offset int) *LogicalMemTable {
 	tp := plancodec.TypeMemTableScan
 	if p.ExternalRead != nil {
-		tp = plancodec.TypeIcebergScan
+		tp = plancodec.TypeExternalScan
 	}
 	p.BaseLogicalPlan = NewBaseLogicalPlan(ctx, tp, &p, offset)
 	return &p

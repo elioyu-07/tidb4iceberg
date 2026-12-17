@@ -95,13 +95,20 @@ func (p *PhysicalMemTable) ExternalScanPlanner() scanapi.Planner {
 	return nil
 }
 
-// explainIcebergJoinSavings exposes the same inputs used by the physical
+func (p *PhysicalMemTable) externalSourceName() string {
+	if read, ok := p.ExternalRead.(scanapi.BoundTable); ok && read.SourceName() != "" {
+		return read.SourceName()
+	}
+	return "external"
+}
+
+// explainExternalJoinSavings exposes the same inputs used by the physical
 // cost model; this is an estimate, not an execution counter.
-func (p *PhysicalHashJoin) explainIcebergJoinSavings() string {
+func (p *PhysicalHashJoin) explainExternalJoinSavings() string {
 	scan, savings := p.externalJoinSavings()
 	if scan == nil {
 		return ""
 	}
 	_, bytes, _ := scan.externalScanCostInputs()
-	return fmt.Sprintf(", iceberg candidate pruning: est_saved_files: %.0f, est_saved_bytes: %.0f, wait_cost_bytes: %.0f", savings.FilesSaved, bytes*savings.CostByteFraction(), savings.WaitBytes)
+	return fmt.Sprintf(", %s candidate pruning: est_saved_files: %.0f, est_saved_bytes: %.0f, wait_cost_bytes: %.0f", scan.externalSourceName(), savings.FilesSaved, bytes*savings.CostByteFraction(), savings.WaitBytes)
 }

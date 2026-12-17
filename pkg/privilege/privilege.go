@@ -26,12 +26,6 @@ import (
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
 
-// IcebergTableGrantPrefix marks UUID-bound entries in mysql.tables_priv.
-const IcebergTableGrantPrefix = "\x00#:"
-
-// IcebergCatalogGrantDBPrefix reserves a privilege scope for external namespaces.
-const IcebergCatalogGrantDBPrefix = "\x00#c:"
-
 // IcebergCatalogAdmin authorizes SQL-managed catalog configuration.
 const IcebergCatalogAdmin = "ICEBERG_CATALOG_ADMIN"
 

@@ -19,10 +19,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/internal/externaltabletest"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/stretchr/testify/require"
@@ -45,6 +49,8 @@ func TestExternalScanWithoutIceberg(t *testing.T) {
 	tk.MustQueryWithContext(ctx, "select /*+ HASH_JOIN(n,m) */ m.label from test.orders n join memory_lake.test.orders m on n.id=m.id").Check(testkit.Rows("two"))
 	tk.MustQueryWithContext(ctx, "select count(*)"+scan).Check(testkit.Rows("2"))
 	plan := tk.MustQueryWithContext(ctx, "explain select count(*)"+scan).String()
+	require.Contains(t, plan, "[memory]")
+	require.NotContains(t, plan, "[iceberg]")
 	require.NotContains(t, plan, "metadata count candidate")
 	before := catalog.Bind.Load()
 	tk.MustQueryWithContext(ctx, "select count(*) from memory_lake.test.orders a cross join memory_lake.TEST.ORDERS b").Check(testkit.Rows("4"))
@@ -132,4 +138,48 @@ func TestExternalIncompleteEvidenceFallback(t *testing.T) {
 		tk.MustQueryWithContext(ctx, join).Check(testkit.Rows("2"))
 		require.NotContains(t, tk.MustQueryWithContext(ctx, "explain analyze "+join).String(), "candidate pruning")
 	}
+}
+
+func TestExternalGrantScopeAndPreparedRevocation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	admin.MustExec("create table test.orders (id bigint primary key)")
+	admin.MustExec("create user memory_reader")
+	admin.MustExec("grant select on test.* to memory_reader")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "memory_reader", Hostname: "%"}, nil, nil, nil))
+
+	catalog := &externaltabletest.Catalog{Source: "one"}
+	ctx := externalTestContext(t, catalog)
+	ctx = scanapi.WithReadCatalog(ctx, "other_memory", &externaltabletest.Catalog{Source: "two"})
+	const query = "select count(*) from memory_lake.test.orders"
+	checkDenied := func(sql string) {
+		rs, err := reader.ExecWithContext(ctx, sql)
+		if rs != nil {
+			require.NoError(t, rs.Close())
+		}
+		require.Error(t, err)
+		sqlError, ok := errors.Cause(err).(*terror.Error)
+		require.Truef(t, ok, "%v", err)
+		require.Equal(t, uint16(mysql.ErrTableaccessDenied), terror.ToSQLError(sqlError).Code)
+	}
+	reader.MustQuery("select count(*) from test.orders").Check(testkit.Rows("0"))
+	checkDenied(query)
+	grant, err := catalog.BindCurrent(ctx, scanapi.ReadName{Namespace: pmodel.NewCIStr("test"), Table: pmodel.NewCIStr("orders")})
+	require.NoError(t, err)
+	// The test-only source does not expose SQL DDL. Seed the same persisted
+	// grant record that the Iceberg GRANT/REVOKE SQL tests exercise.
+	admin.MustExec("insert into mysql.tables_priv (Host,DB,User,Table_name,Table_priv) values ('%',?,'memory_reader',?,'Select')",
+		grant.PrivilegeDB, grant.PrivilegeKey)
+	admin.MustExec("flush privileges")
+	reader.MustQueryWithContext(ctx, query).Check(testkit.Rows("2"))
+	checkDenied("select count(*) from other_memory.test.orders")
+	_, err = reader.ExecWithContext(ctx, "prepare memory_stmt from '"+query+"'")
+	require.NoError(t, err)
+	reader.MustQueryWithContext(ctx, "execute memory_stmt").Check(testkit.Rows("2"))
+	admin.MustExec("delete from mysql.tables_priv where DB=? and User='memory_reader' and Table_name=?", grant.PrivilegeDB, grant.PrivilegeKey)
+	admin.MustExec("flush privileges")
+	checkDenied("execute memory_stmt")
+	reader.MustQuery("select count(*) from test.orders").Check(testkit.Rows("0"))
 }

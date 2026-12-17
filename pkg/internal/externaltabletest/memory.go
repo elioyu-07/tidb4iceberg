@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 )
@@ -39,13 +40,15 @@ type Catalog struct {
 	Started                            chan struct{}
 	FailOpen, FailRead                 bool
 	IncompleteEvidence                 bool
+	Source                             string
 }
 
 func (c *Catalog) Key(n scanapi.ReadName) string { return n.Namespace.L + "." + n.Table.L }
 
 func (c *Catalog) BindCurrent(_ context.Context, n scanapi.ReadName) (scanapi.Binding, error) {
 	c.Bind.Add(1)
-	grant := scanapi.Binding{PrivilegeDB: "\x00#c:memory-test", PrivilegeKey: "\x00#:memory-orders"}
+	scope := privilege.ExternalNamespaceGrantDB("memory-test", c.Source, n.Namespace.L)
+	grant := scanapi.Binding{PrivilegeDB: scope, PrivilegeKey: privilege.ExternalTableGrantKey(scope, "memory-orders")}
 	if c.Key(n) != "test.orders" {
 		grant.PrivilegeKey = ""
 		return grant, errors.New("unknown memory table")
@@ -55,6 +58,8 @@ func (c *Catalog) BindCurrent(_ context.Context, n scanapi.ReadName) (scanapi.Bi
 }
 
 type bound struct{ owner *Catalog }
+
+func (bound) SourceName() string { return "memory" }
 
 func (b bound) TableInfo() (*model.TableInfo, error) {
 	return &model.TableInfo{ID: -307, Name: pmodel.NewCIStr("orders"), State: model.StatePublic, Columns: []*model.ColumnInfo{

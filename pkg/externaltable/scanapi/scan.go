@@ -31,6 +31,7 @@ import (
 // not resolve "current" again while constructing a planner or opening a scan.
 type BoundTable interface {
 	TableInfo() (*model.TableInfo, error)
+	SourceName() string
 	NewScanPlanner(ctx context.Context, joinInput bool) Planner
 }
 

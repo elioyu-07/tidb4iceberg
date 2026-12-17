@@ -13,6 +13,7 @@ go_library(
         "//pkg/meta/model",
         "//pkg/parser/model",
         "//pkg/parser/mysql",
+        "//pkg/privilege",
         "//pkg/types",
         "//pkg/util/chunk",
     ],

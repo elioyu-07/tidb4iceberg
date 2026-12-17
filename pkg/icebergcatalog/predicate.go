@@ -32,6 +32,9 @@ import (
 	"github.com/pingcap/tipb/go-tipb"
 )
 
+// SourceName is the compatibility label used in EXPLAIN.
+func (*ScanSource) SourceName() string { return "iceberg" }
+
 // NewScanPlanner creates independent predicate state for this relation.
 func (s *ScanSource) NewScanPlanner(ctx context.Context, joinInput bool) scanapi.Planner {
 	return &icebergPredicateExtractor{ctx: ctx, source: s, joinInput: joinInput}

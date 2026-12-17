@@ -41,8 +41,11 @@ const (
 	TypeTableScan = "TableScan"
 	// TypeMemTableScan is the type of TableScan.
 	TypeMemTableScan = "MemTableScan"
-	// TypeIcebergScan is a root task over a pinned Iceberg snapshot.
-	TypeIcebergScan = "IcebergScan"
+	// TypeExternalScan is a root task over a bound external table version.
+	// Retain the old codec name and ID for stored/normalized plans.
+	TypeExternalScan = "IcebergScan"
+	// TypeIcebergScan is the legacy name of TypeExternalScan.
+	TypeIcebergScan = TypeExternalScan
 	// TypeUnionScan is the type of UnionScan.
 	TypeUnionScan = "UnionScan"
 	// TypeIdxScan is the type of IndexScan.
@@ -239,7 +242,7 @@ func TypeStringToPhysicalID(tp string) int {
 		return typeTableScanID
 	case TypeMemTableScan:
 		return typeMemTableScanID
-	case TypeIcebergScan:
+	case TypeExternalScan:
 		return typeIcebergScanID
 	case TypeUnionScan:
 		return typeUnionScanID
@@ -372,7 +375,7 @@ func PhysicalIDToTypeString(id int) string {
 	case typeMemTableScanID:
 		return TypeMemTableScan
 	case typeIcebergScanID:
-		return TypeIcebergScan
+		return TypeExternalScan
 	case typeUnionScanID:
 		return TypeUnionScan
 	case typeIdxScanID:
