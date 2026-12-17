@@ -1,22 +1,16 @@
 ---
-name: "\U0001F41B Bug Report"
-about: As a User, I want to report a Bug.
-labels: type/bug
+name: Bug report
+about: Report unexpected TiLake behavior
 ---
 
-## Bug Report
+## Version and environment
 
-Please answer these questions before submitting your issue. Thanks!
+Paste the output of `SELECT tidb_version();` and include the TiLake commit if available. For an Iceberg query, identify the Catalog type, Iceberg format version, object storage, and relevant snapshot ID.
 
-### 1. Minimal reproduce step (Required)
+## Reproduction
 
-<!-- a step by step guide for reproducing the bug. -->
+Provide the smallest SQL and table setup that reproduce the issue. Include the schema, partition spec or plan when it helps. Remove credentials, private endpoints and customer data.
 
-### 2. What did you expect to see? (Required)
+## Expected and actual behavior
 
-### 3. What did you see instead (Required)
-
-### 4. What is your TiDB version? (Required)
-
-<!-- Paste the output of SELECT tidb_version() -->
-
+Describe the expected result, the actual result or error, and whether the same issue occurs with a native TiDB table.

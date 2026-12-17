@@ -1,8 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: TiDB Forum
-    url: https://ask.pingcap.com/
-    about: Ask a question on the TiDB Forum
-  - name: TiDB Forum(Chinese)
-    url: https://asktug.com/
-    about: Ask a question on the TiDB user group (Chinese)
+  - name: TiLake Iceberg guide
+    url: https://github.com/elioyu-07/tidb4iceberg/blob/tilake/docs/iceberg.md
+    about: Find configuration and SQL examples for REST and Hive Metastore Catalogs.

@@ -1,7 +1,12 @@
 ---
-name: "\U0001F680 Enhancement"
-about: As a TiDB developer, I want to make an enhancement.
-labels: type/enhancement
+name: Enhancement
+about: Improve an existing TiLake capability
 ---
 
-## Enhancement
+## Current behavior
+
+Describe the existing command, query or workflow and what limits it today.
+
+## Proposed behavior
+
+Describe the change and a concrete example. For a performance issue, include a reproducible query, plan and comparable measurements where available.

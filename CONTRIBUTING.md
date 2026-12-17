@@ -1,3 +1,12 @@
-# Contributing Guide
+# Contribute to TiLake
 
-See the [Contributing Guide](https://github.com/pingcap/community/blob/master/contributors/README.md) in the [community](https://github.com/pingcap/community) repository.
+TiLake builds on TiDB. Use this repository for Iceberg integration changes and refer to the [TiDB development guide](https://pingcap.github.io/tidb-dev-guide/) when working on shared TiDB code.
+
+## Reproduce and verify a change
+
+1. Start from the `tilake` branch and use the toolchain versions in [go.mod](go.mod) and [.bazelversion](.bazelversion).
+2. Write down the affected SQL and expected behavior. For an Iceberg issue, include the Catalog type, snapshot, schema or partition spec, and actual result where relevant.
+3. Follow the [development rules](AGENTS.md) for the affected code. Use the [Iceberg regression guide](tests/iceberg/README.md) for SQL and Spark comparisons. Changes to shared SQL paths also need the affected native TiDB regression checks.
+4. In the pull request, report which commands ran, their results, and any compatibility or test limitations. See the [Iceberg workflow](.github/workflows/iceberg-regression.yml) for the checks run by this repository.
+
+Use the [issue tracker](https://github.com/elioyu-07/tidb4iceberg/issues) for bugs and proposals. See the [security policy](SECURITY.md) for vulnerability reports and the [code of conduct](CODE_OF_CONDUCT.md) for community expectations.
