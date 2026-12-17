@@ -1745,6 +1745,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 }
 
 func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog) error {
+	const snapshotReason = "Iceberg table uses a statement snapshot"
 	stmt := p.root
 	if explain, ok := stmt.(*ast.ExplainStmt); ok {
 		stmt = explain.Stmt
@@ -1761,7 +1762,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		if tn.TableSample != nil || len(tn.PartitionNames) > 0 || len(tn.IndexHints) > 0 {
 			return errors.New("Iceberg scans do not support TABLESAMPLE, PARTITION, or index hints")
 		}
-		vars.StmtCtx.SetSkipPlanCache("Iceberg table uses a statement snapshot")
+		vars.StmtCtx.SetSkipPlanCache(snapshotReason)
 		scanTable = true
 	case *ast.ShowStmt:
 		switch x.Tp {
@@ -1797,6 +1798,9 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	resolved := &resolve.TableNameW{
 		TableName: tn, ExternalPrivilegeKey: source.PrivilegeKey, ExternalPrivilegeDB: cfg.PrivilegeDB,
 	}
+	if scanTable || showSnapshots || showMetadata {
+		p.resolveCtx.RequireRebind(snapshotReason)
+	}
 	if showSnapshots {
 		resolved.Snapshots = icebergSnapshots(source)
 		p.resolveCtx.AddTableName(resolved)
@@ -1818,13 +1822,16 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		p.resolveCtx.AddTableName(resolved)
 		return nil
 	}
-	info, err := source.TableInfo()
-	if err != nil {
-		return err
-	}
-	resolved.TableInfo = info
 	if scanTable {
-		resolved.IcebergScan = source
+		if err := resolved.BindExternalRead(source); err != nil {
+			return err
+		}
+	} else {
+		info, err := source.TableInfo()
+		if err != nil {
+			return err
+		}
+		resolved.TableInfo = info
 	}
 	p.resolveCtx.AddTableName(resolved)
 	return nil

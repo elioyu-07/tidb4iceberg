@@ -32,9 +32,25 @@ type TableNameW struct {
 	// ExternalPrivilegeKey identifies an Iceberg table for SELECT checks.
 	ExternalPrivilegeKey string
 	ExternalPrivilegeDB  string
-	IcebergScan          any
+	ExternalRead         ExternalTableRead
 	IcebergMetadata      any // Pinned source for SHOW ICEBERG metadata.
 	Snapshots            []Snapshot
+}
+
+// ExternalTableRead describes a read bound to a particular external table version.
+type ExternalTableRead interface {
+	TableInfo() (*model.TableInfo, error)
+}
+
+// BindExternalRead records the reader and the schema it exposes for this statement.
+func (t *TableNameW) BindExternalRead(read ExternalTableRead) error {
+	info, err := read.TableInfo()
+	if err != nil {
+		return err
+	}
+	t.TableInfo = info
+	t.ExternalRead = read
+	return nil
 }
 
 // Snapshot is a retained external table version displayed by SHOW SNAPSHOTS.
@@ -82,7 +98,8 @@ func (n *NodeW) GetResolveContext() *Context {
 
 // Context is used to store the context and result of resolving AST tree.
 type Context struct {
-	tableNames map[*ast.TableName]*TableNameW
+	tableNames   map[*ast.TableName]*TableNameW
+	rebindReason string
 }
 
 // NewContext creates a Context.
@@ -110,15 +127,16 @@ func (c *Context) GetTableNames() map[*ast.TableName]*TableNameW {
 	return c.tableNames
 }
 
-// UsesIcebergSnapshots reports whether the resolved statement scans or lists Iceberg snapshots.
-func (c *Context) UsesIcebergSnapshots() bool {
+// RequireRebind marks the resolved statement as valid for one execution.
+func (c *Context) RequireRebind(reason string) {
+	c.rebindReason = reason
+}
+
+// RebindReason reports why a statement must refresh its bindings on each
+// execution and bypass caches that would reuse those bindings.
+func (c *Context) RebindReason() string {
 	if c == nil {
-		return false
+		return ""
 	}
-	for _, table := range c.tableNames {
-		if table.IcebergScan != nil || table.IcebergMetadata != nil || table.Snapshots != nil {
-			return true
-		}
-	}
-	return false
+	return c.rebindReason
 }

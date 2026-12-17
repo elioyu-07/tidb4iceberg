@@ -28,15 +28,33 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tipb/go-tipb"
 )
+
+// buildExternalDataSource attaches the provider's bound reader to its scan plan.
+func (b *PlanBuilder) buildExternalDataSource(ctx context.Context, resolved *resolve.TableNameW) (base.LogicalPlan, error) {
+	source, ok := resolved.ExternalRead.(*icebergcatalog.ScanSource)
+	if !ok {
+		return nil, fmt.Errorf("unsupported external scan binding %T", resolved.ExternalRead)
+	}
+	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+	b.visitInfo = append(b.visitInfo, visitInfo{
+		privilege: mysql.SelectPriv, db: resolved.ExternalPrivilegeDB, table: resolved.TableInfo.Name.O,
+		icebergKey: resolved.ExternalPrivilegeKey,
+		err:        plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, resolved.Name.O),
+	})
+	return b.buildMemTable(ctx, resolved.Schema, resolved.TableInfo, source)
+}
 
 type icebergPredicateExtractor struct {
 	ctx                context.Context
