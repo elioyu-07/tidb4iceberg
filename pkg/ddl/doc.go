@@ -15,7 +15,7 @@
 // Package ddl is the core of TiDB DDL layer. It is used to manage the schema of
 // TiDB Cluster.
 //
-// TiDB executes using the Online DDL algorithm, see docs/design/2018-10-08-online-DDL.md
+// TiDB executes using the Online DDL algorithm, see https://github.com/pingcap/tidb/blob/8b857efa20363d50a8fa2ea7dd9809a85a61b115/docs/design/2018-10-08-online-DDL.md
 // for more details.
 //
 // DDL maintains the following invariant:

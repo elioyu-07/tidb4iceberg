@@ -33,7 +33,7 @@ import (
 // if the write is success and the file wasn't deleted, no other `conditionalPut`
 // over the same file was success.
 //
-// For more details, check docs/design/2024-10-11-put-and-verify-transactions-for-external-storages.md.
+// For more details, check https://github.com/pingcap/tidb/blob/8b857efa20363d50a8fa2ea7dd9809a85a61b115/docs/design/2024-10-11-put-and-verify-transactions-for-external-storages.md
 type conditionalPut struct {
 	// Target is the target file of this txn.
 	// There shouldn't be other files shares this prefix with this file, or the txn will fail.

@@ -626,7 +626,7 @@ func TestValidateWithRelaxedValidation(t *testing.T) {
 func TestInstanceConfigHasMatchingSysvar(t *testing.T) {
 	// This tests that each item in [instance] has a sysvar of the same name.
 	// The whole point of moving items to [instance] is to unify the name between
-	// config and sysvars. See: docs/design/2021-12-08-instance-scope.md#introduction
+	// config and sysvars. See: https://github.com/pingcap/tidb/blob/8b857efa20363d50a8fa2ea7dd9809a85a61b115/docs/design/2021-12-08-instance-scope.md#introduction
 	cfg, err := config.GetJSONConfig()
 	require.NoError(t, err)
 	var v any

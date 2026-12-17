@@ -177,7 +177,7 @@ This option is instrumental in handling session events.
 
 ### Authentication Plugin
 
-It is possible to implement authentication plugins for TiDB using the extension framework. The framework allows TiDB users to create their own authentication and privilege verification schemes. See `docs/design/2024-05-10-extension-authentication-plugin.md` for design.
+It is possible to implement authentication plugins for TiDB using the extension framework. The framework allows TiDB users to create their own authentication and privilege verification schemes. See [the upstream authentication plugin design](https://github.com/pingcap/tidb/blob/8b857efa20363d50a8fa2ea7dd9809a85a61b115/docs/design/2024-05-10-extension-authentication-plugin.md) for design.
 
 See below for a basic example:
 

@@ -1,6 +1,6 @@
 # Contribute to TiLake
 
-TiLake builds on TiDB. Use this repository for Iceberg integration changes and refer to the [TiDB development guide](https://pingcap.github.io/tidb-dev-guide/) when working on shared TiDB code.
+TiLake builds on TiDB. Use this repository for Iceberg integration changes and refer to the [TiDB development guide](https://pingcap.github.io/tidb-dev-guide/) when working on shared TiDB code. See the [shared TiDB design references](docs/design/README.md) for planner, privilege, and storage internals.
 
 ## Reproduce and verify a change
 
