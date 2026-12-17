@@ -54,5 +54,5 @@ jobs:
             ./pkg/util/chunk ./pkg/executor
       - name: Compare SQL rows and exercise failures
         run: |
-          go test -tags=intest -count=1 -v -run '^(TestIceberg|TestCatalogReadOnlyOrigin)' \
-            ./pkg/config ./pkg/icebergcatalog ./pkg/executor/join ./pkg/executor/test/showtest
+          go test -tags=intest -count=1 -v -run '^(TestIceberg|TestCatalogReadOnlyOrigin|TestNativeRollup$|TestRollupExpand$)' \
+            ./pkg/config ./pkg/icebergcatalog ./pkg/executor/join ./pkg/executor/test/showtest ./pkg/planner/core
