@@ -1,5 +1,10 @@
-# Require review from domain experts when the PR modified significant config files.
-/sessionctx/variable @pingcap/tidb-configuration-reviewer
-/config/config.toml.example @pingcap/tidb-configuration-reviewer
-/session/bootstrap.go @pingcap/tidb-configuration-reviewer
-/telemetry/ @pingcap/telemetry-reviewer
+# Review ownership for the TiLake Iceberg integration.
+# The personal repository owner maintains these paths.
+/.github/workflows/iceberg-regression.yml @elioyu-07
+/README.md @elioyu-07
+/docs/iceberg.md @elioyu-07
+/pkg/config/iceberg.go @elioyu-07
+/pkg/externaltable/ @elioyu-07
+/pkg/icebergcatalog/ @elioyu-07
+/pkg/executor/iceberg_scan.go @elioyu-07
+/tests/iceberg/ @elioyu-07
