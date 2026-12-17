@@ -32,7 +32,6 @@ header:
     - "**/*.bzl"
     - "**/.git/**"
     - ".codecov.yml"
-    - "Jenkinsfile"
     - ".editorconfig"
     - "**/go.mod"
     - "**/go.sum"
