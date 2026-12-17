@@ -176,8 +176,9 @@ def go_deps():
         name = "com_github_apache_iceberg_go",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/apache/iceberg-go",
-        sum = "h1:bTD6Pb4uM4sWcMfIx0/cV1haHMc84r+CvPieUqYzD4I=",
-        version = "v0.7.0",
+        replace = "github.com/elioyu-07/tidb4iceberg",
+        sum = "h1:+0VopHiTjakx/bLmfNuRTAoKu+MxpnK1EPGDXG/nxrQ=",
+        version = "v0.0.0-20261217030357-8d061a01ab32",
     )
     go_repository(
         name = "com_github_apache_skywalking_eyes",

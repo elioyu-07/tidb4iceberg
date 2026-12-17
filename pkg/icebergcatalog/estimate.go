@@ -88,7 +88,9 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 		if len(joinColumns) != 0 {
 			partitionFields = s.integerIdentityPartitions(joinColumns)
 		}
-		selected, fallback := s.estimateFiles(ctx, filter, partitionFields, joinColumns)
+		estimateCtx, cancel := context.WithTimeout(ctx, estimateTimeout)
+		defer cancel()
+		selected, fallback := s.estimateFiles(estimateCtx, filter, partitionFields, joinColumns)
 		if selected != nil {
 			return selected
 		}
@@ -103,31 +105,39 @@ func (s *ScanSource) Estimate(ctx context.Context, filter iceberg.BooleanExpress
 }
 
 func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanExpression, partitionFields map[int64]map[int32]int, joinColumns map[int64]struct{}) (*ScanEstimate, string) {
-	ctx, cancel := context.WithTimeout(ctx, estimateTimeout)
-	defer cancel()
+	if ctx.Err() != nil {
+		return nil, "planning deadline"
+	}
 	fsys, closer, err := openDataRoot(ctx, s.Config)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "planning deadline"
+		}
 		return nil, "metadata unavailable"
 	}
 	defer closer.Close()
 	remaining := &atomic.Int64{}
 	remaining.Store(estimateMetadataBudget)
 	fsys.estimateRemaining = remaining
-	scan := s.pinnedTable(fsys).Scan(table.WithRowFilter(filter), table.WithSnapshotID(s.snapshotID), table.WithMaxConcurrency(1))
+	fsys.estimateContext = ctx
+	scan := s.pinnedTable(fsys).Scan(
+		table.WithRowFilter(filter), table.WithSnapshotID(s.snapshotID),
+		table.WithScanPlanningMode(table.ScanPlanningLocal), table.WithMaxConcurrency(1),
+		table.WithMaxPlannedDataFiles(maxEstimateFiles),
+	)
 	defer scan.Close()
 	tasks, err := scan.PlanFiles(ctx)
 	switch {
 	case ctx.Err() != nil:
 		return nil, "planning deadline"
+	case errors.Is(err, table.ErrScanPlanningFileLimit):
+		return nil, "candidate file budget"
 	case errors.Is(err, errEstimateBudget):
 		return nil, "metadata budget"
 	case err != nil:
 		return nil, "metadata unavailable"
 	}
 	estimate := summarizeIcebergTasks(tasks)
-	if estimate.Files > maxEstimateFiles {
-		return nil, "candidate file budget"
-	}
 	if estimate.Rows < 0 {
 		return nil, "invalid file row counts"
 	}

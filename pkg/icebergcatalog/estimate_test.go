@@ -15,6 +15,7 @@
 package icebergcatalog
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
@@ -57,12 +58,58 @@ func TestIcebergEstimateSelectiveLargeSnapshot(t *testing.T) {
 	}
 }
 
+func TestIcebergEstimateCandidateBudget(t *testing.T) {
+	part := iceberg.Reference("part")
+	wide := iceberg.GreaterThan(part, int32(0))
+	// Test the file budget independently of wall-clock scheduling.
+	atLimit := largeEstimateFixture(t, maxEstimateFiles)
+	dense, fallback := atLimit.estimateFiles(t.Context(), wide, nil, nil)
+	require.Empty(t, fallback)
+	require.NotNil(t, dense)
+	require.EqualValues(t, maxEstimateFiles, dense.Files)
+
+	source := writeLargeEstimateFixture(t, maxEstimateFiles+1, true)
+	estimate, fallback := source.estimateFiles(t.Context(), wide, nil, nil)
+	require.Nil(t, estimate)
+	require.Equal(t, "candidate file budget", fallback)
+
+	narrow, fallback := source.estimateFiles(t.Context(), iceberg.EqualTo(part, int32(1)), nil, nil)
+	require.Empty(t, fallback)
+	require.NotNil(t, narrow)
+	require.EqualValues(t, 1, narrow.Files)
+
+	// Locate the final entry in the dense manifest via non-partition metrics.
+	// Files discarded by the metrics filter must not consume the file budget.
+	filter := iceberg.NewAnd(
+		iceberg.EqualTo(part, int32(2)),
+		iceberg.EqualTo(iceberg.Reference("id"), int64(200_000+maxEstimateFiles-1)),
+	)
+	narrow, fallback = source.estimateFiles(t.Context(), filter, nil, nil)
+	require.Empty(t, fallback)
+	require.NotNil(t, narrow)
+	require.EqualValues(t, 1, narrow.Files)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	canceled := source.Estimate(ctx, iceberg.EqualTo(part, int32(1)), nil)
+	require.False(t, canceled.FromFiles)
+	require.Equal(t, "planning deadline", canceled.Fallback)
+}
+
 func largeEstimateFixture(t *testing.T, count int) *ScanSource {
+	t.Helper()
+	return writeLargeEstimateFixture(t, count, false)
+}
+
+func writeLargeEstimateFixture(t *testing.T, count int, missingTail bool) *ScanSource {
 	t.Helper()
 	snapshotID, sequence := int64(1), int64(1)
 	dir := t.TempDir()
 	root := (&url.URL{Scheme: "file", Path: dir}).String()
-	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "part", Type: iceberg.Int32Type{}, Required: true})
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "part", Type: iceberg.Int32Type{}, Required: true},
+		iceberg.NestedField{ID: 2, Name: "id", Type: iceberg.Int64Type{}, Required: true},
+	)
 	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 		SourceIDs: []int{1}, FieldID: 1000, Name: "part", Transform: iceberg.IdentityTransform{},
 	})
@@ -71,6 +118,8 @@ func largeEstimateFixture(t *testing.T, count int) *ScanSource {
 	require.NoError(t, err)
 	schema, spec = meta.CurrentSchema(), meta.PartitionSpec()
 	fieldID := spec.Field(0).FieldID
+	id, found := schema.FindFieldByName("id")
+	require.True(t, found)
 
 	writeManifest := func(part int32, files int) iceberg.ManifestFile {
 		entries := make([]iceberg.ManifestEntry, 0, files)
@@ -79,6 +128,11 @@ func largeEstimateFixture(t *testing.T, count int) *ScanSource {
 				fmt.Sprintf("%s/part-%d-%d.parquet", root, part, i), iceberg.ParquetFile,
 				map[int]any{fieldID: part}, nil, nil, 10, 128)
 			require.NoError(t, err)
+			value := int64(part)*100000 + int64(i)
+			raw, err := iceberg.NewLiteral(value).MarshalBinary()
+			require.NoError(t, err)
+			bounds := map[int][]byte{id.ID: raw}
+			data.LowerBoundValues(bounds).UpperBoundValues(bounds)
 			entries = append(entries, iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, nil, nil, data.Build()))
 		}
 		name := fmt.Sprintf("part-%d.avro", part)
@@ -90,6 +144,11 @@ func largeEstimateFixture(t *testing.T, count int) *ScanSource {
 		return manifest
 	}
 	manifests := []iceberg.ManifestFile{writeManifest(1, 1), writeManifest(2, count-1)}
+	if missingTail {
+		manifests = append(manifests, writeManifest(3, 1))
+		require.NoError(t, os.Remove(filepath.Join(dir, "part-3.avro")))
+		count++
+	}
 	const listName = "snap.avro"
 	listFile, err := os.Create(filepath.Join(dir, listName))
 	require.NoError(t, err)

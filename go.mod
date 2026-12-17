@@ -386,3 +386,6 @@ replace (
 	sourcegraph.com/sourcegraph/appdash => github.com/sourcegraph/appdash v0.0.0-20190731080439-ebfcffb1b5c0
 	sourcegraph.com/sourcegraph/appdash-data => github.com/sourcegraph/appdash-data v0.0.0-20151005221446-73f23eafcf67
 )
+
+// Iceberg v0.7.0 with an opt-in file budget for local scan planning.
+replace github.com/apache/iceberg-go => github.com/elioyu-07/tidb4iceberg v0.0.0-20261217030357-8d061a01ab32

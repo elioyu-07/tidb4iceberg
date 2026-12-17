@@ -475,6 +475,7 @@ type rootedIcebergIO struct {
 	open              func(string) (icebergio.File, error)
 	stats             *ScanStats
 	estimateRemaining *atomic.Int64
+	estimateContext   context.Context
 	dataPaths         map[string]int64
 	manifestList      string
 	readPhase         atomic.Bool
@@ -553,6 +554,9 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 		defer icebergS3Operations.Release(1)
 	}
 	if remaining := fsys.estimateRemaining; remaining != nil {
+		if err := fsys.estimateContext.Err(); err != nil {
+			return nil, err
+		}
 		if remaining.Load() < estimateMinFileCharge {
 			return nil, errEstimateBudget
 		}
@@ -570,9 +574,9 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 			return nil, errEstimateBudget
 		}
 		if fsys.s3Context != nil {
-			return &icebergScanFile{File: file, s3Context: fsys.s3Context}, nil
+			file = &icebergScanFile{File: file, s3Context: fsys.s3Context}
 		}
-		return file, nil
+		return &estimateMetadataFile{File: file, ctx: fsys.estimateContext}, nil
 	}
 	if fsys.stats != nil {
 		fsys.stats.firstIO.CompareAndSwap(0, time.Since(fsys.stats.started).Nanoseconds()+1)
@@ -779,6 +783,20 @@ func (s *ScanStats) DataIO() (opened, bytesRead int64) {
 
 // ArrowBytes returns the current allocation tracked by the Arrow scan allocator.
 func (s *ScanStats) ArrowBytes() int64 { return s.allocated.Load() }
+
+// Iceberg streams entries between reads. Check the deadline at the I/O
+// boundary too, including while reading the snapshot's manifest list.
+type estimateMetadataFile struct {
+	icebergio.File
+	ctx context.Context
+}
+
+func (f *estimateMetadataFile) Read(p []byte) (int, error) {
+	if err := f.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return f.File.Read(p)
+}
 
 type icebergScanFile struct {
 	icebergio.File
