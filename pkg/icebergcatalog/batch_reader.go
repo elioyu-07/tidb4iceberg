@@ -159,6 +159,10 @@ func (e *batchReader) ApplyBuildKeys(result externaltable.BuildKeyResult) {
 	}
 	f := e.opts.JoinFilter
 	if result.Projected {
+		if e.bucketProjection == nil {
+			e.runtimeStatus, e.runtimeFallback = "fallback", "no build key projection"
+			return
+		}
 		e.runtimeStatus = "applied"
 		e.runtimeFilter = e.bucketProjection.Filter()
 		e.stats.RuntimeBucketProjection = true

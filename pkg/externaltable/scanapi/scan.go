@@ -101,3 +101,27 @@ type RuntimePruner interface {
 	ApplyBuildKeys(externaltable.BuildKeyResult)
 	BuildKeyProjection() (reset func(), add func(externaltable.BuildKey) bool)
 }
+
+// ScanEstimator supplies optional, conservative evidence for scan costing.
+type ScanEstimator interface {
+	EstimateExternalScan([]*model.ColumnInfo) *externaltable.ScanEstimate
+}
+
+// EstimateCoverage tells the optimizer not to charge the same selectivity
+// twice. It can never cause a SQL predicate to be removed.
+type EstimateCoverage interface {
+	SelectionCoveredByEstimate(*externaltable.ScanEstimate, []expression.Expression, expression.EvalContext) bool
+}
+
+// MetadataCountPlanner can nominate a count when storage predicates and SQL
+// predicates agree exactly. The reader must separately prove the count.
+type MetadataCountPlanner interface {
+	MetadataCountCandidate(*expression.Schema, []*model.ColumnInfo, []expression.Expression) (string, bool)
+}
+
+// RuntimeKeyPlanner validates a prospective build-key encoding against SQL
+// equality and the bound scan. Without a pruning estimate, TiDB does not wait
+// on build keys on behalf of a scan.
+type RuntimeKeyPlanner interface {
+	RuntimeJoinKeyKind(*expression.ScalarFunction, *types.FieldType, *types.FieldType, *model.ColumnInfo) (externaltable.JoinKeyKind, bool)
+}

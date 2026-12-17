@@ -8,6 +8,7 @@ go_library(
     visibility = ["//pkg:__subpackages__"],
     deps = [
         "//pkg/expression",
+        "//pkg/externaltable",
         "//pkg/externaltable/scanapi",
         "//pkg/meta/model",
         "//pkg/parser/model",

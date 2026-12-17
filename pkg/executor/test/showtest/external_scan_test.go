@@ -117,3 +117,19 @@ func TestExternalZeroColumnBatch(t *testing.T) {
 		require.Zero(t, out.NumCols())
 	}
 }
+
+func TestExternalIncompleteEvidenceFallback(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("create table test.join_keys (id bigint primary key)")
+	tk.MustExec("insert into test.join_keys values (2),(9)")
+	ctx := externalTestContext(t, &externaltabletest.Catalog{IncompleteEvidence: true})
+	const count = "select count(*) from memory_lake.test.orders where id = 1"
+	tk.MustQueryWithContext(ctx, count).Check(testkit.Rows("1"))
+	require.NotContains(t, tk.MustQueryWithContext(ctx, "explain "+count).String(), "metadata count candidate")
+	const join = "select /*+ HASH_JOIN(k,m) HASH_JOIN_BUILD(k) */ m.id from test.join_keys k join memory_lake.test.orders m on k.id=m.id"
+	for _, version := range []string{"legacy", "optimized"} {
+		tk.MustExec("set @@tidb_hash_join_version = '" + version + "'")
+		tk.MustQueryWithContext(ctx, join).Check(testkit.Rows("2"))
+		require.NotContains(t, tk.MustQueryWithContext(ctx, "explain analyze "+join).String(), "candidate pruning")
+	}
+}

@@ -76,18 +76,14 @@ func (e *externalPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 }
 
 func (e *externalPredicateExtractor) EstimateExternalScan(columns []*model.ColumnInfo) *externaltable.ScanEstimate {
-	if capability, ok := e.planner.(interface {
-		EstimateExternalScan([]*model.ColumnInfo) *externaltable.ScanEstimate
-	}); ok {
+	if capability, ok := e.planner.(scanapi.ScanEstimator); ok {
 		return capability.EstimateExternalScan(columns)
 	}
 	return nil
 }
 
 func (e *externalPredicateExtractor) SelectionCoveredByEstimate(est *externaltable.ScanEstimate, conditions []expression.Expression, ctx expression.EvalContext) bool {
-	capability, ok := e.planner.(interface {
-		SelectionCoveredByEstimate(*externaltable.ScanEstimate, []expression.Expression, expression.EvalContext) bool
-	})
+	capability, ok := e.planner.(scanapi.EstimateCoverage)
 	return ok && capability.SelectionCoveredByEstimate(est, conditions, ctx)
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/externaltable"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -145,9 +146,7 @@ func (p *LogicalMemTable) DeriveStats(_ []*property.StatsInfo, selfSchema *expre
 	statsTable := statistics.PseudoTable(p.TableInfo, false, false)
 	var partitionNDV, integerNDV map[int64]int64
 	if p.ExternalRead != nil {
-		if extractor, ok := p.Extractor.(interface {
-			EstimateExternalScan([]*model.ColumnInfo) *externaltable.ScanEstimate
-		}); ok {
+		if extractor, ok := p.Extractor.(scanapi.ScanEstimator); ok {
 			p.ExternalEstimate = extractor.EstimateExternalScan(p.Columns)
 		}
 		if p.ExternalEstimate != nil {

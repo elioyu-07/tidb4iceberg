@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -37,6 +38,7 @@ type Catalog struct {
 	Bind, Opens, Reads, Closes, Active atomic.Int64
 	Started                            chan struct{}
 	FailOpen, FailRead                 bool
+	IncompleteEvidence                 bool
 }
 
 func (c *Catalog) Key(n scanapi.ReadName) string { return n.Namespace.L + "." + n.Table.L }
@@ -60,7 +62,26 @@ func (b bound) TableInfo() (*model.TableInfo, error) {
 		{ID: 2, Name: pmodel.NewCIStr("label"), Offset: 1, FieldType: *types.NewFieldType(mysql.TypeVarchar), State: model.StatePublic},
 	}}, nil
 }
-func (b bound) NewScanPlanner(context.Context, bool) scanapi.Planner { return b }
+func (b bound) NewScanPlanner(context.Context, bool) scanapi.Planner {
+	if b.owner.IncompleteEvidence {
+		return incompletePlanner{b}
+	}
+	return b
+}
+
+// incompletePlanner can interpret build keys, but provides no statistically
+// useful proof and explicitly declines a metadata count.
+type incompletePlanner struct{ bound }
+
+func (incompletePlanner) EstimateExternalScan([]*model.ColumnInfo) *externaltable.ScanEstimate {
+	return nil
+}
+func (incompletePlanner) MetadataCountCandidate(*expression.Schema, []*model.ColumnInfo, []expression.Expression) (string, bool) {
+	return "", false
+}
+func (incompletePlanner) RuntimeJoinKeyKind(*expression.ScalarFunction, *types.FieldType, *types.FieldType, *model.ColumnInfo) (externaltable.JoinKeyKind, bool) {
+	return externaltable.JoinKeyInt64, true
+}
 func (b bound) PlanFilters(scanapi.FilterOptions, *expression.Schema, []*types.FieldName, []expression.Expression) {
 }
 func (b bound) HasFilter() bool                         { return false }
