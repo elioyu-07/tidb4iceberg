@@ -93,12 +93,14 @@ func (c *hiveCatalog) ListTables(ctx context.Context, namespace table.Identifier
 			return
 		}
 		for batch := range slices.Chunk(names, 100) {
-			tables, err := c.client.GetTableObjectsByName(ctx, database, batch)
+			result, err := c.client.GetTableObjectsByNameReq(ctx, &hive_metastore.GetTablesRequest{
+				DbName: database, TblNames: batch,
+			})
 			if err != nil {
 				yield(nil, err)
 				return
 			}
-			for _, tbl := range tables {
+			for _, tbl := range result.GetTables() {
 				if !isHiveIcebergTable(tbl) {
 					continue
 				}
@@ -114,7 +116,9 @@ func (c *hiveCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*t
 	if len(ident) != 2 {
 		return nil, catalog.ErrNoSuchTable
 	}
-	entry, err := c.client.GetTable(ctx, ident[0], ident[1])
+	result, err := c.client.GetTableReq(ctx, &hive_metastore.GetTableRequest{
+		DbName: ident[0], TblName: ident[1],
+	})
 	var missing *hive_metastore.NoSuchObjectException
 	if errors.As(err, &missing) {
 		return nil, catalog.ErrNoSuchTable
@@ -122,6 +126,7 @@ func (c *hiveCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*t
 	if err != nil {
 		return nil, err
 	}
+	entry := result.GetTable()
 	if !isHiveIcebergTable(entry) || !strings.EqualFold(entry.DbName, ident[0]) ||
 		!strings.EqualFold(entry.TableName, ident[1]) {
 		return nil, catalog.ErrNoSuchTable

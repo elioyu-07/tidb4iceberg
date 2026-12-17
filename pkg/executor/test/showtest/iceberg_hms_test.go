@@ -49,7 +49,7 @@ func (h *hiveMetastoreFixture) GetAllTables(context.Context, string) ([]string, 
 	return []string{"orders", "raw"}, nil
 }
 
-func (h *hiveMetastoreFixture) GetTable(ctx context.Context, database, name string) (*hive_metastore.Table, error) {
+func (h *hiveMetastoreFixture) table(database, name string) (*hive_metastore.Table, error) {
 	h.requests.Add(1)
 	result := &hive_metastore.Table{DbName: database, TableName: name, Sd: hive_metastore.NewStorageDescriptor()}
 	switch name {
@@ -65,16 +65,24 @@ func (h *hiveMetastoreFixture) GetTable(ctx context.Context, database, name stri
 	return result, nil
 }
 
-func (h *hiveMetastoreFixture) GetTableObjectsByName(ctx context.Context, database string, names []string) ([]*hive_metastore.Table, error) {
-	var tables []*hive_metastore.Table
-	for _, name := range names {
-		tbl, err := h.GetTable(ctx, database, name)
+func (h *hiveMetastoreFixture) GetTableReq(_ context.Context, req *hive_metastore.GetTableRequest) (*hive_metastore.GetTableResult_, error) {
+	tbl, err := h.table(req.DbName, req.TblName)
+	if err != nil {
+		return nil, err
+	}
+	return &hive_metastore.GetTableResult_{Table: tbl}, nil
+}
+
+func (h *hiveMetastoreFixture) GetTableObjectsByNameReq(_ context.Context, req *hive_metastore.GetTablesRequest) (*hive_metastore.GetTablesResult_, error) {
+	tables := make([]*hive_metastore.Table, 0, len(req.TblNames))
+	for _, name := range req.TblNames {
+		tbl, err := h.table(req.DbName, name)
 		if err != nil {
 			return nil, err
 		}
 		tables = append(tables, tbl)
 	}
-	return tables, nil
+	return &hive_metastore.GetTablesResult_{Tables: tables}, nil
 }
 
 func TestIcebergHiveMetastoreSQL(t *testing.T) {
@@ -131,6 +139,7 @@ func TestIcebergHiveMetastoreSQL(t *testing.T) {
 	require.Equal(t, hiveBefore, hive.requests.Load())
 	require.Equal(t, storageBefore, objectRequests.Load())
 	admin.MustGetErrCode("select * from hms_lake.test.raw", mysql.ErrNoSuchTable)
+	admin.MustGetErrCode("select * from hms_lake.test.missing", mysql.ErrNoSuchTable)
 	admin.MustContainErrMsg("select * from hms_lake.test.escaped", "data-root")
 	require.Equal(t, storageBefore, objectRequests.Load(), "a catalog pointer outside DATA_ROOT reached S3")
 
