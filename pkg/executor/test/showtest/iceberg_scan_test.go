@@ -47,6 +47,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNativeRollup(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table rollup_values (a int, b int)")
+	tk.MustExec("insert into rollup_values values (1,10),(1,10),(1,null),(2,10)")
+
+	tk.MustQuery("select a,b,grouping(a,b),count(*) from rollup_values group by a,b with rollup").
+		Sort().Check(testkit.Rows(
+		"1 10 0 2",
+		"1 <nil> 0 1",
+		"1 <nil> 1 3",
+		"2 10 0 1",
+		"2 <nil> 1 1",
+		"<nil> <nil> 3 4",
+	))
+	tk.MustQuery("select a,count(*) from rollup_values group by a,a with rollup").
+		Sort().Check(testkit.Rows("1 3", "1 3", "2 1", "2 1", "<nil> 4"))
+}
+
 func TestIcebergStreamingSQL(t *testing.T) {
 	defer config.RestoreFunc()()
 	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
@@ -92,6 +111,8 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	tk.MustExec("set tidb_enable_non_prepared_plan_cache = on, tidb_enable_prepared_plan_cache = on")
 	tk.MustQuery("select id, title from lake.analytics.orders order by id").Check(testkit.Rows("1 red", "2 <nil>"))
 	tk.MustQuery("select count(*) from lake.analytics.orders").Check(testkit.Rows("2"))
+	tk.MustQuery("select id, grouping(id), count(*) from lake.analytics.orders group by id with rollup").
+		Sort().Check(testkit.Rows("1 0 1", "2 0 1", "<nil> 1 2"))
 	streamCount := "select /*+ STREAM_AGG() */ count(*) from lake.analytics.orders"
 	tk.MustQuery(streamCount).Check(testkit.Rows("2"))
 	streamCountPlan := tk.MustQuery("explain analyze " + streamCount).String()

@@ -1507,6 +1507,7 @@ func (b *PlanBuilder) buildProjectionFieldNameFromExpressions(_ context.Context,
 func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression, name *types.FieldName, genName string) *types.FieldName {
 	_, isCol := expr.(*expression.Column)
 	var origTblName, origColName, dbName, colName, tblName pmodel.CIStr
+	var icebergSource bool
 	if genName != "" {
 		// for case like: gid_, gpos_
 		colName = pmodel.NewCIStr(expr.StringWithCtx(ctx, errors.RedactLogDisable))
@@ -1515,6 +1516,7 @@ func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression
 		origTblName, origColName, dbName = name.OrigTblName, name.OrigColName, name.DBName
 		colName = pmodel.NewCIStr("ex_" + name.ColName.O)
 		tblName = pmodel.NewCIStr("ex_" + name.TblName.O)
+		icebergSource = name.Iceberg
 	} else {
 		// Other: complicated expression.
 		colName = pmodel.NewCIStr("ex_" + expr.StringWithCtx(ctx, errors.RedactLogDisable))
@@ -1525,7 +1527,7 @@ func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression
 		ColName:     colName,
 		OrigColName: origColName,
 		DBName:      dbName,
-		Iceberg:     isCol && name.Iceberg,
+		Iceberg:     icebergSource,
 	}
 	return newName
 }
