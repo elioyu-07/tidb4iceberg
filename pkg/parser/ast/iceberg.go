@@ -28,7 +28,7 @@ const (
 	DropIcebergCatalog
 )
 
-// IcebergCatalogStmt manages SQL-configured REST catalogs.
+// IcebergCatalogStmt manages SQL-configured Iceberg catalogs.
 type IcebergCatalogStmt struct {
 	ddlNode
 	Action  IcebergCatalogAction

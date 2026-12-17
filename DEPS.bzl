@@ -566,6 +566,13 @@ def go_deps():
         version = "v0.0.0-20230920113527-fcc2c21820a3",
     )
     go_repository(
+        name = "com_github_beltran_gohive",
+        build_file_proto_mode = "disable_global",
+        importpath = "github.com/beltran/gohive",
+        sum = "h1:qlygmroy3mKtKIQSpV/FqXJHty1LsPxF+JTQA5mbjwU=",
+        version = "v1.8.1",
+    )
+    go_repository(
         name = "com_github_benbjohnson_clock",
         build_file_proto_mode = "disable_global",
         importpath = "github.com/benbjohnson/clock",

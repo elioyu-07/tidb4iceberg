@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/url"
 	"os"
@@ -57,6 +58,9 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 			DataRoot: info.DataRoot, AuthProfile: info.AuthProfile,
 		}
 		if namespace != "" {
+			if cfg.IsHiveMetastore() {
+				namespace = strings.ToLower(namespace)
+			}
 			if !config.ValidIcebergIdentifier(namespace) {
 				return config.IcebergCatalog{}, errors.New("invalid Iceberg namespace")
 			}
@@ -78,22 +82,34 @@ func ValidateManagedCatalog(ctx context.Context, info *metamodel.IcebergCatalogI
 	if err := cfg.ValidateManagedCatalog(); err != nil {
 		return err
 	}
-	_, _, closeCatalog, err := Open(ctx, cfg)
+	operationCtx, connection, closeCatalog, err := Open(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	closeCatalog()
-	return nil
+	defer closeCatalog()
+	if cfg.IsHiveMetastore() {
+		_, err = connection.Namespaces(operationCtx)
+	}
+	return err
+}
+
+type catalogReader interface {
+	ListNamespaces(context.Context, table.Identifier) ([]table.Identifier, error)
+	ListTables(context.Context, table.Identifier) iter.Seq2[table.Identifier, error]
+	LoadTable(context.Context, table.Identifier) (*table.Table, error)
 }
 
 // Catalog resolves names within the configured namespace.
 type Catalog struct {
-	cfg  config.IcebergCatalog
-	rest *rest.Catalog
+	cfg    config.IcebergCatalog
+	reader catalogReader
 }
 
 // Open connects to the configured Catalog and bounds the metadata operation.
 func Open(ctx context.Context, cfg config.IcebergCatalog) (context.Context, *Catalog, func(), error) {
+	if cfg.IsHiveMetastore() {
+		return openHiveCatalog(ctx, cfg)
+	}
 	var token string
 	if cfg.AuthProfile != "" {
 		file, err := config.GetGlobalConfig().Iceberg.ManagedCatalogTokenFile(cfg.AuthProfile, cfg.URI)
@@ -139,11 +155,11 @@ func openCatalog(ctx context.Context, cfg config.IcebergCatalog, token string) (
 	}
 	remote, err := rest.NewCatalog(ctx, cfg.CatalogName, cfg.URI, rest.WithWarehouseLocation(cfg.Warehouse), rest.WithCustomTransport(transport))
 	if err != nil {
-		safeErr := catalogError(ctx, "connect")
+		safeErr := catalogError(ctx, cfg, "connect")
 		cancel()
 		return ctx, nil, nil, safeErr
 	}
-	return ctx, &Catalog{cfg: cfg, rest: remote}, func() {
+	return ctx, &Catalog{cfg: cfg, reader: remote}, func() {
 		_ = remote.Close()
 		cancel()
 	}, nil
@@ -176,19 +192,22 @@ func (t catalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-func catalogError(ctx context.Context, operation string) error {
+func catalogError(ctx context.Context, cfg config.IcebergCatalog, operation string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	// Remote error payloads and request URLs may contain storage credentials.
+	if cfg.IsHiveMetastore() {
+		return fmt.Errorf("Iceberg Hive Metastore Catalog %s failed", operation)
+	}
 	return fmt.Errorf("Iceberg REST Catalog %s failed", operation)
 }
 
 // Namespaces lists the top-level namespaces addressable in SQL.
 func (c *Catalog) Namespaces(ctx context.Context) ([]string, error) {
-	raw, err := c.rest.ListNamespaces(ctx, nil)
+	raw, err := c.reader.ListNamespaces(ctx, nil)
 	if err != nil {
-		return nil, catalogError(ctx, "list namespaces")
+		return nil, catalogError(ctx, c.cfg, "list namespaces")
 	}
 	var names []string
 	for _, ident := range raw {
@@ -204,12 +223,12 @@ func (c *Catalog) Namespaces(ctx context.Context) ([]string, error) {
 func (c *Catalog) Names(ctx context.Context) ([]model.CIStr, error) {
 	names := make([]model.CIStr, 0, 20)
 	seen := make(map[string]string)
-	for ident, err := range c.rest.ListTables(ctx, c.cfg.Namespace) {
+	for ident, err := range c.reader.ListTables(ctx, c.cfg.Namespace) {
 		if err != nil {
-			return nil, catalogError(ctx, "list tables")
+			return nil, catalogError(ctx, c.cfg, "list tables")
 		}
 		if len(ident) != len(c.cfg.Namespace)+1 || !slices.Equal(ident[:len(ident)-1], c.cfg.Namespace) {
-			return nil, errors.New("Iceberg REST Catalog returned a table outside the requested namespace")
+			return nil, errors.New("Iceberg Catalog returned a table outside the requested namespace")
 		}
 		name := model.NewCIStr(ident[len(ident)-1])
 		if !config.ValidIcebergIdentifier(name.O) {
@@ -229,6 +248,9 @@ func (c *Catalog) Names(ctx context.Context) ([]model.CIStr, error) {
 
 // Resolve binds a SQL table name to the current catalog table and its UUID.
 func (c *Catalog) Resolve(ctx context.Context, name model.CIStr) (*table.Table, error) {
+	if c.cfg.IsHiveMetastore() {
+		return c.Load(ctx, model.NewCIStr(name.L))
+	}
 	names, err := c.Names(ctx)
 	if err != nil {
 		return nil, err
@@ -244,12 +266,15 @@ func (c *Catalog) Resolve(ctx context.Context, name model.CIStr) (*table.Table, 
 // Load reads metadata for an exact name returned by Names.
 func (c *Catalog) Load(ctx context.Context, name model.CIStr) (*table.Table, error) {
 	ident := append(slices.Clone(c.cfg.Namespace), name.O)
-	tbl, err := c.rest.LoadTable(ctx, ident)
+	tbl, err := c.reader.LoadTable(ctx, ident)
 	if errors.Is(err, catalog.ErrNoSuchTable) {
 		return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(strings.Join(c.cfg.Namespace, "."), name.O)
 	}
+	if errors.Is(err, errIcebergPath) {
+		return nil, errIcebergPath
+	}
 	if err != nil {
-		return nil, catalogError(ctx, "load table")
+		return nil, catalogError(ctx, c.cfg, "load table")
 	}
 	if tbl.Metadata().TableUUID() == uuid.Nil {
 		return nil, errors.New("Iceberg table metadata has no UUID")

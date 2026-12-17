@@ -16,7 +16,7 @@ package model
 
 import pmodel "github.com/pingcap/tidb/pkg/parser/model"
 
-// IcebergCatalogInfo is a SQL-managed REST connection. Credentials are provided
+// IcebergCatalogInfo is a SQL-managed Iceberg connection. Credentials are provided
 // by the local authentication profile and are never stored here.
 type IcebergCatalogInfo struct {
 	Name        pmodel.CIStr `json:"name"`
