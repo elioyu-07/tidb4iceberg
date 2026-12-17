@@ -15,6 +15,7 @@
 package icebergcatalog
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -52,11 +53,11 @@ type ScanEstimate struct {
 	// IntegerNDVUpper is an upper bound from complete file bounds,
 	// not a histogram or a sum assumed to count distinct values exactly.
 	IntegerNDVUpper map[int64]int64
-	// SingletonIntegerFiles is a complete distribution only when every candidate
-	// file contains a single known integer value for this nonpartitioned field.
-	SingletonIntegerFiles map[int64]IntegerFileDistribution
-	AllNonNull            map[int64]bool
-	FilterCoversFiles     bool
+	// integerKeyFileBounds bounds the files and bytes that any single key can
+	// retain, using complete comparable integer metrics for the candidate files.
+	integerKeyFileBounds map[int64]integerKeyFileBound
+	AllNonNull           map[int64]bool
+	FilterCoversFiles    bool
 }
 
 // Estimate uses the selected snapshot summary, refining it with bounded manifest
@@ -162,9 +163,14 @@ func (s *ScanSource) estimateFiles(ctx context.Context, filter iceberg.BooleanEx
 	}
 	if len(joinColumns) != 0 && ctx.Err() == nil {
 		stable := s.stableIntegerFields(joinColumns)
-		estimate.IntegerNDVUpper = estimateIntegerNDV(tasks, stable, estimate.Rows)
-		if estimate.Files <= 32 && estimate.FilterCoversFiles {
-			estimate.SingletonIntegerFiles = singletonIntegerFiles(tasks, stable)
+		estimate.IntegerNDVUpper, estimate.integerKeyFileBounds = estimateIntegerFileStats(ctx, tasks, stable, estimate.Rows)
+		// Only nonpartitioned fields use file bounds at runtime.
+		for _, spec := range s.Table.Metadata().PartitionSpecs() {
+			for _, field := range spec.Fields() {
+				for _, id := range field.SourceIDs {
+					delete(estimate.integerKeyFileBounds, int64(id))
+				}
+			}
 		}
 	}
 	if ctx.Err() != nil {
@@ -196,67 +202,23 @@ func (s *ScanSource) stableIntegerFields(columns map[int64]struct{}) map[int64]i
 	return stable
 }
 
-// IntegerFileDistribution is keyed by the source field, not transformed
-// bucket number. The maxima are deliberately used instead of uniformity.
-type IntegerFileDistribution struct{ Values, MaxFiles, MaxRows int64 }
+type integerKeyFileBound struct{ files, bytes int64 }
 
-func singletonIntegerFiles(tasks []table.FileScanTask, fields map[int64]iceberg.Type) map[int64]IntegerFileDistribution {
-	type totals struct{ files, rows int64 }
-	groups := make(map[int64]map[int64]totals, len(fields))
-	for id := range fields {
-		groups[id] = make(map[int64]totals)
-	}
-	seen := make(map[string]struct{}, len(tasks))
-	for _, task := range tasks {
-		file := task.File
-		if _, ok := seen[file.FilePath()]; ok {
-			continue
-		}
-		seen[file.FilePath()] = struct{}{}
-		lows, highs := file.LowerBoundValues(), file.UpperBoundValues()
-		for id, g := range groups {
-			lo, okLo := estimateIntegerBound(fields[id], lows[int(id)])
-			hi, okHi := estimateIntegerBound(fields[id], highs[int(id)])
-			if !okLo || !okHi || lo != hi {
-				delete(groups, id)
-				continue
-			}
-			t := g[lo]
-			t.files++
-			t.rows = addIcebergEstimate(t.rows, file.Count())
-			g[lo] = t
-		}
-	}
-	result := make(map[int64]IntegerFileDistribution, len(groups))
-	for id, g := range groups {
-		m := IntegerFileDistribution{Values: int64(len(g))}
-		for _, t := range g {
-			if t.rows < 0 {
-				m = IntegerFileDistribution{}
-				break
-			}
-			m.MaxRows = max(m.MaxRows, t.rows)
-			m.MaxFiles = max(m.MaxFiles, t.files)
-		}
-		if m.Values > 1 {
-			result[id] = m
-		}
-	}
-	return result
-}
+type integerFileInterval struct{ low, high, bytes int64 }
 
-// estimateIntegerNDV uses an upper bound on the number of different integer
-// keys: merge overlapping file ranges instead of counting each range twice.
-// Only use a column if every retained file is covered by comparable metrics.
-func estimateIntegerNDV(tasks []table.FileScanTask, fields map[int64]iceberg.Type, rows int64) map[int64]int64 {
+// estimateIntegerFileStats uses complete file bounds for both the column NDV
+// upper bound and the worst-case file coverage of one runtime key.
+func estimateIntegerFileStats(ctx context.Context, tasks []table.FileScanTask, fields map[int64]iceberg.Type, rows int64) (map[int64]int64, map[int64]integerKeyFileBound) {
 	if rows <= 0 || len(fields) == 0 {
-		return nil
+		return nil, nil
 	}
-	type interval struct{ low, high int64 }
-	intervals := make(map[int64][]interval, len(fields))
+	intervals := make(map[int64][]integerFileInterval, len(fields))
 	seen := make(map[string]struct{}, len(tasks))
 	files := 0
 	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return nil, nil
+		}
 		file := task.File
 		path := file.FilePath()
 		if _, duplicated := seen[path]; duplicated {
@@ -270,31 +232,34 @@ func estimateIntegerNDV(tasks []table.FileScanTask, fields map[int64]iceberg.Typ
 		lower, upper, nulls := file.LowerBoundValues(), file.UpperBoundValues(), file.NullValueCounts()
 		for id, typ := range fields {
 			if n, present := nulls[int(id)]; present && n == file.Count() {
-				intervals[id] = append(intervals[id], interval{1, 0}) // all NULL: known empty interval
+				intervals[id] = append(intervals[id], integerFileInterval{low: 1, high: 0})
 				continue
 			}
 			lo, okLo := estimateIntegerBound(typ, lower[int(id)])
 			hi, okHi := estimateIntegerBound(typ, upper[int(id)])
 			if okLo && okHi && lo <= hi {
-				intervals[id] = append(intervals[id], interval{lo, hi})
+				intervals[id] = append(intervals[id], integerFileInterval{lo, hi, file.FileSizeBytes()})
 			}
 		}
 	}
-	result := make(map[int64]int64, len(intervals))
+	ndv := make(map[int64]int64, len(intervals))
+	coverage := make(map[int64]integerKeyFileBound)
 	for id, spans := range intervals {
+		if ctx.Err() != nil {
+			return nil, nil
+		}
 		if len(spans) != files {
 			continue
 		}
-		spans = slices.DeleteFunc(spans, func(x interval) bool { return x.low > x.high })
-		slices.SortFunc(spans, func(a, b interval) int {
-			if a.low < b.low {
-				return -1
+		spans = slices.DeleteFunc(spans, func(x integerFileInterval) bool { return x.low > x.high })
+		slices.SortFunc(spans, func(a, b integerFileInterval) int { return cmp.Compare(a.low, b.low) })
+		// Runtime min/max pruning retains files without comparable bounds,
+		// including all-NULL files. They can inform NDV but not this discount.
+		if len(spans) > 1 && len(spans) == len(seen) {
+			if bound := maxIntegerKeyFileCoverage(spans); bound.bytes > 0 {
+				coverage[id] = bound
 			}
-			if a.low > b.low {
-				return 1
-			}
-			return 0
-		})
+		}
 		var count int64
 		var end int64
 		for i, span := range spans {
@@ -312,9 +277,32 @@ func estimateIntegerNDV(tasks []table.FileScanTask, fields map[int64]iceberg.Typ
 			count += int64(width) + 1
 			end = span.high
 		}
-		result[id] = count
+		ndv[id] = count
 	}
-	return result
+	return ndv, coverage
+}
+
+// maxIntegerKeyFileCoverage sweeps inclusive file bounds. Charging the worst
+// overlap for each build key avoids assuming a uniform file distribution.
+func maxIntegerKeyFileCoverage(byLow []integerFileInterval) integerKeyFileBound {
+	byHigh := slices.Clone(byLow)
+	slices.SortFunc(byHigh, func(a, b integerFileInterval) int { return cmp.Compare(a.high, b.high) })
+	var bound integerKeyFileBound
+	var bytes int64
+	end := 0
+	for i, span := range byLow {
+		for end < i && byHigh[end].high < span.low {
+			bytes -= byHigh[end].bytes
+			end++
+		}
+		bytes = addIcebergEstimate(bytes, span.bytes)
+		if bytes < 0 {
+			return integerKeyFileBound{}
+		}
+		bound.bytes = max(bound.bytes, bytes)
+		bound.files = max(bound.files, int64(i+1-end))
+	}
+	return bound
 }
 
 func estimateIntegerBound(typ iceberg.Type, raw []byte) (int64, bool) {
@@ -508,26 +496,53 @@ func (s *ScanEstimate) RuntimePruningFallback(fieldID int64, buildRows, buildNDV
 	return ""
 }
 
-// RuntimePruningSavings estimates a conservative saving for small, reliably
-// estimated key sets on integer identity-partitioned scans. Charge the most
-// expensive partition for every prospective key; a skewed partition must not
-// be priced as an average. This discounts only data-read cost, not metadata.
-func (s *ScanEstimate) RuntimePruningSavings(fieldID int64, buildRows, buildNDV float64, reliable bool) (byteFraction, filesSaved, waitBytes float64) {
+// RuntimePruningEstimate contains the estimated reduction in data reads and
+// file opens, and the cost of waiting for the build side in equivalent bytes.
+type RuntimePruningEstimate struct {
+	ByteFraction, FilesSaved, WaitBytes float64
+}
+
+// CostByteFraction retains the existing cap on discounts to physical plan cost.
+func (e RuntimePruningEstimate) CostByteFraction() float64 {
+	return min(.75, e.ByteFraction)
+}
+
+// NetBytes ranks pruning candidates using their estimated reading and waiting
+// costs. File opens can distinguish keys with the same net byte savings.
+func (e RuntimePruningEstimate) NetBytes(scanBytes int64) float64 {
+	return max(0, float64(scanBytes)*e.ByteFraction-e.WaitBytes)
+}
+
+// RuntimePruningSavings prices a small, reliably estimated key set using
+// identity partitions or complete integer file bounds. It charges the most
+// expensive partition or file overlap for every prospective key.
+func (s *ScanEstimate) RuntimePruningSavings(fieldID int64, buildRows, buildNDV float64, reliable bool) RuntimePruningEstimate {
 	if s == nil || !s.FromFiles || !reliable || s.Bytes <= 0 || s.ScanBytes <= 0 || s.Files < 2 ||
 		buildRows <= 0 || buildNDV <= 0 || buildNDV > buildRows || buildRows > 4096 || math.IsNaN(buildRows) || math.IsNaN(buildNDV) {
-		return 0, 0, 0
+		return RuntimePruningEstimate{}
 	}
-	ndv, maxBytes := s.PartitionNDV[fieldID], s.MaxIdentityPartitionBytes[fieldID]
 	keys := math.Ceil(buildNDV)
-	if ndv < 2 || maxBytes <= 0 || s.MaxIdentityPartitionFiles[fieldID] <= 0 || keys >= float64(ndv) || keys > 128 {
-		return 0, 0, 0
+	if keys > 128 {
+		return RuntimePruningEstimate{}
 	}
-	// Limit weighting until real measurements calibrate the cross-engine cost.
-	ratio := min(.75, 1-float64(maxBytes)*keys/float64(s.Bytes))
+	partitionNDV := s.PartitionNDV[fieldID]
+	bound := s.integerKeyFileBounds[fieldID]
+	if partitionNDV > 0 {
+		if partitionNDV < 2 || keys >= float64(partitionNDV) {
+			return RuntimePruningEstimate{}
+		}
+		bound = integerKeyFileBound{s.MaxIdentityPartitionFiles[fieldID], s.MaxIdentityPartitionBytes[fieldID]}
+	}
+	if bound.bytes <= 0 || bound.files <= 0 {
+		return RuntimePruningEstimate{}
+	}
+	ratio := 1 - float64(bound.bytes)*keys/float64(s.Bytes)
 	if ratio < .20 {
-		return 0, 0, 0
+		return RuntimePruningEstimate{}
 	}
-	// The build can no longer overlap the initial probe read. Account for its
-	// serial wait and key handling using a byte-equivalent penalty.
-	return ratio, max(0, float64(s.Files)-float64(s.MaxIdentityPartitionFiles[fieldID])*keys), buildRows*128 + keys*64
+	return RuntimePruningEstimate{
+		ByteFraction: ratio,
+		FilesSaved:   max(0, float64(s.Files)-float64(bound.files)*keys),
+		WaitBytes:    buildRows*128 + keys*64,
+	}
 }

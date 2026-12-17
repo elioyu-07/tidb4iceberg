@@ -183,26 +183,41 @@ func TestIcebergIntegerDistinctUpper(t *testing.T) {
 	a := file("a", -5, 5, false, false)
 	b := file("b", 0, 10, false, false)
 	n := file("n", 0, 0, false, true)
-	require.Equal(t, map[int64]int64{id: 16}, estimateIntegerNDV([]table.FileScanTask{a, a, b, n}, fields, 300))
-	require.Empty(t, estimateIntegerNDV([]table.FileScanTask{a, file("unknown", 0, 0, true, false)}, fields, 200))
-	require.Equal(t, map[int64]int64{id: 100}, estimateIntegerNDV([]table.FileScanTask{file("wide", math.MinInt64, math.MaxInt64, false, false)}, fields, 100))
+	ctx := context.Background()
+	ndv, bounds := estimateIntegerFileStats(ctx, []table.FileScanTask{a, a, b, n}, fields, 300)
+	require.Equal(t, map[int64]int64{id: 16}, ndv)
+	require.Empty(t, bounds)
+	ndv, bounds = estimateIntegerFileStats(ctx, []table.FileScanTask{a, file("unknown", 0, 0, true, false)}, fields, 200)
+	require.Empty(t, ndv)
+	require.Empty(t, bounds)
+	ndv, bounds = estimateIntegerFileStats(ctx, []table.FileScanTask{file("wide", math.MinInt64, math.MaxInt64, false, false)}, fields, 100)
+	require.Equal(t, map[int64]int64{id: 100}, ndv)
+	require.Empty(t, bounds)
+	// The shared endpoint 5 can match both a and c. A duplicate split
+	// should count once, and the disjoint file at the maximum int is safe.
+	c := file("c", 5, 9, false, false)
+	d := file("d", math.MaxInt64, math.MaxInt64, false, false)
+	_, bounds = estimateIntegerFileStats(ctx, []table.FileScanTask{a, a, c, d}, fields, 300)
+	require.Equal(t, integerKeyFileBound{files: 2, bytes: 256}, bounds[id])
 }
 
 func TestIcebergRuntimePruningSavings(t *testing.T) {
-	const id = 1
+	const partitionKey, fileKey = 1, 2
 	s := &ScanEstimate{FromFiles: true, Bytes: 10000, ScanBytes: 10000, Files: 8,
-		PartitionNDV: map[int64]int64{id: 4}, MaxIdentityPartitionBytes: map[int64]int64{id: 2500}, MaxIdentityPartitionFiles: map[int64]int64{id: 2}}
-	ratio, files, wait := s.RuntimePruningSavings(id, 2, 1, true)
-	require.Equal(t, .75, ratio)
-	require.EqualValues(t, 6, files)
-	require.EqualValues(t, 320, wait)
-	ratio, _, _ = s.RuntimePruningSavings(id, 4, 4, true)
-	require.Zero(t, ratio)
-	ratio, _, _ = s.RuntimePruningSavings(id, 2, 1, false)
-	require.Zero(t, ratio)
-	s.MaxIdentityPartitionBytes[id] = 9500
-	ratio, _, _ = s.RuntimePruningSavings(id, 2, 1, true)
-	require.Zero(t, ratio)
+		PartitionNDV: map[int64]int64{partitionKey: 4}, MaxIdentityPartitionBytes: map[int64]int64{partitionKey: 2500},
+		MaxIdentityPartitionFiles: map[int64]int64{partitionKey: 2},
+		integerKeyFileBounds:      map[int64]integerKeyFileBound{fileKey: {files: 1, bytes: 1500}}}
+	require.Equal(t, RuntimePruningEstimate{ByteFraction: .75, FilesSaved: 6, WaitBytes: 320}, s.RuntimePruningSavings(partitionKey, 2, 1, true))
+	fileSavings := s.RuntimePruningSavings(fileKey, 2, 1, true)
+	require.Equal(t, RuntimePruningEstimate{ByteFraction: .85, FilesSaved: 7, WaitBytes: 320}, fileSavings)
+	require.Equal(t, .75, fileSavings.CostByteFraction())
+	require.EqualValues(t, 8180, fileSavings.NetBytes(s.ScanBytes))
+	require.Empty(t, s.RuntimePruningSavings(partitionKey, 4, 4, true))
+	require.Empty(t, s.RuntimePruningSavings(fileKey, 16, 8, true))
+	require.Empty(t, s.RuntimePruningSavings(fileKey, 2, 1, false))
+	require.Empty(t, s.RuntimePruningSavings(3, 2, 1, true))
+	s.MaxIdentityPartitionBytes[partitionKey] = 9500
+	require.Empty(t, s.RuntimePruningSavings(partitionKey, 2, 1, true))
 }
 
 func TestIcebergFooterCacheIsolationAndBudget(t *testing.T) {

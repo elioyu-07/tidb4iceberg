@@ -1050,6 +1050,9 @@ func icebergReorderReadSaving(lake *logicalop.LogicalMemTable, probe, build base
 		return 0
 	}
 	estimate := lake.IcebergEstimate
+	if estimate == nil || estimate.ScanBytes <= 0 {
+		return 0
+	}
 	var benefit float64
 	for _, cond := range conditions {
 		if cond.FuncName.L != ast.EQ || cond.Function.PbCode() != tipb.ScalarFuncSig_EQInt {
@@ -1068,19 +1071,9 @@ func icebergReorderReadSaving(lake *logicalop.LogicalMemTable, probe, build base
 			!mysql.IsIntegerType(buildKey.RetType.GetType()) || mysql.HasUnsignedFlag(buildKey.RetType.GetFlag()) || mysql.HasUnsignedFlag(lakeKey.RetType.GetFlag()) {
 			continue
 		}
-		keys := math.Ceil(math.Min(stats.RowCount, stats.ColNDVs[buildKey.UniqueID]))
-		if keys < 1 || math.IsNaN(keys) {
-			continue
-		}
-		if lake.IcebergScan.MetricsIntegerField(int(lakeKey.ID)) != nil {
-			d := estimate.SingletonIntegerFiles[lakeKey.ID]
-			if d.Values > 1 && keys < float64(d.Values) && float64(d.MaxFiles)*keys < float64(estimate.Files) {
-				benefit = max(benefit, float64(estimate.Rows)-float64(d.MaxRows)*keys-stats.RowCount)
-			}
-		} else if lake.IcebergScan.RuntimePartitionType(int(lakeKey.ID)) != nil {
-			ratio, _, _ := estimate.RuntimePruningSavings(lakeKey.ID, stats.RowCount, math.Min(stats.RowCount, stats.ColNDVs[buildKey.UniqueID]), true)
-			benefit = max(benefit, ratio*float64(estimate.Rows)-stats.RowCount)
-		}
+		ndv := min(stats.RowCount, stats.ColNDVs[buildKey.UniqueID])
+		savings := estimate.RuntimePruningSavings(lakeKey.ID, stats.RowCount, ndv, true)
+		benefit = max(benefit, savings.NetBytes(estimate.ScanBytes)*float64(estimate.Rows)/float64(estimate.ScanBytes))
 	}
 	return min(benefit, float64(estimate.Rows))
 }

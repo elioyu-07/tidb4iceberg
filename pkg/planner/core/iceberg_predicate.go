@@ -523,12 +523,12 @@ func (p *PhysicalMemTable) icebergCostInputs() (rows, bytes, files float64) {
 // explainIcebergJoinSavings exposes the same inputs used by the physical
 // cost model; this is an estimate, not an execution counter.
 func (p *PhysicalHashJoin) explainIcebergJoinSavings() string {
-	scan, ratio, files, wait := p.icebergJoinSavings()
+	scan, savings := p.icebergJoinSavings()
 	if scan == nil {
 		return ""
 	}
 	_, bytes, _ := scan.icebergCostInputs()
-	return fmt.Sprintf(", iceberg candidate pruning: est_saved_files: %.0f, est_saved_bytes: %.0f, wait_cost_bytes: %.0f", files, bytes*ratio, wait)
+	return fmt.Sprintf(", iceberg candidate pruning: est_saved_files: %.0f, est_saved_bytes: %.0f, wait_cost_bytes: %.0f", savings.FilesSaved, bytes*savings.CostByteFraction(), savings.WaitBytes)
 }
 
 // IcebergJoinFilter describes one safe equality on the physical HashJoin and
@@ -541,13 +541,45 @@ type IcebergJoinFilter struct {
 	Fallback   string // nonempty when the optimizer expects no benefit from waiting
 }
 
+type icebergJoinCandidate struct {
+	scan     *PhysicalMemTable
+	filter   IcebergJoinFilter
+	buildKey *expression.Column
+	savings  icebergcatalog.RuntimePruningEstimate
+	netBytes float64
+}
+
+func (c icebergJoinCandidate) betterThan(other icebergJoinCandidate) bool {
+	if other.scan == nil {
+		return true
+	}
+	if (c.filter.Fallback == "") != (other.filter.Fallback == "") {
+		return c.filter.Fallback == ""
+	}
+	if c.netBytes != other.netBytes {
+		return c.netBytes > other.netBytes
+	}
+	if c.savings.FilesSaved != other.savings.FilesSaved {
+		return c.savings.FilesSaved > other.savings.FilesSaved
+	}
+	// Resolve ties by field identity instead of the order of SQL conjuncts.
+	if c.filter.Column.ID != other.filter.Column.ID {
+		return c.filter.Column.ID < other.filter.Column.ID
+	}
+	if c.buildKey.ID != other.buildKey.ID {
+		return c.buildKey.ID < other.buildKey.ID
+	}
+	return c.buildKey.UniqueID < other.buildKey.UniqueID
+}
+
 // icebergJoinRuntimeTarget is side-effect free so competing physical plans
 // can price the same scan without mutating a shared candidate.
-func (p *PhysicalHashJoin) icebergJoinRuntimeTarget() (base.PhysicalPlan, *expression.Column, *PhysicalMemTable, *model.ColumnInfo, iceberg.Type, int) {
+func (p *PhysicalHashJoin) icebergJoinRuntimeTarget() icebergJoinCandidate {
+	var best icebergJoinCandidate
 	if p.JoinType != logicalop.InnerJoin || p.storeTp == kv.TiFlash || len(p.Children()) != 2 ||
 		len(p.EqualConditions) != len(p.LeftJoinKeys) || len(p.EqualConditions) != len(p.RightJoinKeys) ||
 		len(p.NAEqualConditions) != 0 {
-		return nil, nil, nil, nil, nil, 0
+		return best
 	}
 	buildSide := p.InnerChildIdx
 	if p.UseOuterToBuild {
@@ -555,17 +587,18 @@ func (p *PhysicalHashJoin) icebergJoinRuntimeTarget() (base.PhysicalPlan, *expre
 	}
 	build := p.Children()[buildSide]
 	if !isTiKVJoinFilterBuild(build) {
-		return nil, nil, nil, nil, nil, 0
+		return best
 	}
-	left, right := p.LeftJoinKeys, p.RightJoinKeys
+	stats := build.StatsInfo()
+	buildKeys, probeKeys := p.LeftJoinKeys, p.RightJoinKeys
 	if buildSide == 1 {
-		left, right = right, left
+		buildKeys, probeKeys = probeKeys, buildKeys
 	}
 	for i, cond := range p.EqualConditions {
 		if cond.FuncName.L != ast.EQ {
 			continue
 		}
-		scan, col := icebergJoinFilterTarget(p.Children()[1-buildSide], right[i])
+		scan, col := icebergJoinFilterTarget(p.Children()[1-buildSide], probeKeys[i])
 		if scan == nil || scan.IcebergJoinFilter != nil && scan.IcebergJoinFilter.JoinID != p.ID() {
 			continue
 		}
@@ -573,36 +606,45 @@ func (p *PhysicalHashJoin) icebergJoinRuntimeTarget() (base.PhysicalPlan, *expre
 		if typ == nil {
 			typ = scan.IcebergScan.MetricsIntegerField(int(col.ID))
 		}
-		if typ != nil && icebergJoinKeyCompatible(cond, typ, left[i].RetType, right[i].RetType, &col.FieldType) {
-			return build, left[i], scan, col, typ, i
+		key := buildKeys[i]
+		if typ == nil || !icebergJoinKeyCompatible(cond, typ, key.RetType, probeKeys[i].RetType, &col.FieldType) {
+			continue
+		}
+		candidate := icebergJoinCandidate{
+			scan: scan, buildKey: key,
+			filter: IcebergJoinFilter{JoinID: p.ID(), KeyIndex: i, Column: col, SourceType: typ},
+		}
+		estimate := scan.IcebergEstimate
+		var rows, ndv float64
+		var reliable bool
+		if stats != nil {
+			rows, ndv, reliable = stats.RowCount, min(stats.RowCount, stats.ColNDVs[key.UniqueID]), stats.StatsVersion != 0
+		}
+		candidate.filter.Fallback = estimate.RuntimePruningFallback(col.ID, rows, ndv, reliable)
+		if candidate.filter.Fallback == "" && estimate != nil {
+			candidate.savings = estimate.RuntimePruningSavings(col.ID, rows, ndv, reliable)
+			candidate.netBytes = candidate.savings.NetBytes(estimate.ScanBytes)
+		}
+		if candidate.betterThan(best) {
+			best = candidate
 		}
 	}
-	return nil, nil, nil, nil, nil, 0
+	return best
 }
 
 func (p *PhysicalHashJoin) setIcebergJoinFilter() {
-	build, key, scan, col, typ, index := p.icebergJoinRuntimeTarget()
-	if scan == nil {
-		return
+	target := p.icebergJoinRuntimeTarget()
+	if target.scan != nil {
+		target.scan.IcebergJoinFilter = &target.filter
 	}
-	scan.IcebergJoinFilter = &IcebergJoinFilter{JoinID: p.ID(), KeyIndex: index, Column: col, SourceType: typ,
-		Fallback: icebergJoinCostFallback(build.StatsInfo(), scan.IcebergEstimate, key.UniqueID, col.ID)}
 }
 
-func (p *PhysicalHashJoin) icebergJoinSavings() (*PhysicalMemTable, float64, float64, float64) {
-	build, key, scan, col, _, _ := p.icebergJoinRuntimeTarget()
-	if scan == nil {
-		return nil, 0, 0, 0
+func (p *PhysicalHashJoin) icebergJoinSavings() (*PhysicalMemTable, icebergcatalog.RuntimePruningEstimate) {
+	target := p.icebergJoinRuntimeTarget()
+	if target.savings.ByteFraction == 0 {
+		return nil, icebergcatalog.RuntimePruningEstimate{}
 	}
-	stats := build.StatsInfo()
-	if stats == nil || icebergJoinCostFallback(stats, scan.IcebergEstimate, key.UniqueID, col.ID) != "" {
-		return nil, 0, 0, 0
-	}
-	ratio, files, wait := scan.IcebergEstimate.RuntimePruningSavings(col.ID, stats.RowCount, stats.ColNDVs[key.UniqueID], stats.StatsVersion != 0)
-	if ratio == 0 {
-		return nil, 0, 0, 0
-	}
-	return scan, ratio, files, wait
+	return target.scan, target.savings
 }
 
 func icebergJoinKeyCompatible(cond *expression.ScalarFunction, typ iceberg.Type, build, probe, source *types.FieldType) bool {
@@ -628,16 +670,6 @@ func icebergJoinKeyCompatible(cond *expression.ScalarFunction, typ iceberg.Type,
 	default:
 		return false
 	}
-}
-
-// Do not alter the selected physical plan. Only forego waiting when the scan
-// cannot plausibly recover the build cost. With unknown/pseudo estimates, let
-// the execution budget decide rather than suppressing a potentially selective JOIN.
-func icebergJoinCostFallback(stats *property.StatsInfo, est *icebergcatalog.ScanEstimate, keyID, fieldID int64) string {
-	if stats == nil {
-		return est.RuntimePruningFallback(fieldID, 0, 0, false)
-	}
-	return est.RuntimePruningFallback(fieldID, stats.RowCount, stats.ColNDVs[keyID], stats.StatsVersion != 0)
 }
 
 func isTiKVJoinFilterBuild(plan base.PhysicalPlan) bool {

@@ -230,6 +230,146 @@ func checkIcebergHashJoinFilter(t *testing.T, tk *testkit.TestKit) {
 	require.NotContains(t, tk.MustQuery("explain analyze "+outer).String(), "runtime_pruning")
 }
 
+func TestIcebergCompositeJoinPruning(t *testing.T) {
+	defer config.RestoreFunc()()
+	ctx := context.Background()
+	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
+	writer, err := hadoop.NewCatalog("fixture", warehouse, nil)
+	require.NoError(t, err)
+	namespace := table.Identifier{"analytics"}
+	require.NoError(t, writer.CreateNamespace(ctx, namespace, nil))
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "grp", Required: true, Type: iceberg.Int64Type{}},
+		iceberg.NestedField{ID: 2, Name: "id", Required: true, Type: iceberg.Int64Type{}},
+		iceberg.NestedField{ID: 3, Name: "p", Required: true, Type: iceberg.Int32Type{}},
+		iceberg.NestedField{ID: 4, Name: "shard", Required: true, Type: iceberg.Int32Type{}},
+	)
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1000, Name: "p", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{4}, FieldID: 1001, Name: "shard", Transform: iceberg.IdentityTransform{}},
+	)
+	tbl, err := writer.CreateTable(ctx, table.Identifier{"analytics", "orders"}, sc, catalog.WithPartitionSpec(&spec))
+	require.NoError(t, err)
+	schema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+	require.NoError(t, err)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer builder.Release()
+	addPair := func(groups, ids []int64, part, shard int32) {
+		builder.Field(0).(*array.Int64Builder).AppendValues(groups, nil)
+		builder.Field(1).(*array.Int64Builder).AppendValues(ids, nil)
+		builder.Field(2).(*array.Int32Builder).AppendValues([]int32{part, part}, nil)
+		builder.Field(3).(*array.Int32Builder).AppendValues([]int32{shard, shard}, nil)
+	}
+	appendPartition := func() {
+		rec := builder.NewRecordBatch()
+		reader, err := array.NewRecordReader(schema, []arrow.RecordBatch{rec})
+		rec.Release()
+		require.NoError(t, err)
+		tbl, err = tbl.Append(ctx, reader, nil)
+		reader.Release()
+		require.NoError(t, err)
+	}
+	// The first snapshot has ten overlapping grp values and disjoint id ranges.
+	for i := range int64(10) {
+		addPair([]int64{1, 1}, []int64{10*i + 1, 10*i + 2}, 1, int32(i))
+	}
+	appendPartition()
+	require.EqualValues(t, 10, tbl.CurrentSnapshot().Summary.Properties.GetInt64("total-data-files", -1))
+	firstSnapshot := tbl.CurrentSnapshot().SnapshotID
+	// A second partition reverses the file distributions of the two join keys.
+	for i := range int64(4) {
+		addPair([]int64{10*i + 101, 10*i + 102}, []int64{901, 901}, 2, int32(i))
+	}
+	appendPartition()
+	require.EqualValues(t, 14, tbl.CurrentSnapshot().Summary.Properties.GetInt64("total-data-files", -1))
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/analytics/tables":
+			fmt.Fprint(w, `{"identifiers":[{"namespace":["analytics"],"name":"orders"}]}`)
+		case "/v1/namespaces/analytics/tables/orders":
+			err := json.NewEncoder(w).Encode(map[string]any{
+				"metadata-location": tbl.MetadataLocation(),
+				"metadata":          tbl.Metadata(),
+			})
+			if err != nil {
+				t.Errorf("encode Iceberg metadata: %v", err)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	store := createStoreWithIcebergCatalogs(t,
+		model.IcebergCatalogInfo{Name: pmodel.NewCIStr("lake"), URI: server.URL, DataRoot: warehouse},
+	)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table dim_keys (n bigint primary key, grp bigint, id bigint, active int)")
+	tk.MustExec("create table dim_one (n bigint primary key)")
+	tk.MustExec("create table dim_two (n bigint primary key)")
+	var values []string
+	for i := range 10 {
+		values = append(values, fmt.Sprintf("(%d,1,%d,%d)", i, 10*i+1, i%4))
+	}
+	// Same id with the wrong grp ensures both equalities are still enforced.
+	values = append(values, "(10,2,41,4)", "(11,111,901,5)")
+	tk.MustExec("insert into dim_keys values " + strings.Join(values, ","))
+	tk.MustExec("insert into dim_one values (4),(10)")
+	tk.MustExec("insert into dim_two values (4),(10)")
+	tk.MustExec("create table no_stats like dim_keys")
+	tk.MustExec("insert into no_stats select * from dim_keys")
+	tk.MustExec("update dim_keys set active=4 where n=4")
+	tk.MustExec("analyze table dim_keys, dim_one, dim_two all columns")
+
+	lake := fmt.Sprintf("lake.analytics.orders for version as of %d as o", firstSnapshot)
+	conditions := []string{"o.grp=d.grp and o.id=d.id", "o.id=d.id and o.grp=d.grp"}
+	for _, mode := range []struct {
+		cost int
+		hash string
+	}{{1, "legacy"}, {2, "optimized"}} {
+		tk.MustExec(fmt.Sprintf("set tidb_cost_model_version=%d, tidb_hash_join_version='%s'", mode.cost, mode.hash))
+		for _, shape := range []struct{ hint, joins string }{
+			{"HASH_JOIN_BUILD(d)", ""},
+			{"LEADING(o,d,x,y) HASH_JOIN_BUILD(d)", " join dim_one x on x.n=d.n join dim_two y on y.n=x.n"},
+		} {
+			for _, static := range []string{"", " and o.p=1"} {
+				for _, cond := range conditions {
+					query := "select /*+ " + shape.hint + " */ o.id from " + lake +
+						" join dim_keys d on " + cond + shape.joins + " where d.active=4" + static
+					tk.MustQuery(query).Check(testkit.Rows("41"))
+					plan := tk.MustQuery("explain analyze " + query).String()
+					require.Contains(t, plan, "runtime file metrics filter for id from HashJoin(Build)", query)
+					require.Contains(t, plan, "est_saved_files:", query)
+					require.Contains(t, plan, "data_files_opened: 1,", query)
+				}
+			}
+		}
+	}
+
+	for _, cond := range conditions {
+		query := "select o.grp from lake.analytics.orders as o join dim_keys d on " + cond + " where d.active=5 and o.p=2"
+		tk.MustQuery(query).Check(testkit.Rows("111"))
+		plan := tk.MustQuery("explain analyze " + query).String()
+		require.Contains(t, plan, "runtime file metrics filter for grp from HashJoin(Build)", query)
+		require.Contains(t, plan, "data_files_opened: 1,", query)
+	}
+
+	dense := "select /*+ HASH_JOIN_BUILD(d) */ count(*) from " + lake + " join dim_keys d on " + conditions[0]
+	tk.MustQuery(dense).Check(testkit.Rows("10"))
+	require.Contains(t, tk.MustQuery("explain analyze "+dense).String(), "data_files_opened: 10,")
+	for _, cond := range conditions {
+		unknown := "select /*+ HASH_JOIN_BUILD(d) */ o.id from " + lake + " join no_stats d on " + cond + " where d.n=4"
+		tk.MustQuery(unknown).Check(testkit.Rows("41"))
+		plan := tk.MustQuery("explain analyze " + unknown).String()
+		require.Contains(t, plan, "runtime file metrics filter for grp from HashJoin(Build)", unknown)
+		require.NotContains(t, plan, "est_saved_files:", unknown)
+	}
+}
+
 func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *table.Table) {
 	t.Helper()
 	ctx := context.Background()
