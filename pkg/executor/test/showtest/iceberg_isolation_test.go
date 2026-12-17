@@ -171,7 +171,7 @@ func icebergIsolationFixture(t *testing.T, root string) (map[string][]byte, tabl
 	snapshot.SnapshotID, snapshot.SequenceNumber = snapshotID, sequence
 	snapshot.ParentSnapshotID = nil
 	spec, schema := source.Spec(), source.Schema()
-	var entries []iceberg.ManifestEntry
+	entries := make([]iceberg.ManifestEntry, 0, len(files))
 	for i, task := range files {
 		file := task.File
 		local, err := url.Parse(file.FilePath())

@@ -341,7 +341,7 @@ func TestIcebergCompositeJoinPruning(t *testing.T) {
 	tk.MustExec("create table dim_keys (n bigint primary key, grp bigint, id bigint, active int)")
 	tk.MustExec("create table dim_one (n bigint primary key)")
 	tk.MustExec("create table dim_two (n bigint primary key)")
-	var values []string
+	values := make([]string, 0, 12)
 	for i := range 10 {
 		values = append(values, fmt.Sprintf("(%d,1,%d,%d)", i, 10*i+1, i%4))
 	}
