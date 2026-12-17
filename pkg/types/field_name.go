@@ -30,8 +30,11 @@ type FieldName struct {
 	TblName     model.CIStr
 	ColName     model.CIStr
 
-	Hidden  bool
-	Iceberg bool // Privileges for this column are checked on its Iceberg scan.
+	Hidden bool
+
+	// SelectPrivilegeAtRelation identifies a column whose originating relation
+	// registers a SELECT check for all its columns.
+	SelectPrivilegeAtRelation bool
 
 	// NotExplicitUsable is used for mark whether a column can be explicit used in SQL.
 	// update stmt can write `writeable` column implicitly but cannot use non-public columns explicit.

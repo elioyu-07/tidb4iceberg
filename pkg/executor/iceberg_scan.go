@@ -84,7 +84,7 @@ func findIcebergJoinFilterScan(probe exec.Executor, joinID int) *icebergScanExec
 func (e *icebergScanExec) Open(ctx context.Context) error {
 	vars := e.Ctx().GetSessionVars()
 	pm := privilege.GetPrivilegeManager(e.Ctx())
-	if pm != nil && !pm.RequestIcebergSelect(vars.ActiveRoles, e.plan.IcebergScan.Config.PrivilegeDB, e.plan.Table.Name.O, e.plan.IcebergScan.PrivilegeKey) {
+	if pm != nil && !pm.RequestExternalTableSelect(vars.ActiveRoles, e.plan.IcebergScan.Config.PrivilegeDB, e.plan.Table.Name.O, e.plan.IcebergScan.PrivilegeKey) {
 		user, host := auth.GetUserAndHostName(vars.User)
 		return exeerrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, e.plan.Table.Name.O)
 	}

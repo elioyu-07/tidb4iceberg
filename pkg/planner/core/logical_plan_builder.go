@@ -1507,7 +1507,7 @@ func (b *PlanBuilder) buildProjectionFieldNameFromExpressions(_ context.Context,
 func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression, name *types.FieldName, genName string) *types.FieldName {
 	_, isCol := expr.(*expression.Column)
 	var origTblName, origColName, dbName, colName, tblName pmodel.CIStr
-	var icebergSource bool
+	var selectPrivilegeAtRelation bool
 	if genName != "" {
 		// for case like: gid_, gpos_
 		colName = pmodel.NewCIStr(expr.StringWithCtx(ctx, errors.RedactLogDisable))
@@ -1516,18 +1516,18 @@ func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression
 		origTblName, origColName, dbName = name.OrigTblName, name.OrigColName, name.DBName
 		colName = pmodel.NewCIStr("ex_" + name.ColName.O)
 		tblName = pmodel.NewCIStr("ex_" + name.TblName.O)
-		icebergSource = name.Iceberg
+		selectPrivilegeAtRelation = name.SelectPrivilegeAtRelation
 	} else {
 		// Other: complicated expression.
 		colName = pmodel.NewCIStr("ex_" + expr.StringWithCtx(ctx, errors.RedactLogDisable))
 	}
 	newName := &types.FieldName{
-		TblName:     tblName,
-		OrigTblName: origTblName,
-		ColName:     colName,
-		OrigColName: origColName,
-		DBName:      dbName,
-		Iceberg:     icebergSource,
+		TblName:                   tblName,
+		OrigTblName:               origTblName,
+		ColName:                   colName,
+		OrigColName:               origColName,
+		DBName:                    dbName,
+		SelectPrivilegeAtRelation: selectPrivilegeAtRelation,
 	}
 	return newName
 }
@@ -1535,7 +1535,7 @@ func buildExpandFieldName(ctx expression.EvalContext, expr expression.Expression
 // buildProjectionField builds the field object according to SelectField in projection.
 func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPlan, field *ast.SelectField, expr expression.Expression) (*expression.Column, *types.FieldName, error) {
 	var origTblName, tblName, origColName, colName, dbName pmodel.CIStr
-	var icebergSource bool
+	var selectPrivilegeAtRelation bool
 	innerNode := getInnerFromParenthesesAndUnaryPlus(field.Expr)
 	col, isCol := expr.(*expression.Column)
 	// For correlated columns (e.g., from LATERAL joins), use the AST column name
@@ -1553,7 +1553,7 @@ func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPl
 			name = p.OutputNames()[idx]
 		}
 		colName, origColName, tblName, origTblName, dbName = b.buildProjectionFieldNameFromColumns(field, colNameField, name)
-		icebergSource = name.Iceberg
+		selectPrivilegeAtRelation = name.SelectPrivilegeAtRelation
 	} else if colNameField, ok := innerNode.(*ast.ColumnNameExpr); ok && !isCol {
 		if _, isCorCol := expr.(*expression.CorrelatedColumn); isCorCol {
 			// Correlated column reference (e.g., `t.a` in LATERAL subquery).
@@ -1582,12 +1582,12 @@ func (b *PlanBuilder) buildProjectionField(ctx context.Context, p base.LogicalPl
 		}
 	}
 	name := &types.FieldName{
-		TblName:     tblName,
-		OrigTblName: origTblName,
-		ColName:     colName,
-		OrigColName: origColName,
-		DBName:      dbName,
-		Iceberg:     icebergSource,
+		TblName:                   tblName,
+		OrigTblName:               origTblName,
+		ColName:                   colName,
+		OrigColName:               origColName,
+		DBName:                    dbName,
+		SelectPrivilegeAtRelation: selectPrivilegeAtRelation,
 	}
 	if isCol {
 		return col, name, nil
@@ -5514,7 +5514,6 @@ func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, ta
 			ColName:     col.Name,
 			OrigTblName: tableInfo.Name,
 			OrigColName: col.Name,
-			Iceberg:     external != nil,
 		})
 		// NOTE: Rewrite the expression if memory table supports generated columns in the future
 		newCol := &expression.Column{

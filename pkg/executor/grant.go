@@ -894,7 +894,7 @@ func qualifiedIcebergGrant(ctx context.Context, sctx sessionctx.Context, level *
 	vars := sctx.GetSessionVars()
 	if pm := privilege.GetPrivilegeManager(sctx); pm != nil &&
 		(!pm.RequestVerification(vars.ActiveRoles, db, "", "", mysql.GrantPriv) ||
-			!pm.RequestIcebergSelect(vars.ActiveRoles, db, level.TableName, "")) {
+			!pm.RequestExternalTableSelect(vars.ActiveRoles, db, level.TableName, "")) {
 		user, host := auth.GetUserAndHostName(vars.User)
 		return nil, exeerrors.ErrDBaccessDenied.GenWithStackByArgs(user, host, level.DBName)
 	}

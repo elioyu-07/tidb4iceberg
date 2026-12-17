@@ -1796,7 +1796,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	}
 
 	resolved := &resolve.TableNameW{
-		TableName: tn, ExternalPrivilegeKey: source.PrivilegeKey, ExternalPrivilegeDB: cfg.PrivilegeDB,
+		TableName: tn, ExternalPrivilege: resolve.ExternalPrivilegeTarget{Database: cfg.PrivilegeDB, Key: source.PrivilegeKey},
 	}
 	if scanTable || showSnapshots || showMetadata {
 		p.resolveCtx.RequireRebind(snapshotReason)
@@ -1839,7 +1839,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 
 func (p *preprocessor) checkIcebergSelect(tn *ast.TableName, db, key string) error {
 	vars := p.sctx.GetSessionVars()
-	if pm := privilege.GetPrivilegeManager(p.sctx); pm != nil && !pm.RequestIcebergSelect(vars.ActiveRoles, db, tn.Name.O, key) {
+	if pm := privilege.GetPrivilegeManager(p.sctx); pm != nil && !pm.RequestExternalTableSelect(vars.ActiveRoles, db, tn.Name.O, key) {
 		user, host := auth.GetUserAndHostName(vars.User)
 		return plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, tn.Name.O)
 	}

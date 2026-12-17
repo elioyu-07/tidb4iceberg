@@ -149,8 +149,8 @@ func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, d
 	return p.requestVerification(activeRoles, db, table, table, column, priv)
 }
 
-// RequestIcebergSelect checks SELECT using the UUID-bound privilege key.
-func (p *UserPrivileges) RequestIcebergSelect(activeRoles []*auth.RoleIdentity, db, table, key string) bool {
+// RequestExternalTableSelect checks SELECT using the UUID-bound privilege key.
+func (p *UserPrivileges) RequestExternalTableSelect(activeRoles []*auth.RoleIdentity, db, table, key string) bool {
 	if key != "" && !strings.HasPrefix(key, privilege.IcebergTableGrantPrefix) {
 		return false
 	}

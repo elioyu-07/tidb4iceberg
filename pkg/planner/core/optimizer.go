@@ -143,8 +143,8 @@ func CheckPrivilege(activeRoles []*auth.RoleIdentity, pm privilege.Manager, vs [
 				}
 				return v.err
 			}
-		} else if v.icebergKey != "" {
-			if !pm.RequestIcebergSelect(activeRoles, v.db, v.table, v.icebergKey) {
+		} else if v.externalTableKey != "" {
+			if !pm.RequestExternalTableSelect(activeRoles, v.db, v.table, v.externalTableKey) {
 				if v.err == nil {
 					return plannererrors.ErrPrivilegeCheckFail.GenWithStackByArgs(v.privilege.String())
 				}
@@ -238,7 +238,7 @@ func CheckTableLock(ctx tablelock.TableLockReadContext, is infoschema.InfoSchema
 
 	checker := lock.NewChecker(ctx, is)
 	for i := range vs {
-		if vs[i].icebergKey != "" {
+		if vs[i].externalTableKey != "" {
 			continue
 		}
 		err := checker.CheckTableLock(vs[i].db, vs[i].table, vs[i].privilege, vs[i].alterWritable)

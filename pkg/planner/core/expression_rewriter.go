@@ -2515,7 +2515,7 @@ func (er *expressionRewriter) collectPrivsForCount() {
 	// dbName -> tableName
 	tableNames := make(map[string]map[string]struct{})
 	for _, fieldName := range er.names {
-		if fieldName.Iceberg {
+		if fieldName.SelectPrivilegeAtRelation {
 			continue
 		}
 		tblName := &ast.TableName{
@@ -2856,7 +2856,7 @@ func (b *PlanBuilder) appendColNamesToVisitInfo(columnVisited []*ast.ColumnName)
 }
 
 func (er *expressionRewriter) precollectColNames(fieldName *types.FieldName) {
-	if fieldName.Iceberg {
+	if fieldName.SelectPrivilegeAtRelation {
 		return
 	}
 	colName := &ast.ColumnName{

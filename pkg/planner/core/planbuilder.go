@@ -89,10 +89,10 @@ type visitInfo struct {
 	// if table is not "" and column is "", it means this is a table-level privilege
 	table string
 	// if column is not "", it means this is a column-level privilege
-	column        string
-	icebergKey    string
-	err           error
-	alterWritable bool
+	column           string
+	externalTableKey string
+	err              error
+	alterWritable    bool
 	// if multiple privileges is provided, user should
 	// have at least one privilege to pass the check.
 	dynamicPrivs     []string
@@ -104,7 +104,7 @@ func (v *visitInfo) Equals(other *visitInfo) bool {
 		v.db == other.db &&
 		v.table == other.table &&
 		v.column == other.column &&
-		v.icebergKey == other.icebergKey &&
+		v.externalTableKey == other.externalTableKey &&
 		v.err == other.err &&
 		v.alterWritable == other.alterWritable &&
 		reflect.DeepEqual(v.dynamicPrivs, other.dynamicPrivs) &&

@@ -53,8 +53,8 @@ type VerificationInfo struct {
 
 // Manager is the interface for providing privilege related operations.
 type Manager interface {
-	// RequestIcebergSelect checks SELECT for an Iceberg table's catalog identity.
-	RequestIcebergSelect(roles []*auth.RoleIdentity, db, table, key string) bool
+	// RequestExternalTableSelect checks SELECT in an external catalog grant scope.
+	RequestExternalTableSelect(roles []*auth.RoleIdentity, db, table, key string) bool
 
 	// ShowGrants shows granted privileges for user.
 	ShowGrants(sctx sessionctx.Context, user *auth.UserIdentity, roles []*auth.RoleIdentity) ([]string, error)

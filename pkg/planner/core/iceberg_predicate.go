@@ -48,12 +48,20 @@ func (b *PlanBuilder) buildExternalDataSource(ctx context.Context, resolved *res
 		return nil, fmt.Errorf("unsupported external scan binding %T", resolved.ExternalRead)
 	}
 	user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+	target := resolved.ExternalPrivilege
 	b.visitInfo = append(b.visitInfo, visitInfo{
-		privilege: mysql.SelectPriv, db: resolved.ExternalPrivilegeDB, table: resolved.TableInfo.Name.O,
-		icebergKey: resolved.ExternalPrivilegeKey,
-		err:        plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, resolved.Name.O),
+		privilege: mysql.SelectPriv, db: target.Database, table: resolved.TableInfo.Name.O,
+		externalTableKey: target.Key,
+		err:              plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, resolved.Name.O),
 	})
-	return b.buildMemTable(ctx, resolved.Schema, resolved.TableInfo, source)
+	scan, err := b.buildMemTable(ctx, resolved.Schema, resolved.TableInfo, source)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range scan.OutputNames() {
+		name.SelectPrivilegeAtRelation = true
+	}
+	return scan, nil
 }
 
 type icebergPredicateExtractor struct {

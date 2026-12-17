@@ -147,6 +147,33 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 	require.Greater(t, catalogRequests.Load(), catalogBefore)
 	require.Greater(t, objectRequests.Load(), objectsBefore)
 	require.Positive(t, parquetRequests.Load())
+
+	// Both tables use the same database and table names. Only the binding
+	// identifies which relation owns each column's SELECT requirement.
+	const external = "select e.title from isolation_lake.test.orders e order by e.id"
+	const mixed = "select e.id,n.amount from isolation_lake.test.orders e join test.orders n on e.id=n.id order by e.id"
+	reader.MustGetErrCode(external, mysql.ErrTableaccessDenied)
+	admin.MustExec("grant select on isolation_lake.test.orders to isolation_reader")
+	reader.MustQuery(external).Check(testkit.Rows("red", "<nil>"))
+	reader.MustQuery(mixed).Check(testkit.Rows("1 5", "2 9"))
+	reader.MustQuery("select count(*) from (select e.title as title from isolation_lake.test.orders e) d").
+		Check(testkit.Rows("2"))
+	reader.MustQuery("select count(*) from isolation_lake.test.orders e join test.orders n on e.id=n.id").
+		Check(testkit.Rows("2"))
+	reader.MustGetErrCode("select n.confidential from isolation_lake.test.orders e join test.orders n on e.id=n.id",
+		mysql.ErrColumnaccessDenied)
+	reader.MustExec("prepare mixed_privileges from '" + mixed + "'")
+	reader.MustQuery("execute mixed_privileges").Check(testkit.Rows("1 5", "2 9"))
+
+	admin.MustExec("revoke select (id,amount) on test.orders from isolation_reader")
+	reader.MustQuery(external).Check(testkit.Rows("red", "<nil>"))
+	reader.MustGetErrCode("select count(*) from test.orders", mysql.ErrTableaccessDenied)
+	reader.MustGetErrCode("execute mixed_privileges", mysql.ErrColumnaccessDenied)
+
+	admin.MustExec("grant select (id,amount) on test.orders to isolation_reader")
+	admin.MustExec("revoke select on isolation_lake.test.orders from isolation_reader")
+	reader.MustQuery(point).Check(testkit.Rows("9"))
+	reader.MustGetErrCode("execute mixed_privileges", mysql.ErrTableaccessDenied)
 }
 
 func icebergIsolationFixture(t *testing.T, root string) (map[string][]byte, table.Metadata) {

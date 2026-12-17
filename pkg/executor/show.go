@@ -512,7 +512,7 @@ func (e *ShowExec) fetchIcebergNamespaces(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if pm != nil && !pm.RequestIcebergSelect(roles, ns.PrivilegeDB, "", "") {
+		if pm != nil && !pm.RequestExternalTableSelect(roles, ns.PrivilegeDB, "", "") {
 			tables, err := e.fetchIcebergTables(ctx, ns, "", nil)
 			if err != nil {
 				return err
@@ -755,7 +755,7 @@ func (e *ShowExec) fetchIcebergTables(ctx context.Context, cfg config.IcebergCat
 		if (filter != "" && name.L != filter) || (pattern != nil && !pattern.DoMatch(name.L)) {
 			continue
 		}
-		if pm != nil && !pm.RequestIcebergSelect(roles, cfg.PrivilegeDB, name.O, "") {
+		if pm != nil && !pm.RequestExternalTableSelect(roles, cfg.PrivilegeDB, name.O, "") {
 			tbl, err := catalog.Load(ctx, name)
 			if terror.ErrorEqual(err, infoschema.ErrTableNotExists) {
 				continue
@@ -763,7 +763,7 @@ func (e *ShowExec) fetchIcebergTables(ctx context.Context, cfg config.IcebergCat
 			if err != nil {
 				return nil, err
 			}
-			if !pm.RequestIcebergSelect(roles, cfg.PrivilegeDB, name.O, catalog.PrivilegeKey(tbl)) {
+			if !pm.RequestExternalTableSelect(roles, cfg.PrivilegeDB, name.O, catalog.PrivilegeKey(tbl)) {
 				continue
 			}
 		}
@@ -836,7 +836,7 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	var cols []*table.Column
 	var name, externalKey string
 	if e.Table != nil {
-		externalKey = e.Table.ExternalPrivilegeKey
+		externalKey = e.Table.ExternalPrivilege.Key
 	}
 	if externalKey != "" {
 		name = e.Table.TableInfo.Name.O
@@ -884,7 +884,7 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
 	priv := mysql.InsertPriv | mysql.SelectPriv | mysql.UpdatePriv | mysql.ReferencesPriv
 	if externalKey != "" {
-		if checker != nil && !checker.RequestIcebergSelect(activeRoles, e.Table.ExternalPrivilegeDB, name, externalKey) {
+		if checker != nil && !checker.RequestExternalTableSelect(activeRoles, e.Table.ExternalPrivilege.Database, name, externalKey) {
 			return e.tableAccessDenied("SELECT", name)
 		}
 		passTblPrivCheck = true
@@ -1727,7 +1727,7 @@ func (e *ShowExec) fetchShowClusterConfigs() error {
 func (e *ShowExec) fetchShowIcebergMetadata(ctx context.Context) error {
 	vars := e.Ctx().GetSessionVars()
 	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
-		!pm.RequestIcebergSelect(vars.ActiveRoles, e.Table.ExternalPrivilegeDB, e.Table.Name.O, e.Table.ExternalPrivilegeKey) {
+		!pm.RequestExternalTableSelect(vars.ActiveRoles, e.Table.ExternalPrivilege.Database, e.Table.Name.O, e.Table.ExternalPrivilege.Key) {
 		return e.tableAccessDenied("SELECT", e.Table.Name.O)
 	}
 	source, ok := e.Table.IcebergMetadata.(*icebergcatalog.ScanSource)
@@ -1803,7 +1803,7 @@ func (e *ShowExec) showIcebergPartitions(ctx context.Context, source *icebergcat
 func (e *ShowExec) fetchShowSnapshots() error {
 	vars := e.Ctx().GetSessionVars()
 	if pm := privilege.GetPrivilegeManager(e.Ctx()); pm != nil &&
-		!pm.RequestIcebergSelect(vars.ActiveRoles, e.Table.ExternalPrivilegeDB, e.Table.Name.O, e.Table.ExternalPrivilegeKey) {
+		!pm.RequestExternalTableSelect(vars.ActiveRoles, e.Table.ExternalPrivilege.Database, e.Table.Name.O, e.Table.ExternalPrivilege.Key) {
 		return e.tableAccessDenied("SELECT", e.Table.Name.O)
 	}
 	for _, snapshot := range e.Table.Snapshots {

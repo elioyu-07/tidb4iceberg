@@ -27,14 +27,19 @@ import (
 // TableNameW is a wrapper around ast.TableName to store more information.
 type TableNameW struct {
 	*ast.TableName
-	DBInfo    *model.DBInfo
-	TableInfo *model.TableInfo
-	// ExternalPrivilegeKey identifies an Iceberg table for SELECT checks.
-	ExternalPrivilegeKey string
-	ExternalPrivilegeDB  string
-	ExternalRead         ExternalTableRead
-	IcebergMetadata      any // Pinned source for SHOW ICEBERG metadata.
-	Snapshots            []Snapshot
+	DBInfo            *model.DBInfo
+	TableInfo         *model.TableInfo
+	ExternalPrivilege ExternalPrivilegeTarget
+	ExternalRead      ExternalTableRead
+	IcebergMetadata   any // Pinned source for SHOW ICEBERG metadata.
+	Snapshots         []Snapshot
+}
+
+// ExternalPrivilegeTarget identifies the grant scope and stable table identity
+// of an external relation.
+type ExternalPrivilegeTarget struct {
+	Database string
+	Key      string
 }
 
 // ExternalTableRead describes a read bound to a particular external table version.
