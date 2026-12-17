@@ -1,50 +1,22 @@
-🥟 Dumpling
-============
+# Dumpling
 
-[![Build Status](https://travis-ci.org/pingcap/dumpling.svg?branch=master)](https://travis-ci.org/pingcap/dumpling)
-[![codecov](https://codecov.io/gh/pingcap/dumpling/branch/master/graph/badge.svg)](https://codecov.io/gh/pingcap/dumpling)
-[![API Docs](https://img.shields.io/badge/go.dev-reference-007d9c?logo=go&logoColor=white)](https://pkg.go.dev/github.com/pingcap/dumpling)
-[![Go Report Card](https://goreportcard.com/badge/github.com/pingcap/dumpling)](https://goreportcard.com/report/github.com/pingcap/dumpling)
-[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fpingcap%2Fdumpling.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fpingcap%2Fdumpling?ref=badge_shield)
+Dumpling exports SQL or CSV from a MySQL-compatible database. See the [TiDB Dumpling guide](https://docs.pingcap.com/tidb/stable/dumpling-overview) and the fixed upstream guides in [English](https://github.com/pingcap/tidb/blob/8b857efa20363d50a8fa2ea7dd9809a85a61b115/dumpling/docs/en/user-guide.md) and [Chinese](https://github.com/pingcap/tidb/blob/8b857efa20363d50a8fa2ea7dd9809a85a61b115/dumpling/docs/cn/user-guide.md).
 
-**Dumpling** is a tool and a Go library for creating SQL dump from a MySQL-compatible database.
-It is intended to replace `mysqldump` and `mydumper` when targeting TiDB.
+## Build and test
 
-You may read the [design document](https://github.com/pingcap/community/blob/master/rfc/2019-12-06-dumpling.md), [English user guide](docs/en/user-guide.md) and [中文使用手册](docs/cn/user-guide.md) for details.
+Use the Go version in [go.mod](../go.mod). Run these commands from the repository root.
 
-Features
---------
+```sh
+make build_dumpling
+make dumpling_unit_test
+```
 
-> Dumpling is currently in early development stage, and most features are incomplete. Contributions are welcomed!
+The binary is `bin/dumpling`. The integration suite expects the MySQL client and a local test MySQL server. See [the integration workflow](../.github/workflows/integration-test-dumpling.yml) for its service configuration and binary setup.
 
-- [x] SQL dump is split into multiple files (like `mydumper`) for easy management.
-- [x] Export multiple tables in parallel to speed up execution.
-- [x] Multiple output formats: SQL, CSV, ...
-- [ ] Write to cloud storage (S3, GCS) natively
-- [x] Advanced table filtering
+```sh
+sh dumpling/install.sh
+make server build_lightning
+make dumpling_integration_test
+```
 
-Any questions? Let's discuss on [TiDB Internals forum](https://internals.tidb.io/)!
-
-Building
---------
-
-1. Under directory `tidb`
-2. Run `make build_dumpling` to compile. The output is in `bin/dumpling`.
-3. Run `make dumpling_unit_test` to run the unit tests.
-4. Run `make dumpling_integration_test` to run integration tests. For integration test:
-  - The following executables must be copied or generated or linked into these locations:
-    * `bin/sync_diff_inspector` (download from [tidb-enterprise-tools-latest-linux-amd64](https://download.pingcap.com/tidb-enterprise-tools-latest-linux-amd64.tar.gz))
-    * `bin/tidb-server` (download from [tidb-master-linux-amd64](https://download.pingcap.com/tidb-master-linux-amd64.tar.gz))
-    * `bin/tidb-lightning` (download from [tidb-toolkit-latest-linux-amd64](https://download.pingcap.com/tidb-toolkit-latest-linux-amd64.tar.gz))
-    * `bin/minio` (download from <https://min.io/download>)
-    * Now, you can run `sh ./dumpling/install.sh` to get the above binary files.
-  - The following programs must be installed:
-    * `mysql` (the CLI client)
-  - There must be a local mysql server listening on `127.0.0.1:3306`, and an active user with no password that can be connected through this TCP address.
-
-License
--------
-
-Dumpling is under the Apache 2.0 license. See the [LICENSE](./LICENSE) file for details.
-
-[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fpingcap%2Fdumpling.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Fpingcap%2Fdumpling?ref=badge_large)
+Dumpling is covered by the repository's [Apache 2.0 license](../LICENSE).

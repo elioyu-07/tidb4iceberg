@@ -34,7 +34,6 @@ header:
     - ".codecov.yml"
     - "Jenkinsfile"
     - ".editorconfig"
-    - "hooks/pre-commit"
     - "**/go.mod"
     - "**/go.sum"
     - "LICENSE"

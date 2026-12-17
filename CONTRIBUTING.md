@@ -9,4 +9,6 @@ TiLake builds on TiDB. Use this repository for Iceberg integration changes and r
 3. Follow the [development rules](AGENTS.md) for the affected code. Use the [Iceberg regression guide](tests/iceberg/README.md) for SQL and Spark comparisons. Changes to shared SQL paths also need the affected native TiDB regression checks.
 4. In the pull request, report which commands ran, their results, and any compatibility or test limitations. See the [Iceberg workflow](.github/workflows/iceberg-regression.yml) for the checks run by this repository.
 
+The optional [pre-commit configuration](.pre-commit-config.yaml) runs the repository precheck and Go module checks.
+
 Use the [issue tracker](https://github.com/elioyu-07/tidb4iceberg/issues) for bugs and proposals. See the [security policy](SECURITY.md) for vulnerability reports and the [code of conduct](CODE_OF_CONDUCT.md) for community expectations.

@@ -12,16 +12,13 @@
 
 ## Building
 
-To build binary:
+From the repository root, use the Go version in [go.mod](../go.mod).
 
-```bash
-$ cd ../tidb
-$ make build_lightning
+```sh
+make build_lightning
 ```
 
-Notice TiDB-Lightning supports building with Go version `Go >= 1.16`
-
-When TiDB-Lightning is built successfully, you can find binary in the `bin` directory.
+The binary is in `bin/`. See the [configuration example](tidb-lightning.toml).
 
 ## Running tests
 

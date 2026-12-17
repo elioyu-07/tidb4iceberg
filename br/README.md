@@ -1,14 +1,5 @@
 # BR
 
-[![Build Status](https://internal.pingcap.net/idc-jenkins/job/build_br_multi_branch/job/master/badge/icon)](https://internal.pingcap.net/idc-jenkins/job/build_br_multi_branch/job/master/)
-[![codecov](https://codecov.io/gh/pingcap/br/branch/master/graph/badge.svg)](https://codecov.io/gh/pingcap/br)
-[![LICENSE](https://img.shields.io/github/license/pingcap/br.svg)](https://github.com/pingcap/br/blob/master/LICENSE)
-[![Language](https://img.shields.io/badge/Language-Go-blue.svg)](https://golang.org/)
-[![GoDoc](https://img.shields.io/badge/Godoc-reference-blue.svg)](https://godoc.org/github.com/pingcap/br)
-[![Go Report Card](https://goreportcard.com/badge/github.com/pingcap/br)](https://goreportcard.com/report/github.com/pingcap/br)
-[![GitHub release](https://img.shields.io/github/tag/pingcap/br.svg?label=release)](https://github.com/pingcap/br/releases)
-[![GitHub release date](https://img.shields.io/github/release-date/pingcap/br.svg)](https://github.com/pingcap/br/releases)
-
 **Backup & Restore (BR)** is a command-line tool for distributed backup and restoration of the TiDB cluster data.
 
 ## Architecture
@@ -25,19 +16,18 @@
 
 [Restore SQL Statement](https://docs.pingcap.com/tidb/stable/sql-statement-restore)
 
+[Historical BR design notes](https://github.com/pingcap/tidb/tree/8b857efa20363d50a8fa2ea7dd9809a85a61b115/br/docs)
+
 ## Building
 
-To build binary and run test:
+From the repository root, use the Go version in [go.mod](../go.mod).
 
-```bash
-$ cd ../tidb
-$ make build_br
-$ make test
+```sh
+make build_br
+make br_unit_test
 ```
 
-Notice BR supports building with Go version `Go >= 1.16`
-
-When BR is built successfully, you can find binary in the `bin` directory.
+The binary is in `bin/`.
 
 ## Quick start(docker-compose)
 
@@ -126,7 +116,7 @@ mysql --host 127.0.0.1 -P4000 -E -e "SELECT COUNT(*) FROM test.order_line" -uroo
 
 ## Compatibility test
 
-See [COMPATBILE_TEST](./COMPATIBILITY_TEST.md)
+See [Compatibility test instructions](./COMPATIBILITY_TEST.md)
 
 ## Contributing
 
