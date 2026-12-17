@@ -31,6 +31,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/stretchr/testify/require"
 )
 
@@ -209,9 +210,9 @@ func TestIcebergRuntimePruningSavings(t *testing.T) {
 		PartitionNDV: map[int64]int64{partitionKey: 4}, MaxIdentityPartitionBytes: map[int64]int64{partitionKey: 2500},
 		MaxIdentityPartitionFiles: map[int64]int64{partitionKey: 2},
 		integerKeyFileBounds:      map[int64]integerKeyFileBound{fileKey: {files: 1, bytes: 1500}}}
-	require.Equal(t, RuntimePruningEstimate{ByteFraction: .75, FilesSaved: 6, WaitBytes: 320}, s.RuntimePruningSavings(partitionKey, 2, 1, true))
+	require.Equal(t, externaltable.RuntimePruningEstimate{ByteFraction: .75, FilesSaved: 6, WaitBytes: 320}, s.RuntimePruningSavings(partitionKey, 2, 1, true))
 	fileSavings := s.RuntimePruningSavings(fileKey, 2, 1, true)
-	require.Equal(t, RuntimePruningEstimate{ByteFraction: .85, FilesSaved: 7, WaitBytes: 320}, fileSavings)
+	require.Equal(t, externaltable.RuntimePruningEstimate{ByteFraction: .85, FilesSaved: 7, WaitBytes: 320}, fileSavings)
 	require.Equal(t, .75, fileSavings.CostByteFraction())
 	require.EqualValues(t, 8180, fileSavings.NetBytes(s.ScanBytes))
 	require.Empty(t, s.RuntimePruningSavings(partitionKey, 4, 4, true))

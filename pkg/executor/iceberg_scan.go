@@ -29,6 +29,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/executor/join"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -44,6 +45,7 @@ import (
 type icebergScanExec struct {
 	exec.BaseExecutor
 	plan                           *plannercore.PhysicalMemTable
+	source                         *icebergcatalog.ScanSource
 	scanCtx                        context.Context
 	cancel                         context.CancelFunc
 	closeScan                      func() error
@@ -65,26 +67,19 @@ type icebergScanExec struct {
 	skipScan                       bool
 }
 
-func findIcebergJoinFilterScan(probe exec.Executor, joinID int) *icebergScanExec {
-	for {
-		switch e := probe.(type) {
-		case *icebergScanExec:
-			if filter := e.plan.IcebergJoinFilter; filter != nil && filter.JoinID == joinID {
-				return e
-			}
-			return nil
-		case *SelectionExec, *ProjectionExec:
-			probe = probe.AllChildren()[0]
-		default:
-			return nil
-		}
+func (b *executorBuilder) buildExternalScan(plan *plannercore.PhysicalMemTable) exec.Executor {
+	source, ok := plan.ExternalRead.(*icebergcatalog.ScanSource)
+	if !ok {
+		b.err = fmt.Errorf("unsupported external scan binding %T", plan.ExternalRead)
+		return nil
 	}
+	return &icebergScanExec{BaseExecutor: exec.NewBaseExecutor(b.sctx, plan.Schema(), plan.ID()), plan: plan, source: source}
 }
 
 func (e *icebergScanExec) Open(ctx context.Context) error {
 	vars := e.Ctx().GetSessionVars()
 	pm := privilege.GetPrivilegeManager(e.Ctx())
-	if pm != nil && !pm.RequestExternalTableSelect(vars.ActiveRoles, e.plan.IcebergScan.Config.PrivilegeDB, e.plan.Table.Name.O, e.plan.IcebergScan.PrivilegeKey) {
+	if pm != nil && !pm.RequestExternalTableSelect(vars.ActiveRoles, e.source.Config.PrivilegeDB, e.plan.Table.Name.O, e.source.PrivilegeKey) {
 		user, host := auth.GetUserAndHostName(vars.User)
 		return exeerrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, e.plan.Table.Name.O)
 	}
@@ -100,7 +95,7 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 		e.memTracker = memory.NewTracker(e.ID(), -1)
 		e.memTracker.AttachTo(vars.StmtCtx.MemTracker)
 	}
-	if f := e.plan.IcebergJoinFilter; f != nil {
+	if f := e.plan.ExternalJoinFilter; f != nil {
 		if vars.DisableIcebergDynamicPruning {
 			e.runtimeStatus, e.runtimeFallback = "off", "session disabled"
 		} else if f.Fallback != "" {
@@ -113,27 +108,30 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 	return e.openScan()
 }
 
-func (e *icebergScanExec) runtimeFilterEnabled() bool {
-	return !e.Ctx().GetSessionVars().DisableIcebergDynamicPruning && e.plan.IcebergJoinFilter.Fallback == ""
-}
-
-func (e *icebergScanExec) buildKeyProjection() *icebergcatalog.RuntimeBucketProjection {
-	filter := e.plan.IcebergJoinFilter
-	e.bucketProjection = e.plan.IcebergScan.NewRuntimeBucketProjection(int(filter.Column.ID))
-	return e.bucketProjection
+func (e *icebergScanExec) attachBuildKeys(joinID int, keyColumns []int, receiver buildKeyFilterReceiver) {
+	filter := e.plan.ExternalJoinFilter
+	if filter == nil || filter.JoinID != joinID || filter.Fallback != "" || e.Ctx().GetSessionVars().DisableIcebergDynamicPruning {
+		return
+	}
+	receiver.SetBuildKeyFilter(keyColumns[filter.KeyIndex], e.encodeBuildKey, e.applyBuildKeyFilter)
+	projection := e.source.NewRuntimeBucketProjection(int(filter.FieldID))
+	e.bucketProjection = projection
+	if projection != nil {
+		receiver.SetBuildKeyProjection(projection.Reset, func(key join.BuildKey) bool { return projection.Add(key.Number) })
+	}
 }
 
 func (e *icebergScanExec) encodeBuildKey(row chunk.Row, index int) (join.BuildKey, bool) {
-	switch e.plan.IcebergJoinFilter.SourceType.(type) {
-	case iceberg.Int32Type, iceberg.Int64Type:
+	switch e.plan.ExternalJoinFilter.KeyKind {
+	case externaltable.JoinKeyInt32, externaltable.JoinKeyInt64:
 		return join.BuildKey{Number: row.GetInt64(index)}, true
-	case iceberg.StringType:
+	case externaltable.JoinKeyString:
 		text := row.GetString(index)
 		return join.BuildKey{Text: text}, utf8.ValidString(text)
-	case iceberg.DateType, iceberg.TimestampType, iceberg.TimestampTzType:
+	case externaltable.JoinKeyDate, externaltable.JoinKeyTimestamp, externaltable.JoinKeyTimestampWithZone:
 		value := row.GetTime(index)
 		loc := time.UTC
-		_, withZone := e.plan.IcebergJoinFilter.SourceType.(iceberg.TimestampTzType)
+		withZone := e.plan.ExternalJoinFilter.KeyKind == externaltable.JoinKeyTimestampWithZone
 		if withZone {
 			loc = e.Ctx().GetSessionVars().Location()
 		}
@@ -144,7 +142,7 @@ func (e *icebergScanExec) encodeBuildKey(row chunk.Row, index int) (join.BuildKe
 		if withZone && ambiguousIcebergInstant(instant) {
 			return join.BuildKey{}, false
 		}
-		if _, date := e.plan.IcebergJoinFilter.SourceType.(iceberg.DateType); date {
+		if e.plan.ExternalJoinFilter.KeyKind == externaltable.JoinKeyDate {
 			return join.BuildKey{Number: instant.Unix() / 86400}, true
 		}
 		return join.BuildKey{Number: instant.UnixMicro()}, true
@@ -184,7 +182,7 @@ func (e *icebergScanExec) applyBuildKeyFilter(result join.BuildKeyResult) {
 		e.runtimeStatus, e.runtimeFallback = "fallback", result.Fallback
 		return
 	}
-	f := e.plan.IcebergJoinFilter
+	f := e.plan.ExternalJoinFilter
 	if result.Projected {
 		e.runtimeStatus = "applied"
 		e.runtimeFilter = e.bucketProjection.Filter()
@@ -194,18 +192,18 @@ func (e *icebergScanExec) applyBuildKeyFilter(result join.BuildKeyResult) {
 	e.runtimeKeys = len(result.Keys)
 	literals := make([]iceberg.Literal, 0, e.runtimeKeys)
 	for key := range result.Keys {
-		switch f.SourceType.(type) {
-		case iceberg.Int32Type:
+		switch f.KeyKind {
+		case externaltable.JoinKeyInt32:
 			if key.Number >= math.MinInt32 && key.Number <= math.MaxInt32 {
 				literals = append(literals, iceberg.NewLiteral(int32(key.Number)))
 			}
-		case iceberg.Int64Type:
+		case externaltable.JoinKeyInt64:
 			literals = append(literals, iceberg.NewLiteral(key.Number))
-		case iceberg.StringType:
+		case externaltable.JoinKeyString:
 			literals = append(literals, iceberg.NewLiteral(key.Text))
-		case iceberg.DateType:
+		case externaltable.JoinKeyDate:
 			literals = append(literals, iceberg.NewLiteral(iceberg.Date(key.Number)))
-		case iceberg.TimestampType, iceberg.TimestampTzType:
+		case externaltable.JoinKeyTimestamp, externaltable.JoinKeyTimestampWithZone:
 			literals = append(literals, iceberg.NewLiteral(iceberg.Timestamp(key.Number)))
 		}
 	}
@@ -215,7 +213,7 @@ func (e *icebergScanExec) applyBuildKeyFilter(result join.BuildKeyResult) {
 		return
 	}
 	e.runtimeStatus = "applied"
-	e.runtimeFilter = &icebergcatalog.RuntimePartitionFilter{FieldID: int(f.Column.ID), Keys: literals}
+	e.runtimeFilter = &icebergcatalog.RuntimePartitionFilter{FieldID: int(f.FieldID), Keys: literals}
 }
 
 func (e *icebergScanExec) openScan() error {
@@ -223,7 +221,7 @@ func (e *icebergScanExec) openScan() error {
 	for i, col := range e.plan.Columns {
 		fields[i] = col.Name.O
 	}
-	opened, err := e.plan.IcebergScan.OpenWithRuntimeFilter(e.scanCtx, fields, e.filter, e.MaxChunkSize(), e.stats, e.tryMetadataCount, e.runtimeFilter)
+	opened, err := e.source.OpenWithRuntimeFilter(e.scanCtx, fields, e.filter, e.MaxChunkSize(), e.stats, e.tryMetadataCount, e.runtimeFilter)
 	if err != nil {
 		e.cancel()
 		return err

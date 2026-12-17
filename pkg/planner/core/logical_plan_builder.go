@@ -33,7 +33,6 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -5122,7 +5121,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		if tn.TableSample != nil {
 			return nil, expression.ErrInvalidTableSample.GenWithStackByArgs("Unsupported TABLESAMPLE in virtual tables")
 		}
-		return b.buildMemTable(ctx, dbName, tableInfo, nil)
+		return b.buildMemTable(ctx, dbName, tableInfo, nil, nil)
 	}
 
 	tblName := *asName
@@ -5501,7 +5500,7 @@ func (b *PlanBuilder) timeRangeForSummaryTable() util.QueryTimeRange {
 	return util.QueryTimeRange{From: from, To: to}
 }
 
-func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, external *icebergcatalog.ScanSource) (base.LogicalPlan, error) {
+func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, read resolve.ExternalTableRead, extractor base.MemTablePredicateExtractor) (base.LogicalPlan, error) {
 	// We can use the `TableInfo.Columns` directly because the memory table has
 	// a stable schema and there is no online DDL on the memory table.
 	schema := expression.NewSchema(make([]*expression.Column, 0, len(tableInfo.Columns))...)
@@ -5537,17 +5536,17 @@ func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, ta
 
 	// NOTE: Add a `LogicalUnionScan` if we support update memory table in the future
 	p := logicalop.LogicalMemTable{
-		DBName:      dbName,
-		TableInfo:   tableInfo,
-		IcebergScan: external,
-		Columns:     make([]*model.ColumnInfo, len(tableInfo.Columns)),
+		DBName:       dbName,
+		TableInfo:    tableInfo,
+		ExternalRead: read,
+		Extractor:    extractor,
+		Columns:      make([]*model.ColumnInfo, len(tableInfo.Columns)),
 	}.Init(b.ctx, b.getSelectOffset())
 	p.SetSchema(schema)
 	p.SetOutputNames(names)
 	copy(p.Columns, tableInfo.Columns)
 
-	if external != nil {
-		p.Extractor = &icebergPredicateExtractor{ctx: ctx, source: external, joinInput: b.icebergJoinDepth > 0}
+	if read != nil {
 		return p, nil
 	}
 

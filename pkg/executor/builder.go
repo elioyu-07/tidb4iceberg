@@ -1847,15 +1847,29 @@ func (b *executorBuilder) buildHashJoinV2(v *plannercore.PhysicalHashJoin) exec.
 
 		e.BuildWorkers[i] = join.NewJoinBuildWorkerV2(e.HashJoinCtxV2, i, buildSideExec, buildKeyColIdx, exec.RetTypes(buildSideExec))
 	}
-	if scan := findIcebergJoinFilterScan(e.ProbeSideTupleFetcher.ProbeSideExec, v.ID()); scan != nil {
-		if scan.runtimeFilterEnabled() {
-			e.SetBuildKeyFilter(buildKeyColIdx[scan.plan.IcebergJoinFilter.KeyIndex], scan.encodeBuildKey, scan.applyBuildKeyFilter)
-			if projection := scan.buildKeyProjection(); projection != nil {
-				e.SetBuildKeyProjection(projection.Reset, func(key join.BuildKey) bool { return projection.Add(key.Number) })
-			}
+	attachProbeBuildKeys(e.ProbeSideTupleFetcher.ProbeSideExec, v.ID(), buildKeyColIdx, e)
+	return e
+}
+
+type buildKeyFilterReceiver interface {
+	SetBuildKeyFilter(index int, encode func(chunk.Row, int) (join.BuildKey, bool), apply func(join.BuildKeyResult))
+	SetBuildKeyProjection(reset func(), project func(join.BuildKey) bool)
+}
+
+func attachProbeBuildKeys(probe exec.Executor, joinID int, keyColumns []int, receiver buildKeyFilterReceiver) {
+	for {
+		switch e := probe.(type) {
+		case interface {
+			attachBuildKeys(int, []int, buildKeyFilterReceiver)
+		}:
+			e.attachBuildKeys(joinID, keyColumns, receiver)
+			return
+		case *SelectionExec, *ProjectionExec:
+			probe = probe.AllChildren()[0]
+		default:
+			return
 		}
 	}
-	return e
 }
 
 func (b *executorBuilder) buildHashJoin(v *plannercore.PhysicalHashJoin) exec.Executor {
@@ -2017,14 +2031,7 @@ func (b *executorBuilder) buildHashJoin(v *plannercore.PhysicalHashJoin) exec.Ex
 	} else {
 		e.BuildTypes, e.ProbeTypes = rightTypes, leftTypes
 	}
-	if scan := findIcebergJoinFilterScan(e.ProbeSideTupleFetcher.ProbeSideExec, v.ID()); scan != nil {
-		if scan.runtimeFilterEnabled() {
-			e.SetBuildKeyFilter(buildKeyColIdx[scan.plan.IcebergJoinFilter.KeyIndex], scan.encodeBuildKey, scan.applyBuildKeyFilter)
-			if projection := scan.buildKeyProjection(); projection != nil {
-				e.SetBuildKeyProjection(projection.Reset, func(key join.BuildKey) bool { return projection.Add(key.Number) })
-			}
-		}
-	}
+	attachProbeBuildKeys(e.ProbeSideTupleFetcher.ProbeSideExec, v.ID(), buildKeyColIdx, e)
 	return e
 }
 
@@ -2293,8 +2300,8 @@ func (b *executorBuilder) getSnapshot() (kv.Snapshot, error) {
 }
 
 func (b *executorBuilder) buildMemTable(v *plannercore.PhysicalMemTable) exec.Executor {
-	if v.IcebergScan != nil {
-		return &icebergScanExec{BaseExecutor: exec.NewBaseExecutor(b.sctx, v.Schema(), v.ID()), plan: v}
+	if v.ExternalRead != nil {
+		return b.buildExternalScan(v)
 	}
 	switch v.DBName.L {
 	case util.MetricSchemaName.L:

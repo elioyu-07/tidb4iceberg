@@ -17,6 +17,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/config",
+        "//pkg/externaltable",
         "//pkg/infoschema",
         "//pkg/meta/model",
         "//pkg/parser/charset",
@@ -54,6 +55,7 @@ go_test(
     embed = [":icebergcatalog"],
     deps = [
         "//pkg/config",
+        "//pkg/externaltable",
         "//pkg/parser/model",
         "@com_github_apache_iceberg_go//:iceberg-go",
         "@com_github_apache_iceberg_go//io",

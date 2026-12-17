@@ -25,6 +25,7 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"github.com/pingcap/tidb/pkg/externaltable"
 )
 
 const (
@@ -506,51 +507,34 @@ func (s *ScanEstimate) RuntimePruningFallback(fieldID int64, buildRows, buildNDV
 	return ""
 }
 
-// RuntimePruningEstimate contains the estimated reduction in data reads and
-// file opens, and the cost of waiting for the build side in equivalent bytes.
-type RuntimePruningEstimate struct {
-	ByteFraction, FilesSaved, WaitBytes float64
-}
-
-// CostByteFraction retains the existing cap on discounts to physical plan cost.
-func (e RuntimePruningEstimate) CostByteFraction() float64 {
-	return min(.75, e.ByteFraction)
-}
-
-// NetBytes ranks pruning candidates using their estimated reading and waiting
-// costs. File opens can distinguish keys with the same net byte savings.
-func (e RuntimePruningEstimate) NetBytes(scanBytes int64) float64 {
-	return max(0, float64(scanBytes)*e.ByteFraction-e.WaitBytes)
-}
-
 // RuntimePruningSavings prices a small, reliably estimated key set using
 // identity partitions or complete integer file bounds. It charges the most
 // expensive partition or file overlap for every prospective key.
-func (s *ScanEstimate) RuntimePruningSavings(fieldID int64, buildRows, buildNDV float64, reliable bool) RuntimePruningEstimate {
+func (s *ScanEstimate) RuntimePruningSavings(fieldID int64, buildRows, buildNDV float64, reliable bool) externaltable.RuntimePruningEstimate {
 	if s == nil || !s.FromFiles || !reliable || s.Bytes <= 0 || s.ScanBytes <= 0 || s.Files < 2 ||
 		buildRows <= 0 || buildNDV <= 0 || buildNDV > buildRows || buildRows > 4096 || math.IsNaN(buildRows) || math.IsNaN(buildNDV) {
-		return RuntimePruningEstimate{}
+		return externaltable.RuntimePruningEstimate{}
 	}
 	keys := math.Ceil(buildNDV)
 	if keys > 128 {
-		return RuntimePruningEstimate{}
+		return externaltable.RuntimePruningEstimate{}
 	}
 	partitionNDV := s.PartitionNDV[fieldID]
 	bound := s.integerKeyFileBounds[fieldID]
 	if partitionNDV > 0 {
 		if partitionNDV < 2 || keys >= float64(partitionNDV) {
-			return RuntimePruningEstimate{}
+			return externaltable.RuntimePruningEstimate{}
 		}
 		bound = integerKeyFileBound{s.MaxIdentityPartitionFiles[fieldID], s.MaxIdentityPartitionBytes[fieldID]}
 	}
 	if bound.bytes <= 0 || bound.files <= 0 {
-		return RuntimePruningEstimate{}
+		return externaltable.RuntimePruningEstimate{}
 	}
 	ratio := 1 - float64(bound.bytes)*keys/float64(s.Bytes)
 	if ratio < .20 {
-		return RuntimePruningEstimate{}
+		return externaltable.RuntimePruningEstimate{}
 	}
-	return RuntimePruningEstimate{
+	return externaltable.RuntimePruningEstimate{
 		ByteFraction: ratio,
 		FilesSaved:   max(0, float64(s.Files)-float64(bound.files)*keys),
 		WaitBytes:    buildRows*128 + keys*64,

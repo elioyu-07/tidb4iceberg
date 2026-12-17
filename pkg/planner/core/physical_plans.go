@@ -24,7 +24,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -35,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/cost"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coreusage"
@@ -944,14 +945,14 @@ func AddExtraPhysTblIDColumn(sctx base.PlanContext, columns []*model.ColumnInfo,
 type PhysicalMemTable struct {
 	physicalSchemaProducer
 
-	DBName            pmodel.CIStr
-	Table             *model.TableInfo
-	IcebergScan       *icebergcatalog.ScanSource
-	IcebergJoinFilter *IcebergJoinFilter
-	IcebergEstimate   *icebergcatalog.ScanEstimate
-	Columns           []*model.ColumnInfo
-	Extractor         base.MemTablePredicateExtractor
-	QueryTimeRange    util.QueryTimeRange
+	DBName             pmodel.CIStr
+	Table              *model.TableInfo
+	ExternalRead       resolve.ExternalTableRead
+	ExternalJoinFilter *externaltable.JoinFilter
+	ExternalEstimate   *externaltable.ScanEstimate
+	Columns            []*model.ColumnInfo
+	Extractor          base.MemTablePredicateExtractor
+	QueryTimeRange     util.QueryTimeRange
 }
 
 // MemoryUsage return the memory usage of PhysicalMemTable

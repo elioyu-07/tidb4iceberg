@@ -17,11 +17,12 @@ package logicalop
 import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/expression"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
@@ -43,12 +44,12 @@ import (
 type LogicalMemTable struct {
 	LogicalSchemaProducer
 
-	Extractor       base.MemTablePredicateExtractor
-	DBName          pmodel.CIStr
-	TableInfo       *model.TableInfo
-	IcebergScan     *icebergcatalog.ScanSource
-	IcebergEstimate *icebergcatalog.ScanEstimate
-	Columns         []*model.ColumnInfo
+	Extractor        base.MemTablePredicateExtractor
+	DBName           pmodel.CIStr
+	TableInfo        *model.TableInfo
+	ExternalRead     resolve.ExternalTableRead
+	ExternalEstimate *externaltable.ScanEstimate
+	Columns          []*model.ColumnInfo
 	// QueryTimeRange is used to specify the time range for metrics summary tables and inspection tables
 	// e.g: select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary;
 	//      select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary_by_label;
@@ -60,7 +61,7 @@ type LogicalMemTable struct {
 // Init initializes LogicalMemTable.
 func (p LogicalMemTable) Init(ctx base.PlanContext, offset int) *LogicalMemTable {
 	tp := plancodec.TypeMemTableScan
-	if p.IcebergScan != nil {
+	if p.ExternalRead != nil {
 		tp = plancodec.TypeIcebergScan
 	}
 	p.BaseLogicalPlan = NewBaseLogicalPlan(ctx, tp, &p, offset)
@@ -98,7 +99,7 @@ func (p *LogicalMemTable) PruneColumns(parentUsedCols []*expression.Column, opt 
 		infoschema.ClusterTableDeadlocks,
 		infoschema.TableTables:
 	default:
-		if p.IcebergScan == nil {
+		if p.ExternalRead == nil {
 			return p, nil
 		}
 	}
@@ -142,16 +143,16 @@ func (p *LogicalMemTable) DeriveStats(_ []*property.StatsInfo, selfSchema *expre
 	}
 	statsTable := statistics.PseudoTable(p.TableInfo, false, false)
 	var partitionNDV, integerNDV map[int64]int64
-	if p.IcebergScan != nil {
+	if p.ExternalRead != nil {
 		if extractor, ok := p.Extractor.(interface {
-			EstimateIcebergScan(*icebergcatalog.ScanSource, []*model.ColumnInfo) *icebergcatalog.ScanEstimate
+			EstimateExternalScan([]*model.ColumnInfo) *externaltable.ScanEstimate
 		}); ok {
-			p.IcebergEstimate = extractor.EstimateIcebergScan(p.IcebergScan, p.Columns)
+			p.ExternalEstimate = extractor.EstimateExternalScan(p.Columns)
 		}
-		if p.IcebergEstimate != nil {
-			statsTable.RealtimeCount = p.IcebergEstimate.Rows
-			partitionNDV = p.IcebergEstimate.PartitionNDV
-			integerNDV = p.IcebergEstimate.IntegerNDVUpper
+		if p.ExternalEstimate != nil {
+			statsTable.RealtimeCount = p.ExternalEstimate.Rows
+			partitionNDV = p.ExternalEstimate.PartitionNDV
+			integerNDV = p.ExternalEstimate.IntegerNDVUpper
 		}
 	}
 	stats := &property.StatsInfo{

@@ -24,18 +24,14 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
-	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
-	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
-	"github.com/pingcap/tidb/pkg/planner/property"
-	"github.com/pingcap/tidb/pkg/planner/util/costusage"
-	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tipb/go-tipb"
@@ -54,7 +50,8 @@ func (b *PlanBuilder) buildExternalDataSource(ctx context.Context, resolved *res
 		externalTableKey: target.Key,
 		err:              plannererrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, resolved.Name.O),
 	})
-	scan, err := b.buildMemTable(ctx, resolved.Schema, resolved.TableInfo, source)
+	extractor := &icebergPredicateExtractor{ctx: ctx, source: source, joinInput: b.icebergJoinDepth > 0}
+	scan, err := b.buildMemTable(ctx, resolved.Schema, resolved.TableInfo, source, extractor)
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +99,7 @@ func (e *icebergPredicateExtractor) Extract(ctx base.PlanContext, schema *expres
 	return predicates
 }
 
-func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.ScanSource, columns []*model.ColumnInfo) *icebergcatalog.ScanEstimate {
+func (e *icebergPredicateExtractor) EstimateExternalScan(columns []*model.ColumnInfo) *externaltable.ScanEstimate {
 	var joinColumns map[int64]struct{}
 	if e.joinInput {
 		joinColumns = make(map[int64]struct{}, len(columns))
@@ -110,13 +107,23 @@ func (e *icebergPredicateExtractor) EstimateIcebergScan(source *icebergcatalog.S
 			joinColumns[col.ID] = struct{}{}
 		}
 	}
-	return source.Estimate(e.ctx, icebergAnd(e.filter, e.integerFilter), joinColumns)
+	estimate := e.source.Estimate(e.ctx, icebergAnd(e.filter, e.integerFilter), joinColumns)
+	if estimate == nil {
+		return nil
+	}
+	return &externaltable.ScanEstimate{
+		Rows: estimate.Rows, Bytes: estimate.Bytes, Files: estimate.Files,
+		Tasks: estimate.Tasks, ScanBytes: estimate.ScanBytes, FromFiles: estimate.FromFiles, Fallback: estimate.Fallback,
+		PartitionNDV: estimate.PartitionNDV, IntegerNDVUpper: estimate.IntegerNDVUpper,
+		AllNonNull: estimate.AllNonNull, FilterCoversFiles: estimate.FilterCoversFiles, Pruning: estimate,
+		RequestCostLabel: "icebergOpens",
+	}
 }
 
-// IcebergSelectionCovers avoids charging generic selectivity again for DATE
+// SelectionCoveredByEstimate avoids charging generic selectivity again for DATE
 // predicates already proven true by file metadata and known non-null columns.
 // This only changes estimates; the original SQL Selection still executes.
-func (e *icebergPredicateExtractor) IcebergSelectionCovers(est *icebergcatalog.ScanEstimate, conditions []expression.Expression, ctx expression.EvalContext) bool {
+func (e *icebergPredicateExtractor) SelectionCoveredByEstimate(est *externaltable.ScanEstimate, conditions []expression.Expression, ctx expression.EvalContext) bool {
 	if est == nil || !est.FromFiles || len(conditions) == 0 {
 		return false
 	}
@@ -397,20 +404,20 @@ func icebergOrderedPredicate[T iceberg.LiteralType](op string, ref iceberg.Unbou
 func (e *icebergPredicateExtractor) ExplainInfo(p base.PhysicalPlan) string {
 	scan := p.(*PhysicalMemTable)
 	info := "empty snapshot"
-	if snapshot := scan.IcebergScan.Snapshot(); snapshot != nil {
+	if snapshot := e.source.Snapshot(); snapshot != nil {
 		info = fmt.Sprintf("snapshot:%d", snapshot.SnapshotID)
 	}
 	if f := icebergAnd(e.filter, e.integerFilter); f != nil {
 		info += ", file filter:" + f.String()
 	}
-	if filter := scan.IcebergJoinFilter; filter != nil {
+	if filter := scan.ExternalJoinFilter; filter != nil {
 		stage := "partition"
-		if scan.IcebergScan.RuntimePartitionType(int(filter.Column.ID)) == nil {
+		if e.source.RuntimePartitionType(int(filter.FieldID)) == nil {
 			stage = "file metrics"
 		}
-		info += ", runtime " + stage + " filter for " + filter.Column.Name.O + " from HashJoin(Build)"
+		info += ", runtime " + stage + " filter for " + filter.FieldName + " from HashJoin(Build)"
 	}
-	if estimate := scan.IcebergEstimate; estimate != nil {
+	if estimate := scan.ExternalEstimate; estimate != nil {
 		source := "snapshot"
 		if estimate.FromFiles {
 			source = "files"
@@ -479,7 +486,11 @@ func (p *basePhysicalAgg) IcebergMetadataCountScan() *PhysicalMemTable {
 		child = selection.Children()[0]
 	}
 	scan, ok := child.(*PhysicalMemTable)
-	if !ok || scan.IcebergScan == nil || scan.IcebergJoinFilter != nil {
+	if !ok || scan.ExternalRead == nil || scan.ExternalJoinFilter != nil {
+		return nil
+	}
+	extractor, ok := scan.Extractor.(*icebergPredicateExtractor)
+	if !ok {
 		return nil
 	}
 	pushed := scan.IcebergFilter()
@@ -492,7 +503,7 @@ func (p *basePhysicalAgg) IcebergMetadataCountScan() *PhysicalMemTable {
 
 	var exact iceberg.BooleanExpression = iceberg.AlwaysTrue{}
 	for _, condition := range conditions {
-		filter, isDate := icebergFilePredicate(scan.IcebergScan, scan.Schema(), condition, func(idx int) string {
+		filter, isDate := icebergFilePredicate(extractor.source, scan.Schema(), condition, func(idx int) string {
 			return scan.Columns[idx].Name.O
 		})
 		if filter == nil || !isDate {
@@ -506,237 +517,50 @@ func (p *basePhysicalAgg) IcebergMetadataCountScan() *PhysicalMemTable {
 	return scan
 }
 
-// GetPlanCostVer1 prices Iceberg scans using snapshot statistics when available.
-func (p *PhysicalMemTable) GetPlanCostVer1(taskType property.TaskType, option *optimizetrace.PlanCostOption) (float64, error) {
-	if p.IcebergEstimate == nil {
-		return p.physicalSchemaProducer.GetPlanCostVer1(taskType, option)
-	}
-	rows, bytes, files := p.icebergCostInputs()
-	vars := p.SCtx().GetSessionVars()
-	return rows*vars.GetCPUFactor() + bytes*vars.GetNetworkFactor(p.Table) + files*vars.GetConcurrencyFactor(), nil
-}
-
-// GetPlanCostVer2 prices candidate data, decode work and file opens.
-func (p *PhysicalMemTable) GetPlanCostVer2(taskType property.TaskType, option *optimizetrace.PlanCostOption) (costusage.CostVer2, error) {
-	if p.IcebergEstimate == nil {
-		return p.physicalSchemaProducer.GetPlanCostVer2(taskType, option)
-	}
-	rows, bytes, files := p.icebergCostInputs()
-	requestFactor := getTaskRequestFactorVer2(p, taskType)
-	return costusage.SumCostVer2(
-		netCostVer2(option, 1, bytes, getTaskNetFactorVer2(p, taskType)),
-		scanCostVer2(option, rows, max(bytes/max(rows, 1), 2), getTaskScanFactorVer2(p, kv.TiKV, taskType)),
-		costusage.NewCostVer2(option, requestFactor, files*requestFactor.Value,
-			func() string { return fmt.Sprintf("icebergOpens(%v*%v)", files, requestFactor) }),
-	), nil
-}
-
-func (p *PhysicalMemTable) icebergCostInputs() (rows, bytes, files float64) {
-	estimate := p.IcebergEstimate
-	rows, bytes, files = float64(estimate.Rows), float64(estimate.ScanBytes), float64(estimate.Files)
-	if bytes < 0 {
-		bytes = float64(estimate.Bytes)
-	}
-	if bytes < 0 {
-		bytes = rows * getAvgRowSize(p.StatsInfo(), p.Schema().Columns)
-	}
-	if files < 0 {
-		files = 0
-	}
-	return rows, bytes, files
-}
-
 // explainIcebergJoinSavings exposes the same inputs used by the physical
 // cost model; this is an estimate, not an execution counter.
 func (p *PhysicalHashJoin) explainIcebergJoinSavings() string {
-	scan, savings := p.icebergJoinSavings()
+	scan, savings := p.externalJoinSavings()
 	if scan == nil {
 		return ""
 	}
-	_, bytes, _ := scan.icebergCostInputs()
+	_, bytes, _ := scan.externalScanCostInputs()
 	return fmt.Sprintf(", iceberg candidate pruning: est_saved_files: %.0f, est_saved_bytes: %.0f, wait_cost_bytes: %.0f", savings.FilesSaved, bytes*savings.CostByteFraction(), savings.WaitBytes)
 }
 
-// IcebergJoinFilter describes one safe equality on the physical HashJoin and
-// the Iceberg field ID and type that its build keys can constrain.
-type IcebergJoinFilter struct {
-	JoinID     int
-	KeyIndex   int
-	Column     *model.ColumnInfo
-	SourceType iceberg.Type
-	Fallback   string // nonempty when the optimizer expects no benefit from waiting
-}
-
-type icebergJoinCandidate struct {
-	scan     *PhysicalMemTable
-	filter   IcebergJoinFilter
-	buildKey *expression.Column
-	savings  icebergcatalog.RuntimePruningEstimate
-	netBytes float64
-}
-
-func (c icebergJoinCandidate) betterThan(other icebergJoinCandidate) bool {
-	if other.scan == nil {
-		return true
+// runtimeJoinKeyKind validates that TiDB's equality semantics can safely
+// attribute complete build keys to this Iceberg field.
+func (e *icebergPredicateExtractor) runtimeJoinKeyKind(cond *expression.ScalarFunction, build, probe *types.FieldType, source *model.ColumnInfo) (externaltable.JoinKeyKind, bool) {
+	if probe.GetType() != source.FieldType.GetType() {
+		return 0, false
 	}
-	if (c.filter.Fallback == "") != (other.filter.Fallback == "") {
-		return c.filter.Fallback == ""
-	}
-	if c.netBytes != other.netBytes {
-		return c.netBytes > other.netBytes
-	}
-	if c.savings.FilesSaved != other.savings.FilesSaved {
-		return c.savings.FilesSaved > other.savings.FilesSaved
-	}
-	// Resolve ties by field identity instead of the order of SQL conjuncts.
-	if c.filter.Column.ID != other.filter.Column.ID {
-		return c.filter.Column.ID < other.filter.Column.ID
-	}
-	if c.buildKey.ID != other.buildKey.ID {
-		return c.buildKey.ID < other.buildKey.ID
-	}
-	return c.buildKey.UniqueID < other.buildKey.UniqueID
-}
-
-// icebergJoinRuntimeTarget is side-effect free so competing physical plans
-// can price the same scan without mutating a shared candidate.
-func (p *PhysicalHashJoin) icebergJoinRuntimeTarget() icebergJoinCandidate {
-	var best icebergJoinCandidate
-	if p.JoinType != logicalop.InnerJoin || p.storeTp == kv.TiFlash || len(p.Children()) != 2 ||
-		len(p.EqualConditions) != len(p.LeftJoinKeys) || len(p.EqualConditions) != len(p.RightJoinKeys) ||
-		len(p.NAEqualConditions) != 0 {
-		return best
-	}
-	buildSide := p.InnerChildIdx
-	if p.UseOuterToBuild {
-		buildSide = 1 - buildSide
-	}
-	build := p.Children()[buildSide]
-	if !isTiKVJoinFilterBuild(build) {
-		return best
-	}
-	stats := build.StatsInfo()
-	buildKeys, probeKeys := p.LeftJoinKeys, p.RightJoinKeys
-	if buildSide == 1 {
-		buildKeys, probeKeys = probeKeys, buildKeys
-	}
-	for i, cond := range p.EqualConditions {
-		if cond.FuncName.L != ast.EQ {
-			continue
-		}
-		scan, col := icebergJoinFilterTarget(p.Children()[1-buildSide], probeKeys[i])
-		if scan == nil || scan.IcebergJoinFilter != nil && scan.IcebergJoinFilter.JoinID != p.ID() {
-			continue
-		}
-		typ := scan.IcebergScan.RuntimePartitionType(int(col.ID))
-		if typ == nil {
-			typ = scan.IcebergScan.MetricsIntegerField(int(col.ID))
-		}
-		key := buildKeys[i]
-		if typ == nil || !icebergJoinKeyCompatible(cond, typ, key.RetType, probeKeys[i].RetType, &col.FieldType) {
-			continue
-		}
-		candidate := icebergJoinCandidate{
-			scan: scan, buildKey: key,
-			filter: IcebergJoinFilter{JoinID: p.ID(), KeyIndex: i, Column: col, SourceType: typ},
-		}
-		estimate := scan.IcebergEstimate
-		var rows, ndv float64
-		var reliable bool
-		if stats != nil {
-			rows, ndv, reliable = stats.RowCount, min(stats.RowCount, stats.ColNDVs[key.UniqueID]), stats.StatsVersion != 0
-		}
-		candidate.filter.Fallback = estimate.RuntimePruningFallback(col.ID, rows, ndv, reliable)
-		if candidate.filter.Fallback == "" && estimate != nil {
-			candidate.savings = estimate.RuntimePruningSavings(col.ID, rows, ndv, reliable)
-			candidate.netBytes = candidate.savings.NetBytes(estimate.ScanBytes)
-		}
-		if candidate.betterThan(best) {
-			best = candidate
-		}
-	}
-	return best
-}
-
-func (p *PhysicalHashJoin) setIcebergJoinFilter() {
-	target := p.icebergJoinRuntimeTarget()
-	if target.scan != nil {
-		target.scan.IcebergJoinFilter = &target.filter
-	}
-}
-
-func (p *PhysicalHashJoin) icebergJoinSavings() (*PhysicalMemTable, icebergcatalog.RuntimePruningEstimate) {
-	target := p.icebergJoinRuntimeTarget()
-	if target.savings.ByteFraction == 0 {
-		return nil, icebergcatalog.RuntimePruningEstimate{}
-	}
-	return target.scan, target.savings
-}
-
-func icebergJoinKeyCompatible(cond *expression.ScalarFunction, typ iceberg.Type, build, probe, source *types.FieldType) bool {
-	if probe.GetType() != source.GetType() {
-		return false
+	typ := e.source.RuntimePartitionType(int(source.ID))
+	if typ == nil {
+		typ = e.source.MetricsIntegerField(int(source.ID))
 	}
 	cmp := cond.Function.PbCode()
 	switch typ.(type) {
 	case iceberg.Int32Type, iceberg.Int64Type:
-		return cmp == tipb.ScalarFuncSig_EQInt && mysql.IsIntegerType(build.GetType()) && !mysql.HasUnsignedFlag(build.GetFlag()) && !mysql.HasUnsignedFlag(probe.GetFlag())
+		kind := externaltable.JoinKeyInt64
+		if _, isInt32 := typ.(iceberg.Int32Type); isInt32 {
+			kind = externaltable.JoinKeyInt32
+		}
+		return kind, cmp == tipb.ScalarFuncSig_EQInt && mysql.IsIntegerType(build.GetType()) && !mysql.HasUnsignedFlag(build.GetFlag()) && !mysql.HasUnsignedFlag(probe.GetFlag())
 	case iceberg.StringType:
-		// SQL *_bin does not necessarily compare by exact bytes: utf8mb4_bin
-		// ignores trailing spaces. Require a verified no-padding comparator.
+		// A binary collation may still ignore trailing spaces. Require byte-exact equality.
 		chs, coll := cond.CharsetAndCollation()
-		return cmp == tipb.ScalarFuncSig_EQString && (types.IsTypeVarchar(build.GetType()) || types.IsTypeBlob(build.GetType())) &&
+		return externaltable.JoinKeyString, cmp == tipb.ScalarFuncSig_EQString && (types.IsTypeVarchar(build.GetType()) || types.IsTypeBlob(build.GetType())) &&
 			(chs == "binary" && coll == "binary" || chs == "utf8mb4" && coll == "utf8mb4_0900_bin")
 	case iceberg.DateType:
-		return build.GetType() == mysql.TypeDate && cmp == tipb.ScalarFuncSig_EQTime
+		return externaltable.JoinKeyDate, build.GetType() == mysql.TypeDate && cmp == tipb.ScalarFuncSig_EQTime
 	case iceberg.TimestampType, iceberg.TimestampTzType:
-		// Both use microseconds; different declared fsp values are fine because
-		// the collector uses full stored precision. Do not mix the two SQL types.
-		return build.GetType() == probe.GetType() && cmp == tipb.ScalarFuncSig_EQTime
+		// Preserve full microsecond precision and keep wall-time and zoned reads distinct.
+		kind := externaltable.JoinKeyTimestamp
+		if _, withZone := typ.(iceberg.TimestampTzType); withZone {
+			kind = externaltable.JoinKeyTimestampWithZone
+		}
+		return kind, build.GetType() == probe.GetType() && cmp == tipb.ScalarFuncSig_EQTime
 	default:
-		return false
+		return 0, false
 	}
-}
-
-func isTiKVJoinFilterBuild(plan base.PhysicalPlan) bool {
-	switch p := plan.(type) {
-	case *PhysicalTableReader:
-		return p.StoreType == kv.TiKV
-	case *PhysicalIndexReader, *PhysicalIndexLookUpReader, *PhysicalIndexMergeReader, *PointGetPlan, *BatchPointGetPlan:
-		return true
-	case *PhysicalSelection, *PhysicalProjection:
-		return isTiKVJoinFilterBuild(plan.Children()[0])
-	default:
-		return false
-	}
-}
-
-func icebergJoinFilterTarget(plan base.PhysicalPlan, key *expression.Column) (*PhysicalMemTable, *model.ColumnInfo) {
-	switch p := plan.(type) {
-	case *PhysicalMemTable:
-		if p.IcebergScan != nil {
-			idx := p.Schema().ColumnIndex(key)
-			if idx >= 0 {
-				return p, p.Columns[idx]
-			}
-		}
-	case *PhysicalSelection:
-		for _, condition := range p.Conditions {
-			if expression.IsMutableEffectsExpr(condition) {
-				return nil, nil
-			}
-		}
-		return icebergJoinFilterTarget(p.Children()[0], key)
-	case *PhysicalProjection:
-		idx := p.Schema().ColumnIndex(key)
-		if idx >= 0 {
-			for _, expr := range p.Exprs {
-				if _, ok := expr.(*expression.Column); !ok {
-					return nil, nil
-				}
-			}
-			return icebergJoinFilterTarget(p.Children()[0], p.Exprs[idx].(*expression.Column))
-		}
-	}
-	return nil, nil
 }

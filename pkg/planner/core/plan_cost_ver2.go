@@ -644,8 +644,8 @@ func (p *PhysicalHashJoin) GetPlanCostVer2(taskType property.TaskType, option *o
 			10*3*cpuFactor.Value, // 10rows * 3func * cpuFactor
 			func() string { return fmt.Sprintf("cpu(10*3*%v)", cpuFactor) })
 		var runtimeCost costusage.CostVer2
-		if scan, savings := p.icebergJoinSavings(); scan != nil {
-			rows, bytes, _ := scan.icebergCostInputs()
+		if scan, savings := p.externalJoinSavings(); scan != nil {
+			rows, bytes, _ := scan.externalScanCostInputs()
 			netFactor := getTaskNetFactorVer2(scan, taskType)
 			// Discount data-dependent reads and opens, not fixed metadata I/O.
 			dataCost := costusage.SumCostVer2(

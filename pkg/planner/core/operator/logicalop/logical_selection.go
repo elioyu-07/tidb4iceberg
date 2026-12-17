@@ -21,7 +21,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -210,10 +210,10 @@ func (p *LogicalSelection) DeriveStats(childStats []*property.StatsInfo, _ *expr
 		return p.StatsInfo(), nil
 	}
 	if len(p.Children()) == 1 {
-		if scan, ok := p.Children()[0].(*LogicalMemTable); ok && scan.IcebergScan != nil {
+		if scan, ok := p.Children()[0].(*LogicalMemTable); ok && scan.ExternalRead != nil {
 			if extractor, ok := scan.Extractor.(interface {
-				IcebergSelectionCovers(*icebergcatalog.ScanEstimate, []expression.Expression, expression.EvalContext) bool
-			}); ok && extractor.IcebergSelectionCovers(scan.IcebergEstimate, p.Conditions, p.SCtx().GetExprCtx().GetEvalCtx()) {
+				SelectionCoveredByEstimate(*externaltable.ScanEstimate, []expression.Expression, expression.EvalContext) bool
+			}); ok && extractor.SelectionCoveredByEstimate(scan.ExternalEstimate, p.Conditions, p.SCtx().GetExprCtx().GetEvalCtx()) {
 				p.SetStats(childStats[0].Scale(1))
 				p.StatsInfo().GroupNDVs = nil
 				return p.StatsInfo(), nil
