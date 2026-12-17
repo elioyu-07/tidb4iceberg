@@ -84,7 +84,8 @@ func icebergTypedPredicate(source *icebergcatalog.ScanSource, schema *expression
 		if int(v.GetDigitsFrac()) > decimal.Scale() {
 			return nil
 		}
-		number, err := decimal128.FromString(v.String(), int32(decimal.Precision()), int32(decimal.Scale()))
+		// String rounds to the display scale, which can move a folded comparison bound.
+		number, err := decimal128.FromString(string(v.ToString()), int32(decimal.Precision()), int32(decimal.Scale()))
 		if err != nil {
 			return nil
 		}

@@ -414,6 +414,32 @@ def create():
     record("typed_static_zoned_timestamp", "typed_metrics", ["id"], [[1], [2]],
            where="tz < '2026-01-01 08:00:00.000003'", time_zone="+08:00", planned_files=1)
 
+    decimal_bounds = "decimal_bounds"
+    spark.sql(f"CREATE TABLE fixture.checks.{decimal_bounds} (id BIGINT, amount DECIMAL(38,18)) "
+              "USING iceberg PARTITIONED BY (id)")
+    max_amount = "99999999999999999999.999999999999999999"
+    spark.sql(f"INSERT INTO fixture.checks.{decimal_bounds} VALUES "
+              "(1,0.3),(2,0.33331),(3,0.33332),(4,0.333333333),(5,0.333333334),"
+              "(6,0.4),(7,-0.33332),(8,-0.4),(9,-0.333333333),(10,0),"
+              f"(11,{max_amount}),(12,-{max_amount})")
+    assert spark.sql(f"SELECT COUNT(*) FROM fixture.checks.{decimal_bounds}.data_files").first()[0] == 12
+    # Spark and TiDB fold decimal division to different scales. Use TiDB's
+    # exact comparison bound in the Spark reference.
+    record("decimal_folded_less", decimal_bounds, ["id"], [[1], [2], [3], [7], [8], [9], [10], [12]],
+           where="amount < 1/3", reference_where="amount < 0.333333333", planned_files=8)
+    record("decimal_folded_equal", decimal_bounds, ["id"], [[4]],
+           where="amount = 1/3", reference_where="amount = 0.333333333", planned_files=1)
+    record("decimal_folded_negative", decimal_bounds, ["id"], [[1], [2], [3], [4], [5], [6], [7], [10], [11]],
+           where="amount > -1/3", reference_where="amount > -0.333333333", planned_files=9)
+    record("decimal_max_precision", decimal_bounds, ["id"], [[11]],
+           where=f"amount = {max_amount}", planned_files=1)
+    record("decimal_min_precision", decimal_bounds, ["id"], [[12]],
+           where=f"-{max_amount} = amount", planned_files=1)
+    record("decimal_scale_fallback", decimal_bounds, ["id"], [[1], [2], [3], [4], [7], [8], [9], [10], [12]],
+           where="amount < 0.3333333330000000001", reference_where="amount <= 0.333333333", planned_files=12)
+    record("decimal_precision_fallback", decimal_bounds, ["id"], [],
+           where="amount > 100000000000000000000.0", planned_files=12)
+
     spark.sql("CREATE TABLE fixture.checks.m2_metrics (id BIGINT, k BIGINT, d DATE, payload STRING) "
               "USING iceberg PARTITIONED BY (days(d)) TBLPROPERTIES ('format-version'='2', "
               "'write.parquet.row-group-size-bytes'='16384','write.parquet.compression-codec'='uncompressed', "
