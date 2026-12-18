@@ -539,6 +539,7 @@ type rootedIcebergIO struct {
 	root              *url.URL
 	s3Context         context.Context
 	open              func(string) (icebergio.File, error)
+	openScanObject    func(string) (icebergio.File, error)
 	stats             *ScanStats
 	estimateRemaining *atomic.Int64
 	estimateContext   context.Context
@@ -586,6 +587,13 @@ func openDataRoot(ctx context.Context, cfg config.IcebergCatalog) (*rootedIceber
 	fsys := &rootedIcebergIO{root: root, open: blob.Open, s3Context: ctx, credentials: awsCfg.Credentials}
 	getRange := func(ctx context.Context, key string, offset, length int64, validator, version string) (*s3.GetObjectOutput, error) {
 		return openS3ObjectRange(ctx, bucket, key, offset, length, validator, version)
+	}
+	fsys.openScanObject = func(location string) (icebergio.File, error) {
+		key, err := extractKey(location)
+		if err != nil {
+			return nil, errIcebergPath
+		}
+		return openS3ScanObject(ctx, bucket, key, location, getRange)
 	}
 	fsys.readObjectRange = func(location string, object s3ObjectIdentity, p []byte, offset int64) (int, error) {
 		key, err := extractKey(location)
@@ -656,12 +664,16 @@ func (fsys *rootedIcebergIO) Open(location string) (icebergio.File, error) {
 	if fsys.stats != nil {
 		fsys.stats.firstIO.CompareAndSwap(0, time.Since(fsys.stats.started).Nanoseconds()+1)
 	}
-	file, err := fsys.open(location)
+	size, isData := fsys.dataPaths[location]
+	_, isDelete := fsys.deletePaths[location]
+	open := fsys.open
+	if (isData || isDelete) && fsys.openScanObject != nil {
+		open = fsys.openScanObject
+	}
+	file, err := open(location)
 	if err != nil {
 		return nil, err
 	}
-	size, isData := fsys.dataPaths[location]
-	_, isDelete := fsys.deletePaths[location]
 	var footerKey parquetFooterKey
 	var readRange func([]byte, int64) (int, error)
 	if (isData || isDelete) && fsys.readObjectRange != nil {

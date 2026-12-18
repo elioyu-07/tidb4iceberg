@@ -16,12 +16,15 @@ package icebergcatalog
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -375,6 +378,11 @@ func TestIcebergS3RangePinsObjectWithoutFooterCache(t *testing.T) {
 		}
 		w.Header().Set("ETag", oldETag)
 		switch r.Header.Get("Range") {
+		case "bytes=0-0":
+			w.Header().Set("Content-Length", "1")
+			w.Header().Set("Content-Range", "bytes 0-0/8")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "A")
 		case "":
 			w.Header().Set("Content-Length", "8")
 			_, _ = io.WriteString(w, "AAAAAAAA")
@@ -421,4 +429,186 @@ func TestIcebergS3RangePinsObjectWithoutFooterCache(t *testing.T) {
 	n, err = file.ReadAt(buf, 4)
 	require.ErrorIs(t, err, errIcebergObjectChanged)
 	require.Zero(t, n)
+}
+
+func TestIcebergS3BoundedOpen(t *testing.T) {
+	for _, tc := range []string{"normal", "empty", "ignored range", "403", "416", "bad range", "bad length", "missing range", "missing identity", "truncated", "versioned", "cancel"} {
+		t.Run(tc, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []string
+			var replaced atomic.Bool
+			canceled := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				br := r.Header.Get("Range")
+				mu.Lock()
+				requests = append(requests, br+"@"+r.URL.Query().Get("versionId"))
+				mu.Unlock()
+				if r.Method != http.MethodGet {
+					t.Error("HEAD not permitted")
+					w.WriteHeader(403)
+					return
+				}
+				if tc == "403" {
+					w.WriteHeader(403)
+					return
+				}
+				if tc == "416" || tc == "empty" && br != "" {
+					w.WriteHeader(416)
+					return
+				}
+				if tc != "missing identity" {
+					w.Header().Set("ETag", `"a"`)
+				}
+				if tc == "empty" {
+					w.Header().Set("Content-Length", "0")
+					return
+				}
+				if tc == "versioned" {
+					w.Header().Set("x-amz-version-id", "v1")
+					if replaced.Load() && r.URL.Query().Get("versionId") != "v1" {
+						w.WriteHeader(412)
+						return
+					}
+					if br != "bytes=0-0" {
+						require.Equal(t, `"a"`, r.Header.Get("If-Match"))
+					}
+				}
+				if tc == "ignored range" || br == "" {
+					w.Header().Set("Content-Length", "8")
+					_, _ = io.WriteString(w, "ABCDEFGH")
+					return
+				}
+				var start, end int
+				if _, err := fmt.Sscanf(br, "bytes=%d-%d", &start, &end); err != nil || start < 0 || end >= 8 || start > end {
+					t.Errorf("invalid Range %q", br)
+					w.WriteHeader(400)
+					return
+				}
+				cr := fmt.Sprintf("bytes %d-%d/8", start, end)
+				if tc == "bad range" {
+					cr = "bytes 1-1/8"
+				}
+				if tc != "missing range" {
+					w.Header().Set("Content-Range", cr)
+				}
+				length := end - start + 1
+				if tc == "bad length" {
+					length = 2
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(length))
+				w.WriteHeader(206)
+				if tc == "cancel" {
+					w.(http.Flusher).Flush()
+					close(canceled)
+					<-r.Context().Done()
+					return
+				}
+				if tc != "truncated" {
+					_, _ = io.WriteString(w, "ABCDEFGH"[start:end+1])
+				}
+			}))
+			defer server.Close()
+			t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+			t.Setenv("AWS_REGION", "us-east-1")
+			t.Setenv("AWS_ACCESS_KEY_ID", "test")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			fsys, closer, err := openDataRoot(ctx, config.IcebergCatalog{DataRoot: "s3://bucket/data"})
+			require.NoError(t, err)
+			defer closer.Close()
+			loc := "s3://bucket/data/file.parquet"
+			fsys.dataPaths = map[string]int64{loc: 8}
+			if tc == "cancel" {
+				go func() { <-canceled; cancel() }()
+			}
+			file, err := fsys.Open(loc)
+			switch tc {
+			case "403", "416", "bad range", "bad length", "missing range", "missing identity", "truncated", "cancel":
+				require.Error(t, err)
+				require.Nil(t, file)
+				if tc == "cancel" {
+					require.True(t, errors.Is(err, context.Canceled), err)
+				}
+				return
+			}
+			require.NoError(t, err)
+			defer file.Close()
+			stat, err := file.Stat()
+			require.NoError(t, err)
+			if tc == "empty" {
+				require.Zero(t, stat.Size())
+				n, err := file.Read(make([]byte, 1))
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.EOF)
+				n, err = file.ReadAt(make([]byte, 1), 0)
+				require.Zero(t, n)
+				require.ErrorIs(t, err, io.EOF)
+				mu.Lock()
+				require.Equal(t, []string{"bytes=0-0@", "@"}, requests)
+				mu.Unlock()
+				return
+			}
+			require.EqualValues(t, 8, stat.Size())
+			// Seeking to discover the size must not trigger a lazy full transfer.
+			n, err := file.Seek(0, io.SeekEnd)
+			require.NoError(t, err)
+			require.EqualValues(t, 8, n)
+			n, err = file.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+			require.Zero(t, n)
+			mu.Lock()
+			require.Len(t, requests, 1)
+			mu.Unlock()
+			replaced.Store(true)
+			got, err := io.ReadAll(file)
+			require.NoError(t, err)
+			require.Equal(t, "ABCDEFGH", string(got))
+			_, err = file.Seek(4, io.SeekStart)
+			require.NoError(t, err)
+			if tc != "ignored range" {
+				got, err = io.ReadAll(file)
+				require.NoError(t, err)
+				require.Equal(t, "EFGH", string(got))
+			}
+			b := make([]byte, 4)
+			_, err = file.ReadAt(b, 2)
+			if tc == "ignored range" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "CDEF", string(b))
+			}
+			require.NoError(t, file.Close())
+			_, err = file.Read(b)
+			require.Error(t, err)
+		})
+	}
+}
+
+// Probing is selected from known scan paths, never by an extension or globally
+// rewriting GET requests. Streaming manifests and estimates remain unchanged.
+func TestIcebergS3ProbeDispatch(t *testing.T) {
+	root, err := url.Parse("s3://bucket/data")
+	require.NoError(t, err)
+	const data = "s3://bucket/data/a.parquet"
+	const deletion = "s3://bucket/data/delete.parquet"
+	const manifest = "s3://bucket/data/manifest.avro"
+	var full, probe []string
+	open := func(loc string) (icebergio.File, error) {
+		full = append(full, loc)
+		return &openS3TestFile{version: "v1"}, nil
+	}
+	fsys := rootedIcebergIO{root: root, open: open, openScanObject: func(loc string) (icebergio.File, error) {
+		probe = append(probe, loc)
+		return &openS3TestFile{version: "v1"}, nil
+	}, dataPaths: map[string]int64{data: 12}, deletePaths: map[string]struct{}{deletion: {}}}
+	for _, loc := range []string{data, deletion, manifest} {
+		file, err := fsys.Open(loc)
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+	}
+	require.Equal(t, []string{data, deletion}, probe)
+	require.Equal(t, []string{manifest}, full)
 }
