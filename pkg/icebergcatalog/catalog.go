@@ -290,25 +290,60 @@ func (c *Catalog) Names(ctx context.Context) ([]model.CIStr, error) {
 	return names, nil
 }
 
-// HasVisibleTable checks live table identities in a namespace of this catalog.
-func (c *Catalog) HasVisibleTable(ctx context.Context, namespace []string, scope string, allowed func(name, key string) bool) bool {
+// FindVisibleTable returns the exact name of a table whose live identity passes
+// allowed. A candidate only changes the load order after the normal listing has
+// verified its spelling and ruled out case collisions.
+func (c *Catalog) FindVisibleTable(ctx context.Context, namespace []string, scope, candidate string, allowed func(name, key string) bool) string {
 	scoped := *c
 	scoped.cfg.Namespace = namespace
 	scoped.cfg.PrivilegeDB = scope
 	names, err := scoped.Names(ctx)
 	if err != nil {
-		return false
+		return ""
 	}
-	for _, name := range names {
-		if ctx.Err() != nil {
-			return false
-		}
+
+	check := func(ctx context.Context, name model.CIStr) (visible, checked bool) {
 		tbl, err := scoped.Load(ctx, name)
-		if err == nil && allowed(name.O, scoped.PrivilegeKey(tbl)) {
-			return true
+		if err != nil || ctx.Err() != nil {
+			return false, false
+		}
+		return allowed(name.O, scoped.PrivilegeKey(tbl)), true
+	}
+
+	skip := -1
+	if candidate != "" && ctx.Err() == nil {
+		if i := slices.IndexFunc(names, func(name model.CIStr) bool { return name.O == candidate }); i > 0 {
+			// A slow speculative lookup should not use up the deadline before
+			// other tables can be checked. Retry a failed probe in normal order
+			// with the original deadline; it did not establish a live identity.
+			budget := 250 * time.Millisecond
+			if deadline, ok := ctx.Deadline(); ok {
+				budget = min(budget, time.Until(deadline)/10)
+			}
+			if budget > 0 {
+				probeCtx, cancel := context.WithTimeout(ctx, budget)
+				visible, checked := check(probeCtx, names[i])
+				cancel()
+				if visible {
+					return names[i].O
+				}
+				if checked {
+					skip = i
+				}
+			}
 		}
 	}
-	return false
+	for i, name := range names {
+		if ctx.Err() != nil {
+			break
+		}
+		if i != skip {
+			if visible, _ := check(ctx, name); visible {
+				return name.O
+			}
+		}
+	}
+	return ""
 }
 
 // Resolve binds a SQL table name to the current catalog table and its UUID.

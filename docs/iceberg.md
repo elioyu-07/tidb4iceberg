@@ -34,6 +34,9 @@ a Catalog. Readers can run `SHOW CATALOGS` without Catalog administration
 privileges. Catalog administrators and users with global SELECT can see every
 configured Catalog; a table-level reader sees a Catalog only if at least one
 current table still matches a SELECT grant for the user or an active role.
+Within a session, discovery can try the last matching table name first in its
+namespace. It still lists names, reloads metadata and checks current permissions.
+New sessions and misses may still need to load every table in a granted namespace.
 Unavailable Catalogs or tables may be omitted from this best-effort discovery;
 `SHOW CREATE CATALOG` remains administrative. `SHOW DATABASES` and `SHOW TABLES`
 scoped to the Catalog show only namespaces and tables the reader can access. Use the remote namespace's exact

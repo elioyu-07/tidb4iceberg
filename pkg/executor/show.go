@@ -581,6 +581,17 @@ func (e *ShowExec) fetchShowIcebergCatalogs(ctx context.Context) error {
 	return fmt.Errorf("Iceberg Catalog %q does not exist", e.CatalogName.O)
 }
 
+// Keep one exact candidate per Catalog source in a bounded, session-local hint
+// cache. Slot collisions only lose hints, and nothing is shared across sessions.
+type icebergDiscoveryHintSlot uint8
+
+func (icebergDiscoveryHintSlot) String() string { return "iceberg_discovery_hint" }
+
+type icebergDiscoveryHint struct {
+	sourceID         int64
+	namespace, table string
+}
+
 // icebergCatalogVisible checks live identities, not just saved grants. Discovery
 // is best effort: failed lookups prove no access and must not expose connection
 // errors for a Catalog the caller may not be authorized to see.
@@ -599,8 +610,11 @@ func (e *ShowExec) icebergCatalogVisible(ctx context.Context, name pmodel.CIStr,
 		return false
 	}
 
-	pm := privilege.GetPrivilegeManager(e.Ctx())
-	roles := e.Ctx().GetSessionVars().ActiveRoles
+	session := e.Ctx()
+	pm := privilege.GetPrivilegeManager(session)
+	roles := session.GetSessionVars().ActiveRoles
+	slot := icebergDiscoveryHintSlot(cfg.SourceID % 32)
+	hint, _ := session.Value(slot).(icebergDiscoveryHint)
 	for _, namespace := range namespaces {
 		ns, err := icebergcatalog.Qualified(e.is, name, namespace)
 		if err != nil {
@@ -609,12 +623,20 @@ func (e *ShowExec) icebergCatalogVisible(ctx context.Context, name pmodel.CIStr,
 		if _, ok := scopes[ns.PrivilegeDB]; !ok {
 			continue
 		}
+		var candidate string
+		if hint.sourceID == cfg.SourceID && hint.namespace == namespace {
+			candidate = hint.table
+		}
 		// Reuse the connection and the parent metadata deadline.
-		if catalog.HasVisibleTable(ctx, ns.Namespace, ns.PrivilegeDB, func(tableName, key string) bool {
+		if table := catalog.FindVisibleTable(ctx, ns.Namespace, ns.PrivilegeDB, candidate, func(tableName, key string) bool {
 			return pm.RequestExternalTableSelect(roles, ns.PrivilegeDB, tableName, key)
-		}) {
+		}); table != "" {
+			session.SetValue(slot, icebergDiscoveryHint{cfg.SourceID, namespace, table})
 			return true
 		}
+	}
+	if hint.sourceID == cfg.SourceID {
+		session.ClearValue(slot)
 	}
 	return false
 }
