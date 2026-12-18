@@ -409,3 +409,63 @@ func TestIcebergRetainedRecordSliceBytes(t *testing.T) {
 	defer r.Release()
 	require.GreaterOrEqual(t, retainedRecordBytes(r), int64(80000))
 }
+
+// Exercise byte-feasible demand through real iterators, including a registered
+// scan which never starts and three big-file scans blocked in their opens.
+func TestIcebergPrefetchMixedWindowRedistribution(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	var budget scanReaderBudget
+	idle := budget.lease(4, 8)
+	idle.setDemand(0)
+	defer idle.close()
+	started := make(chan int, 8)
+	done := make(chan struct{}, 4)
+	start := func(id int, weights []int64) {
+		l := budget.lease(4, 8)
+		l.setDemand(0)
+		go func() {
+			defer func() { l.close(); done <- struct{}{} }()
+			stream := prefetchedRecords(ctx, cancel, weights, nil, 4, l.reserve,
+				func(int) (iter.Seq2[arrow.RecordBatch, error], error) {
+					started <- id
+					<-ctx.Done()
+					return nil, context.Cause(ctx)
+				}, nil, l.setDemand)
+			for r := range stream {
+				if r != nil {
+					r.Release()
+				}
+			}
+		}()
+	}
+	await := func(id int) {
+		select {
+		case got := <-started:
+			require.Equal(t, id, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("reader not admitted")
+		}
+	}
+	for id := range 3 {
+		start(id, []int64{64 << 20, 64 << 20, 64 << 20, 64 << 20})
+		await(id)
+	}
+	start(3, []int64{10 << 20, 10 << 20, 10 << 20, 10 << 20})
+	for range 4 {
+		await(3)
+	}
+	budget.mu.Lock()
+	active := budget.active
+	budget.mu.Unlock()
+	require.Equal(t, 7, active) // 1/1/1/4, not 1/1/1/2 with three unused slots
+	cancel(context.Canceled)
+	for range 4 {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cancel failed to join")
+		}
+	}
+	require.Zero(t, budget.active)
+}
