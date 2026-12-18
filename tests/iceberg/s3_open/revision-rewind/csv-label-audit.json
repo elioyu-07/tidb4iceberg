@@ -1,0 +1,30 @@
+[
+  {
+    "folder": "proxy-small-final-v2",
+    "snapshot": 4893014571452149322,
+    "dataset": "small64",
+    "rows": 56,
+    "only_changes": [
+      "dataset",
+      "new snapshot column"
+    ],
+    "original_sha256": "e1f4f7c7f64c8309f4246886171f6c8b51ed9fa44fdee9c2e3e107dd61574fb1",
+    "corrected_sha256": "6248936db0bd7bd425a901f38b7f776bfb7733daf1378fa18fc60f8b29b140be",
+    "samples_unchanged": true,
+    "results_json_sha256": "75b61de2c1e52c200f7cba0278c03fd4c7fd78da6dd291bc15db191b3a1ef468"
+  },
+  {
+    "folder": "direct-small-final-v2",
+    "snapshot": 4893014571452149322,
+    "dataset": "small64",
+    "rows": 56,
+    "only_changes": [
+      "dataset",
+      "new snapshot column"
+    ],
+    "original_sha256": "3eadd78fa3be8feb7ac602607e22ded02b456d2907ab3a6108a214f3e54de2cc",
+    "corrected_sha256": "82d2a14d3131a4ac47c068f50564cd59924c60059f1764a48643dbcbd90be377",
+    "samples_unchanged": true,
+    "results_json_sha256": "3e449c61b54aca4f6d32006689f3ed3710f5e618dfcee24fe813fd8320e8e3ae"
+  }
+]

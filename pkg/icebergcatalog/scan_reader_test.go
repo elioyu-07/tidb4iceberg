@@ -620,3 +620,165 @@ func TestIcebergS3ProbeDispatch(t *testing.T) {
 	require.Equal(t, []string{data, deletion}, probe)
 	require.Equal(t, []string{manifest}, full)
 }
+
+// A 200-only endpoint allows sequential GET and rewind; it cannot serve ReadAt.
+func TestIcebergS3RewindWithoutRange(t *testing.T) {
+	for _, useProbe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("probe-%t", useProbe), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("ETag", `"a"`)
+				w.Header().Set("Content-Length", "8")
+				_, _ = io.WriteString(w, "ABCDEFGH")
+			}))
+			defer server.Close()
+			t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+			t.Setenv("AWS_REGION", "us-east-1")
+			t.Setenv("AWS_ACCESS_KEY_ID", "test")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+			fsys, closer, err := openDataRoot(t.Context(), config.IcebergCatalog{DataRoot: "s3://bucket/data"})
+			require.NoError(t, err)
+			defer closer.Close()
+			loc := "s3://bucket/data/file.parquet"
+			fsys.dataPaths = map[string]int64{loc: 8}
+			if !useProbe {
+				fsys.openScanObject = nil
+			}
+			file, err := fsys.Open(loc)
+			require.NoError(t, err)
+			defer file.Close()
+			for i := 0; i < 2; i++ {
+				if i > 0 {
+					_, err = file.Seek(0, io.SeekStart)
+					require.NoError(t, err)
+				}
+				got, err := io.ReadAll(file)
+				require.NoError(t, err, "read #%d", i+1)
+				require.Equal(t, "ABCDEFGH", string(got))
+			}
+			_, err = file.ReadAt(make([]byte, 2), 2)
+			require.Error(t, err)
+			// The sequential exception must not leak into whole-object ReadAt.
+			_, err = file.ReadAt(make([]byte, 8), 0)
+			require.Error(t, err)
+		})
+	}
+}
+
+// Reopening a stream must not turn a range-ignoring endpoint into an unchecked
+// source of a newer object. Exercise the real S3 adapter, not only a fake body.
+func TestIcebergS3RewindPinnedStream(t *testing.T) {
+	for _, tc := range []string{"etag changed", "version changed", "retained version", "version only", "length changed", "truncated", "bad range", "missing range 206", "cancel before reopen", "cancel during reopen"} {
+		t.Run(tc, func(t *testing.T) {
+			var rewound atomic.Bool
+			started := make(chan struct{})
+			aborted := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc != "version only" {
+					w.Header().Set("ETag", `"a"`)
+				}
+				versioned := tc == "version changed" || tc == "retained version" || tc == "version only"
+				if versioned {
+					w.Header().Set("x-amz-version-id", "v1")
+				}
+				if rewound.Load() {
+					if tc != "version only" {
+						require.Equal(t, `"a"`, r.Header.Get("If-Match"))
+					}
+					require.Equal(t, "bytes=0-7", r.Header.Get("Range"))
+					switch tc {
+					case "etag changed":
+						// Even an endpoint ignoring If-Match must not mix objects.
+						w.Header().Set("ETag", `"b"`)
+					case "version changed", "retained version", "version only":
+						if r.URL.Query().Get("versionId") == "" {
+							// Same ETag, different version: version also matters.
+							w.Header().Set("x-amz-version-id", "v2")
+						} else {
+							require.Equal(t, "v1", r.URL.Query().Get("versionId"))
+							if tc == "version changed" {
+								w.WriteHeader(http.StatusNotFound)
+								return
+							}
+						}
+					case "length changed":
+						w.Header().Set("Content-Length", "9")
+						_, _ = io.WriteString(w, "ABCDEFGHI")
+						return
+					case "cancel during reopen":
+						w.Header().Set("Content-Length", "8")
+						w.(http.Flusher).Flush()
+						close(started)
+						<-r.Context().Done()
+						close(aborted)
+						return
+					case "cancel before reopen":
+						t.Error("canceled read must not open a stream")
+					case "bad range":
+						w.Header().Set("Content-Range", "bytes 1-7/8")
+					case "missing range 206":
+						w.Header().Set("Content-Length", "8")
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = io.WriteString(w, "ABCDEFGH")
+						return
+					}
+				}
+				w.Header().Set("Content-Length", "8")
+				body := "ABCDEFGH"
+				if rewound.Load() && tc == "truncated" {
+					body = "AB"
+				}
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+			t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
+			t.Setenv("AWS_REGION", "us-east-1")
+			t.Setenv("AWS_ACCESS_KEY_ID", "test")
+			t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			fsys, closer, err := openDataRoot(ctx, config.IcebergCatalog{DataRoot: "s3://bucket/data"})
+			require.NoError(t, err)
+			defer closer.Close()
+			loc := "s3://bucket/data/file.parquet"
+			fsys.dataPaths = map[string]int64{loc: 8}
+			file, err := fsys.Open(loc)
+			require.NoError(t, err)
+			defer file.Close()
+			got, err := io.ReadAll(file)
+			require.NoError(t, err)
+			require.Equal(t, "ABCDEFGH", string(got))
+			_, err = file.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+			rewound.Store(true)
+			if tc == "cancel before reopen" {
+				cancel()
+			}
+			if tc == "cancel during reopen" {
+				go func() { <-started; cancel() }()
+			}
+			got, err = io.ReadAll(file)
+			switch tc {
+			case "retained version", "version only":
+				require.NoError(t, err)
+				require.Equal(t, "ABCDEFGH", string(got))
+			case "etag changed", "version changed":
+				require.ErrorIs(t, err, errIcebergObjectChanged)
+				require.Empty(t, got)
+			case "cancel before reopen", "cancel during reopen":
+				require.ErrorIs(t, err, context.Canceled)
+				require.Empty(t, got)
+				if tc == "cancel during reopen" {
+					<-aborted
+				}
+			case "truncated":
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.Equal(t, "AB", string(got))
+			default:
+				require.Error(t, err)
+				require.Empty(t, got)
+			}
+		})
+	}
+}

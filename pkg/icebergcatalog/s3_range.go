@@ -126,6 +126,13 @@ func readPinnedS3Range(ctx context.Context, getRange getS3ObjectRange, key strin
 }
 
 func pinnedS3ObjectRange(ctx context.Context, getRange getS3ObjectRange, key string, object s3ObjectIdentity, offset, length int64) (*s3.GetObjectOutput, error) {
+	return pinnedS3ObjectResponse(ctx, getRange, key, object, offset, length, false)
+}
+
+// Only sequential reads starting at zero may accept an ordinary whole-object
+// response. Random reads must retain strict Content-Range validation, even when
+// the requested range happens to cover the entire object.
+func pinnedS3ObjectResponse(ctx context.Context, getRange getS3ObjectRange, key string, object s3ObjectIdentity, offset, length int64, sequential bool) (*s3.GetObjectOutput, error) {
 	output, err := getRange(ctx, key, offset, length, object.validator, "")
 	if err != nil {
 		var status interface{ HTTPStatusCode() int }
@@ -152,8 +159,15 @@ func pinnedS3ObjectRange(ctx context.Context, getRange getS3ObjectRange, key str
 			return nil, errIcebergObjectChanged
 		}
 	}
-	if aws.ToInt64(output.ContentLength) != length ||
-		aws.ToString(output.ContentRange) != fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, object.size) {
+	validRange := aws.ToInt64(output.ContentLength) == length &&
+		aws.ToString(output.ContentRange) == fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, object.size)
+	validStream := false
+	if !validRange && sequential && offset == 0 && length == object.size &&
+		output.ContentLength != nil && *output.ContentLength == object.size && aws.ToString(output.ContentRange) == "" {
+		response, _ := awsmiddleware.GetRawResponse(output.ResultMetadata).(*smithyhttp.Response)
+		validStream = response != nil && response.StatusCode == http.StatusOK
+	}
+	if !validRange && !validStream {
 		_ = output.Body.Close()
 		return nil, errors.New("Iceberg S3 range does not match the requested bytes")
 	}
@@ -249,7 +263,8 @@ func (f *s3ScanObjectFile) ReadAt(p []byte, offset int64) (int, error) {
 }
 
 // The streaming fallback is lazy, but remains a stream rather than repeated
-// small ReadAt requests. It is pinned and validated exactly like random reads.
+// small ReadAt requests. Identity and length remain pinned; a whole-object 200
+// is also valid when reopening at zero on an endpoint that ignores Range.
 func (f *s3ScanObjectFile) Read(p []byte) (int, error) {
 	if f.closed {
 		return 0, fs.ErrClosed
@@ -268,7 +283,7 @@ func (f *s3ScanObjectFile) Read(p []byte) (int, error) {
 		f.stream = nil
 	}
 	if f.stream == nil {
-		out, err := pinnedS3ObjectRange(f.ctx, f.getRange, f.key, f.object, f.offset, f.object.size-f.offset)
+		out, err := pinnedS3ObjectResponse(f.ctx, f.getRange, f.key, f.object, f.offset, f.object.size-f.offset, true)
 		if err != nil {
 			return 0, err
 		}
