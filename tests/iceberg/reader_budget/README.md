@@ -91,3 +91,15 @@ go run ./tests/iceberg/reader_budget/metrics.go "$RESULTS/1-old/tidb-slow.log"
 After preserving JSON, numeric CSV and necessary test logs, stop only the
 runner-owned services (the runner does this on exit) and delete their RustFS,
 PD/TiKV, spill and temporary-data directories. Keep the shared input fixture.
+
+## Reader/page-read integration regression
+
+After other benchmark runners have stopped, run the same arguments as `run.py`
+with `page_integration.py` (omit `--order/--samples/--cleanup-data`). Use the
+original baseline as `--old` and the merge candidate as `--new`. It serially
+starts old/adaptive-off, new/off, new/on private clusters. This is correctness
+and HTTP-I/O evidence, **not** a timed performance comparison. Checks include
+`id < 20000` and end-range text pages 4 read / 84 skipped in both switch states,
+SUM/CRC, dense and unsupported fallbacks, unchanged full-read Range multisets,
+SQL cancellation and 1MiB statement quota cancellation with connection recovery.
+Only runner-owned service/data directories are cleaned after normal exit.

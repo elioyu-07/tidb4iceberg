@@ -179,6 +179,7 @@ type plannedScan struct {
 	options        []table.ScanOption
 	planOnlyFilter bool
 	taskRowFilter  bool
+	lateRead       *lateStringRead
 	closer         io.Closer
 	tasks          []table.FileScanTask
 	batchSize      int
@@ -266,6 +267,9 @@ func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string,
 		_ = p.scan.Close()
 		_ = p.closer.Close()
 		return nil, err
+	}
+	if runtimeFilter == nil && filter != nil && batchSize > 0 {
+		p.lateRead = planLateStringRead(p.scan, filter, p.tasks, batchSize)
 	}
 	return p.read(stats, tryMetadataCount, filter != nil)
 }
@@ -404,22 +408,40 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	var schema *arrow.Schema
 	var records iter.Seq2[arrow.RecordBatch, error]
 	var err error
-	if weights == nil {
+	// Reader admission and per-file open strategy are independent. A lease
+	// controls only the window; it must not bypass late text-page reads.
+	if weights == nil && p.lateRead == nil {
 		schema, records, err = scan.ReadTasks(p.ctx, tasks)
 	} else {
-		// Ask the SDK for the same Arrow schema as the task readers. No
-		// file is opened to compute it.
 		schema, _, err = scan.ReadTasks(p.ctx, nil)
-		if stats != nil {
-			stats.AdaptivePrefetch = true
+		reserve := func(bool) func() { return func() {} }
+		window := workers
+		var demand []func(int)
+		if weights == nil {
+			// Non-adaptive late reads already own their ordinary reader slots.
+			weights = make([]int64, len(tasks))
+			for i, task := range tasks {
+				weights[i] = min(maxPrefetchDataBytes, scanTaskFileBytes(task))
+			}
+			buffers = nil
+		} else {
+			window = requested
+			reserve = lease.reserve
+			demand = []func(int){lease.setDemand}
+			if stats != nil {
+				stats.AdaptivePrefetch = true
+			}
 		}
-		records = prefetchedRecords(p.ctx, p.cancel, weights, buffers, requested,
-			lease.reserve,
+		records = prefetchedRecords(p.ctx, p.cancel, weights, buffers, window, reserve,
 			func(i int) (iter.Seq2[arrow.RecordBatch, error], error) {
+				if p.lateRead != nil {
+					return p.lateRead.open(p.ctx, p.fsys, scan, schema, tasks[i:i+1])
+				}
 				_, stream, err := scan.ReadTasks(p.ctx, tasks[i:i+1])
 				return stream, err
-			}, stats, lease.setDemand)
+			}, stats, demand...)
 	}
+
 	if err != nil {
 		scanErr := scanError(p.ctx, "open", err)
 		_ = closeScan()
@@ -717,6 +739,9 @@ type ScanStats struct {
 	opens            atomic.Int64
 	dataOpened       atomic.Int64
 	dataBytesRead    atomic.Int64
+	latePages        atomic.Int64
+	lateSkipped      atomic.Int64
+	lateFallback     atomic.Int64
 	bytesRead        atomic.Int64
 	allocated        atomic.Int64
 	peakAllocated    atomic.Int64
@@ -741,6 +766,7 @@ const (
 // ScanLayers profiles requests made through the file interface, not HTTP retry
 // attempts. Footer reads cover recognized Parquet footer ranges on data files.
 type ScanLayers struct {
+	LatePages, LateSkipped, LateFallback                  int64
 	FooterProfiledFiles, RowGroupsTotal, RowGroupsTouched int64
 	ManifestListOpens, ManifestOpens, ManifestBytes       int64
 	FooterReads, FooterBytes                              int64
@@ -752,7 +778,8 @@ type ScanLayers struct {
 func (s *ScanStats) Layers() ScanLayers {
 	out := ScanLayers{ManifestListOpens: s.metaOpens[scanObjectManifestList].Load(), ManifestOpens: s.metaOpens[scanObjectManifest].Load(),
 		ManifestBytes: s.metaBytes[scanObjectManifestList].Load() + s.metaBytes[scanObjectManifest].Load(), FooterReads: s.footerReads.Load(),
-		FooterBytes: s.footerBytes.Load(), FooterTime: time.Duration(s.footerNanos.Load()), FooterCacheHits: s.footerCacheHits.Load()}
+		FooterBytes: s.footerBytes.Load(), FooterTime: time.Duration(s.footerNanos.Load()), FooterCacheHits: s.footerCacheHits.Load(), LatePages: s.latePages.Load(),
+		LateSkipped: s.lateSkipped.Load(), LateFallback: s.lateFallback.Load()}
 	s.groupProfiles.Range(func(_, value any) bool {
 		p := value.(*groupReadProfile)
 		out.FooterProfiledFiles++
