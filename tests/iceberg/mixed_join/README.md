@@ -132,3 +132,22 @@ samples and raw query latency samples. Each legal connected left-deep order is
 requested with `STRAIGHT_JOIN`. The reported p95 target compares the default
 against the fastest measured shape on the same server and snapshot. Run in an
 otherwise idle environment and pin the same CPUs when comparing binaries.
+
+
+## Uneven file sizes: adaptive prefetch
+
+Generate the same rows with two older daily files and newer day/store files
+using `make_fixture.py --uneven-file-sizes --rows-per-day 1250000` in addition to
+the normal output and JAR arguments. The partition spec evolves between the
+two writes. Compare the same snapshot and full scan with `[iceberg].read-concurrency = 4`
+on both nodes, and `adaptive-prefetch` enabled on only one:
+
+```sql
+SELECT COUNT(*), SUM(id), SUM(OCTET_LENGTH(payload)) FROM lake_bench.bench.orders;
+```
+
+First compare rows with Spark. Then compare warmed latencies, data paths and
+bytes, and the `EXPLAIN ANALYZE` reader and allocation counters. Use a narrow
+or uniform-file scan as a control; enabling the option does not guarantee
+that a query uses it. For load isolation, run TiKV point reads through a
+separate TiDB instance on disjoint physical cores.

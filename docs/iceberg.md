@@ -198,6 +198,22 @@ the allowance is occupied. A finished or closed scan returns its share. S3 I/O
 has a separate concurrent request limit. TiDB accounts for Arrow scan allocations
 against the statement's memory tracker at batch handoff.
 
+To trial uneven-file scans on an analytics TiDB, set
+`[iceberg].adaptive-prefetch = true` (off by default). Eligible scans admit
+tasks one by one under the configured reader limit, the process reader
+allowance, and a per-scan 64 MiB budget charged by the compressed file size.
+A file that exceeds the byte budget runs alone. The SDK still owns Parquet
+decoding; TiLake streams each task in order with no additional batch queue
+between the task iterator and the consumer. Existing policies apply to
+split tasks, tasks with row deletes, and scans where the budget cannot admit
+more readers than the fixed cap. No extra metadata or object requests are
+needed to make the scheduling decision.
+
+When the adaptive path is used, `EXPLAIN ANALYZE` shows the peak concurrent
+readers and `peak_prefetch_estimated_bytes`. That byte estimate is not a Go
+heap limit or a sum of Arrow allocations; use the separate Arrow and query
+memory counters to observe memory.
+
 ## Hash JOIN dynamic file pruning
 
 TiDB can skip Iceberg files before opening Parquet when a local, inner hash

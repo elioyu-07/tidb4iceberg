@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--jars-dir", required=True, type=Path)
     parser.add_argument("--rows-per-day", type=int, default=62_500)
+    parser.add_argument("--uneven-file-sizes", action="store_true",
+                        help="Write the first two days without store partitioning, then evolve the spec")
     args = parser.parse_args()
     if args.rows_per_day < STORES:
         parser.error(f"--rows-per-day must be at least {STORES}")
@@ -45,18 +47,29 @@ def main():
     rows = DAYS * args.rows_per_day
     try:
         spark.sql("CREATE NAMESPACE prepare.bench")
+        parts = "days(order_date)" if args.uneven_file_sizes else "days(order_date), store_id"
         spark.sql(
             "CREATE TABLE prepare.bench.orders "
             "(id BIGINT, customer_id BIGINT, store_id BIGINT, order_date DATE, payload STRING) "
-            "USING iceberg PARTITIONED BY (days(order_date), store_id) "
+            f"USING iceberg PARTITIONED BY ({parts}) "
             "TBLPROPERTIES ('format-version'='2')"
         )
-        spark.sql(
-            "INSERT INTO prepare.bench.orders "
-            f"SELECT id, id % {CUSTOMERS}, id % {STORES}, "
-            f"date_add(DATE '2026-01-01', CAST(id DIV {args.rows_per_day} AS INT)), "
-            f"sha2(CAST(id AS STRING), 256) FROM range({rows})"
-        )
+
+        def insert_rows(lo, hi):
+            spark.sql(
+                "INSERT INTO prepare.bench.orders "
+                f"SELECT id, id % {CUSTOMERS}, id % {STORES}, "
+                f"date_add(DATE '2026-01-01', CAST(id DIV {args.rows_per_day} AS INT)), "
+                f"sha2(CAST(id AS STRING), 256) FROM range({lo}, {hi})"
+            )
+
+        if args.uneven_file_sizes:
+            cut = 2 * args.rows_per_day
+            insert_rows(0, cut)
+            spark.sql("ALTER TABLE prepare.bench.orders ADD PARTITION FIELD store_id")
+            insert_rows(cut, rows)
+        else:
+            insert_rows(0, rows)
         with sqlite3.connect(root / "catalog.db") as catalog:
             location, = catalog.execute(
                 "SELECT metadata_location FROM iceberg_tables WHERE table_name = 'orders'"

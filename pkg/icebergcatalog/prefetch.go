@@ -1,0 +1,175 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package icebergcatalog
+
+import (
+	"context"
+	"iter"
+	"math"
+	"sync"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/iceberg-go/table"
+)
+
+func scanTaskFileBytes(task table.FileScanTask) int64 {
+	size := max(0, task.File.FileSizeBytes())
+	for _, files := range [...][]table.FileScanTask{} {
+		_ = files
+	}
+	for _, f := range task.DeleteFiles {
+		size += min(max(0, f.FileSizeBytes()), math.MaxInt64-size)
+	}
+	for _, f := range task.EqualityDeleteFiles {
+		size += min(max(0, f.FileSizeBytes()), math.MaxInt64-size)
+	}
+	return size
+}
+
+// Adaptive prefetch is useful only if a contiguous group can beat the
+// largest-file cap. Keep the SDK's shared footer and delete-file loaders for
+// split or delete-bearing tasks, unknown weights and ordinary uniform scans.
+func adaptivePrefetchWeights(tasks []table.FileScanTask, legacy, requested int, enabled bool) []int64 {
+	if !enabled || requested <= legacy {
+		return nil
+	}
+	weights := make([]int64, len(tasks))
+	seen := make(map[string]struct{}, len(tasks))
+	var total int64
+	fits := false
+	for i, task := range tasks {
+		n := task.File.FileSizeBytes()
+		if n <= 0 || task.Start != 0 || task.Length != n ||
+			len(task.DeleteFiles)+len(task.EqualityDeleteFiles) != 0 {
+			return nil
+		}
+		path := task.File.FilePath()
+		if _, exists := seen[path]; exists {
+			return nil
+		}
+		seen[path] = struct{}{}
+		// Use one saturated weight for files that must read alone. This
+		// also bounds the arithmetic in the sliding window.
+		weights[i] = min(n, maxPrefetchDataBytes)
+		total += weights[i]
+		if i > legacy {
+			total -= weights[i-legacy-1]
+		}
+		fits = fits || i >= legacy && total <= maxPrefetchDataBytes
+	}
+	if !fits {
+		return nil
+	}
+	return weights
+}
+
+type prefetchReader func(int) (iter.Seq2[arrow.RecordBatch, error], error)
+
+type prefetchStream struct {
+	records <-chan arrow.RecordBatch
+	release func()
+	bytes   int64
+}
+
+// prefetchedRecords retains task order and uses a zero-depth handoff for
+// every task. The next task is admitted only when both a reader slot and
+// estimated compressed bytes are available. The same cancellable context
+// must be used by the task readers and the underlying object opens.
+func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weights []int64, readers int,
+	reserve func(bool) func(), read prefetchReader, stats *ScanStats,
+) iter.Seq2[arrow.RecordBatch, error] {
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		var wg sync.WaitGroup
+		active := make([]prefetchStream, 0, readers)
+		defer func() {
+			cancel(nil)
+			wg.Wait()
+			for _, task := range active {
+				task.release()
+			}
+		}()
+		var used int64
+		next := 0
+		for next < len(weights) || len(active) != 0 {
+			for next < len(weights) && len(active) < readers && ctx.Err() == nil {
+				weight := weights[next]
+				if used+weight > maxPrefetchDataBytes {
+					break
+				}
+				release := reserve(len(active) == 0)
+				if release == nil {
+					break
+				}
+				ch := make(chan arrow.RecordBatch)
+				active = append(active, prefetchStream{records: ch, release: release, bytes: weight})
+				used += weight
+				if stats != nil {
+					stats.ReadConcurrency = max(stats.ReadConcurrency, len(active))
+					stats.PeakPrefetchBytes = max(stats.PeakPrefetchBytes, used)
+				}
+				task := next
+				next++
+				wg.Go(func() {
+					defer close(ch)
+					records, err := read(task)
+					if err != nil {
+						cancel(err)
+						return
+					}
+					for record, err := range records {
+						if err != nil {
+							cancel(err)
+							return
+						}
+						select {
+						case ch <- record:
+						case <-ctx.Done():
+							record.Release()
+							return
+						}
+					}
+				})
+			}
+			if ctx.Err() != nil {
+				yield(nil, context.Cause(ctx))
+				return
+			}
+			head := active[0]
+		drain:
+			for {
+				select {
+				case <-ctx.Done():
+					yield(nil, context.Cause(ctx))
+					return
+				case record, ok := <-head.records:
+					if !ok {
+						break drain
+					}
+					if !yield(record, nil) {
+						return
+					}
+				}
+			}
+			head.release()
+			used -= head.bytes
+			copy(active, active[1:])
+			active[len(active)-1] = prefetchStream{}
+			active = active[:len(active)-1]
+		}
+		if err := context.Cause(ctx); err != nil {
+			yield(nil, err)
+		}
+	}
+}
