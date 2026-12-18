@@ -295,7 +295,10 @@ Set `[iceberg].read-concurrency` on TiDB to choose at most 1–8 file readers pe
 (default 2). Large files and concurrent scans can reduce the effective concurrency.
 TiDB counts all active file readers against a per-process allowance based on its
 Go CPU limit, up to eight readers. Each scan can still start with one reader when
-the allowance is occupied. A finished or closed scan returns its share. S3 I/O
+the allowance is occupied. Adaptive scans return slots at file boundaries and redistribute extras using
+the current byte-feasible file window, not an unusable requested upper limit.
+An opened scan that has not started consuming has no extra-reader demand.
+A finished or closed scan returns its share. S3 I/O
 has a separate concurrent request limit. TiDB accounts for Arrow scan allocations
 against the statement's memory tracker at batch handoff.
 
@@ -304,10 +307,19 @@ To trial uneven-file scans on an analytics TiDB, set
 tasks one by one under the configured reader limit, the process reader
 allowance, and a per-scan 64 MiB budget charged by the compressed file size.
 A file that exceeds the byte budget runs alone. The SDK still owns Parquet
-decoding; TiLake streams each task in order with no additional batch queue
-between the task iterator and the consumer. Existing policies apply to
-split tasks, tasks with row deletes, and scans where the budget cannot admit
-more readers than the fixed cap. No extra metadata or object requests are
+decoding; TiLake delivers each task in order. The original uneven-file path
+keeps its zero-depth handoff. Redistributable whole-file scans have at most
+1,024 record descriptors per file and a **scan-wide 32 MiB retained Arrow
+buffer budget** for queued handoffs. Later files cannot prevent the head file
+from delivering: one head batch may exceed that budget or enter a full queue.
+Each active decoder may also hold one already-decoded batch waiting for
+admission. Dictionaries and sliced backing buffers count toward the budget;
+shared buffers across batches may be conservatively charged multiple times.
+This is not a decoder-allocation, statement-memory, or RSS hard limit. Memory
+accounting against the statement still runs at handoff, not on reader workers.
+Early stop/cancellation joins readers and releases unconsumed records.
+Existing SDK policies apply to split tasks, tasks with row deletes, repeated
+paths and unknown sizes. No extra metadata or object requests are
 needed to make the scheduling decision.
 
 With adaptive prefetch enabled and no explicit `read-concurrency` (or 0),

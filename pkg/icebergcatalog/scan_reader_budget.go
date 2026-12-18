@@ -63,15 +63,24 @@ func (b *scanReaderBudget) tryReserveOne(allowance int, mustProgress bool) func(
 type scanReaderLease struct {
 	budget                       *scanReaderBudget
 	requested, allowance, active int
+	demand                       int
 	closed                       bool
 }
 
 func (b *scanReaderBudget) lease(requested, allowance int) *scanReaderLease {
-	l := &scanReaderLease{budget: b, requested: max(1, requested), allowance: max(1, allowance)}
+	l := &scanReaderLease{budget: b, requested: max(1, requested), demand: max(1, requested), allowance: max(1, allowance)}
 	b.mu.Lock()
 	b.leases = append(b.leases, l)
 	b.mu.Unlock()
 	return l
+}
+
+// setDemand publishes the usable current file window, not the query's upper
+// concurrency limit. Zero demand means registered but not yet consuming.
+func (l *scanReaderLease) setDemand(n int) {
+	l.budget.mu.Lock()
+	l.demand = min(l.requested, max(0, n))
+	l.budget.mu.Unlock()
 }
 
 // fairShare distributes spare capacity by max-min demand, after accounting for
@@ -87,7 +96,7 @@ func (l *scanReaderLease) fairShare() int {
 	for remaining > 0 {
 		assigned := false
 		for i, other := range b.leases {
-			if shares[i] < other.requested && remaining > 0 {
+			if shares[i] < other.demand && remaining > 0 {
 				shares[i]++
 				remaining--
 				assigned = true

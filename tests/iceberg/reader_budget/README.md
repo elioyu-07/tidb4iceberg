@@ -5,9 +5,10 @@ and explicit non-adaptive scans continue through the original SDK iterator.
 It does not alter SQL planning, reader limits, compression, batch sizes or S3
 identity checks. No SDK fork or cgo dependency is required.
 
-Eligible full-file scans register their requested concurrency with the node
+Eligible full-file scans register their current usable file-window demand with the node
 budget. File windows acquire and return slots individually. Additional readers
-use max-min fair shares among registered scans; running files are never
+use max-min fair shares among current byte-feasible file windows (uniterated
+scans have zero demand); running files are never
 preempted. Releasing a slot does not imply releasing buffered file bytes: a file
 stays charged until its records have been consumed. A sibling can increase its
 window at its next file boundary. Closing unregisters a lease exactly once;
@@ -22,7 +23,13 @@ node allowance is exhausted. This is **not** a new strict global 8-reader cap.
 A zero-depth per-file handoff regressed the single wide scan in the first
 prototype. Use bounded per-file record channels so ordered delivery can overlap
 other file decoding. Depth derives from the file's row count and Arrow batch
-size, capped at 1,024 record descriptors. This neither assumes 64 files nor
+size, capped at 1,024 record descriptors. A scan-wide 32 MiB byte backpressure
+also charges retained Arrow backing buffers (including sliced parents and
+dictionaries). One head batch may enter a full queue to avoid ordered-delivery
+deadlock, or exceed the cap by itself. Each active reader may additionally
+hold its one already-decoded pending batch. This is a queued-buffer bound,
+not a decoder, statement quota, or RSS bound. The original uneven-file adaptive
+path preserves its zero-depth handoff. This neither assumes 64 files nor
 changes Arrow batch size. Cancel/early stop joins producers and releases every
 unconsumed buffered record before returning its file slot.
 

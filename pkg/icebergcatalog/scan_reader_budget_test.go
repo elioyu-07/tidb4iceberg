@@ -137,3 +137,41 @@ func TestIcebergReaderLeaseConcurrentCancellation(t *testing.T) {
 	require.Zero(t, budget.active)
 	require.Empty(t, budget.leases)
 }
+
+func TestIcebergReaderLeaseUsableWindow(t *testing.T) {
+	var budget scanReaderBudget
+	var puts []func()
+	defer func() {
+		for _, put := range puts {
+			put()
+		}
+		require.Zero(t, budget.active)
+	}()
+	for range 3 {
+		l := budget.lease(4, 8)
+		defer l.close()
+		l.setDemand(prefetchWindowDemand([]int64{64 << 20, 64 << 20, 64 << 20, 64 << 20}, 0, 0, 4, 0))
+		require.Equal(t, 1, l.demand)
+		put := l.reserve(true)
+		require.NotNil(t, put)
+		puts = append(puts, put)
+	}
+	l := budget.lease(4, 8)
+	defer l.close()
+	l.setDemand(prefetchWindowDemand([]int64{10 << 20, 10 << 20, 10 << 20, 10 << 20}, 0, 0, 4, 0))
+	for range 4 {
+		put := l.reserve(false)
+		require.NotNil(t, put)
+		puts = append(puts, put)
+	}
+	require.Equal(t, 7, budget.active)
+	// Open but not yet iterated scans cannot steal usable demand.
+	waiting := budget.lease(4, 8)
+	defer waiting.close()
+	waiting.setDemand(0)
+	require.Equal(t, 4, l.fairShare())
+	require.Equal(t, 1, prefetchWindowDemand([]int64{64 << 20, 1, 1, 1}, 0, 0, 4, 0))
+	require.Equal(t, 3, prefetchWindowDemand([]int64{64 << 20, 1, 1, 1}, 1, 0, 4, 0))
+	require.Equal(t, 1, prefetchWindowDemand([]int64{64 << 20, 1, 1, 1}, 1, 1, 4, 64<<20))
+	require.Equal(t, 1, prefetchWindowDemand([]int64{1, 1, 1}, 3, 1, 4, 1))
+}

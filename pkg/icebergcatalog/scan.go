@@ -349,9 +349,11 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	}
 	requested := min(readerLimit, len(tasks), allowance)
 	legacy := min(requested, int(maxPrefetchDataBytes/max(largestFile, 1)))
+	var buffers []int
 	weights := adaptivePrefetchWeights(tasks, max(1, legacy), requested, limits.AdaptivePrefetch)
 	if weights == nil && limits.AdaptivePrefetch && requested > 1 {
 		weights = redistributableTaskWeights(tasks)
+		buffers = taskRecordBuffers(tasks, p.batchSize)
 	}
 	var lease *scanReaderLease
 	switch {
@@ -360,6 +362,7 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 		// when tasks start, not for the lifetime of the scan.
 		workers = 1
 		lease = icebergFileReaders.lease(requested, allowance)
+		lease.setDemand(0)
 		releaseReaders = lease.close
 	case len(tasks) != 0:
 		workers, releaseReaders = icebergFileReaders.reserve(legacy, allowance)
@@ -410,12 +413,12 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 		if stats != nil {
 			stats.AdaptivePrefetch = true
 		}
-		records = prefetchedRecords(p.ctx, p.cancel, weights, taskRecordBuffers(tasks, p.batchSize), requested,
+		records = prefetchedRecords(p.ctx, p.cancel, weights, buffers, requested,
 			lease.reserve,
 			func(i int) (iter.Seq2[arrow.RecordBatch, error], error) {
 				_, stream, err := scan.ReadTasks(p.ctx, tasks[i:i+1])
 				return stream, err
-			}, stats)
+			}, stats, lease.setDemand)
 	}
 	if err != nil {
 		scanErr := scanError(p.ctx, "open", err)

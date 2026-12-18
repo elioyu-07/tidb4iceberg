@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -289,4 +290,122 @@ func TestIcebergBufferedPrefetchOrderAndEarlyClose(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A paused consumer must not let a highly compressed file queue all decoded
+// strings. Includes real retained Arrow buffers and early-stop reclamation.
+func TestIcebergDecodedPrefetchSlowConsumer(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	var budget scanReaderBudget
+	lease := budget.lease(4, 8)
+	defer lease.close()
+	text := strings.Repeat("x", 512)
+	var produced atomic.Int64
+	stream := prefetchedRecords(ctx, cancel, []int64{64 << 20, 18 << 20, 18 << 20, 18 << 20}, []int{1024, 1024, 1024, 1024}, 4,
+		lease.reserve, func(i int) (iter.Seq2[arrow.RecordBatch, error], error) {
+			return func(yield func(arrow.RecordBatch, error) bool) {
+				for range 256 {
+					b := array.NewStringBuilder(mem)
+					b.Reserve(1024)
+					b.ReserveData(512 * 1024)
+					for range 1024 {
+						b.Append(text)
+					}
+					a := b.NewArray()
+					b.Release()
+					r := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "s", Type: arrow.BinaryTypes.String}}, nil), []arrow.Array{a}, 1024)
+					a.Release()
+					if !yield(r, nil) {
+						return
+					}
+					produced.Add(1)
+				}
+			}, nil
+		}, nil, lease.setDemand)
+	for record, err := range stream {
+		require.NoError(t, err)
+		record.Release()
+		require.Eventually(t, func() bool { return produced.Load() >= 60 }, 5*time.Second, time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
+		// The active file runs alone: queue cap + one decoded pending batch.
+		require.LessOrEqual(t, int64(mem.CurrentAlloc()), maxQueuedDecodedBytes+2*(530<<10))
+		require.Less(t, produced.Load(), int64(100))
+		t.Logf("paused outstanding Arrow %.2f MiB, produced %d", float64(mem.CurrentAlloc())/(1<<20), produced.Load())
+		break
+	}
+	require.Zero(t, budget.active)
+}
+
+func TestIcebergDecodedHandoffHeadProgressAndCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	q := &decodedHandoff{changed: make(chan struct{}), byTask: make(map[int]int64)}
+	require.True(t, q.acquire(ctx, 1, maxQueuedDecodedBytes)) // fast later file fills it
+	// Oversized head must still progress; a second head batch cannot bypass.
+	require.True(t, q.acquire(ctx, 0, 2*maxQueuedDecodedBytes))
+	require.Equal(t, 3*maxQueuedDecodedBytes, q.used)
+	stopped := make(chan bool, 1)
+	go func() { stopped <- q.acquire(ctx, 0, 1) }()
+	cancel()
+	require.False(t, <-stopped)
+	q.release(0, 2*maxQueuedDecodedBytes)
+	q.release(1, maxQueuedDecodedBytes)
+	require.Zero(t, q.used)
+}
+
+func TestIcebergDecodedPrefetchSlowHead(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	ready := make(chan struct{})
+	var budget scanReaderBudget
+	lease := budget.lease(2, 8)
+	defer lease.close()
+	// Later file fills the whole byte cap before the slow head produces.
+	stream := prefetchedRecords(ctx, cancel, []int64{1, 1}, []int{8, 8}, 2, lease.reserve,
+		func(i int) (iter.Seq2[arrow.RecordBatch, error], error) {
+			return func(yield func(arrow.RecordBatch, error) bool) {
+				if i == 0 {
+					<-ready
+					yield(prefetchTestRecord(mem, 0), nil)
+					return
+				}
+				b := array.NewInt64Builder(mem)
+				b.AppendNulls(int((maxQueuedDecodedBytes - (1 << 20)) / 8))
+				a := b.NewArray()
+				b.Release()
+				r := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "n", Type: arrow.PrimitiveTypes.Int64}}, nil), []arrow.Array{a}, int64(a.Len()))
+				a.Release()
+				if !yield(r, nil) {
+					return
+				}
+				close(ready)
+			}, nil
+		}, nil, lease.setDemand)
+	n := 0
+	for r, err := range stream {
+		require.NoError(t, err)
+		r.Release()
+		n++
+	}
+	require.Equal(t, 2, n)
+	require.Zero(t, budget.active)
+}
+
+func TestIcebergRetainedRecordSliceBytes(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	b := array.NewInt64Builder(mem)
+	b.AppendNulls(10000)
+	a := b.NewArray()
+	b.Release()
+	defer a.Release()
+	sliced := array.NewSlice(a, 0, 1)
+	defer sliced.Release()
+	r := array.NewRecordBatch(arrow.NewSchema([]arrow.Field{{Name: "n", Type: arrow.PrimitiveTypes.Int64}}, nil), []arrow.Array{sliced}, 1)
+	defer r.Release()
+	require.GreaterOrEqual(t, retainedRecordBytes(r), int64(80000))
 }

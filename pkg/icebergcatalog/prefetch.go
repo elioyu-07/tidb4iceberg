@@ -21,6 +21,8 @@ import (
 	"sync"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 )
@@ -148,10 +150,116 @@ func taskRecordBuffers(tasks []table.FileScanTask, batchSize int) []int {
 	return sizes
 }
 
+// queuedDecodedBytes bounds retained Arrow buffers awaiting handoff across this
+// scan. It is not a decoder/statement/RSS quota: each reader can additionally
+// hold the one batch just decoded while waiting for this admission.
+const maxQueuedDecodedBytes int64 = 32 << 20
+
+// Count retained backing allocations, including dictionaries and parents of
+// sliced buffers. Counting only logical array lengths undercharges slices.
+func retainedRecordBytes(record arrow.RecordBatch) int64 {
+	seen := make(map[*memory.Buffer]struct{})
+	var total int64
+	var visit func(arrow.ArrayData)
+	visit = func(data arrow.ArrayData) {
+		if data == nil {
+			return
+		}
+		if d, ok := data.(*array.Data); ok && d == nil {
+			return
+		}
+		for _, buf := range data.Buffers() {
+			if buf == nil {
+				continue
+			}
+			for buf.Parent() != nil {
+				buf = buf.Parent()
+			}
+			if _, ok := seen[buf]; !ok {
+				seen[buf] = struct{}{}
+				total += min(int64(buf.Cap()), math.MaxInt64-total)
+			}
+		}
+		for _, child := range data.Children() {
+			visit(child)
+		}
+		visit(data.Dictionary())
+	}
+	for _, col := range record.Columns() {
+		visit(col.Data())
+	}
+	return total
+}
+
+type decodedHandoff struct {
+	mu      sync.Mutex
+	changed chan struct{}
+	used    int64
+	head    int
+	byTask  map[int]int64
+}
+
+func (q *decodedHandoff) signal() {
+	close(q.changed)
+	q.changed = make(chan struct{})
+}
+
+// A single head batch may exceed the cap (or enter when later tasks fill it).
+// This explicit exception prevents ordered-delivery deadlock. Only one such
+// batch is allowed, so queued bytes are <= cap + one head batch. No new batch
+// is decoded by that reader while it waits to admit its current batch.
+func (q *decodedHandoff) acquire(ctx context.Context, task int, size int64) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if size <= maxQueuedDecodedBytes-q.used || task == q.head && q.byTask[task] == 0 {
+			q.used += size
+			q.byTask[task] += size
+			return true
+		}
+		changed := q.changed
+		q.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		q.mu.Lock()
+	}
+}
+
+func (q *decodedHandoff) release(task int, size int64) {
+	q.mu.Lock()
+	q.used -= size
+	q.byTask[task] -= size
+	q.signal()
+	q.mu.Unlock()
+}
+
+// File window demand accounts for already admitted files plus the contiguous
+// next files that can actually fit. It never promises slots for a blocked
+// large file, for finished tasks, or for a scan not yet iterated.
+func prefetchWindowDemand(weights []int64, next, active, readers int, used int64) int {
+	for next < len(weights) && active < readers && weights[next] <= maxPrefetchDataBytes-used {
+		used += weights[next]
+		active++
+		next++
+	}
+	return active
+}
+
 type prefetchReader func(int) (iter.Seq2[arrow.RecordBatch, error], error)
 
+type queuedRecord struct {
+	record arrow.RecordBatch
+	bytes  int64
+}
+
 type prefetchStream struct {
-	records <-chan arrow.RecordBatch
+	records <-chan queuedRecord
+	task    int
 	release func()
 	bytes   int64
 }
@@ -161,17 +269,19 @@ type prefetchStream struct {
 // estimated compressed bytes are available. The same cancellable context
 // must be used by the task readers and the underlying object opens.
 func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weights []int64, buffers []int, readers int,
-	reserve func(bool) func(), read prefetchReader, stats *ScanStats,
+	reserve func(bool) func(), read prefetchReader, stats *ScanStats, updateDemand ...func(int),
 ) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		var wg sync.WaitGroup
+		q := &decodedHandoff{changed: make(chan struct{}), byTask: make(map[int]int64)}
 		active := make([]prefetchStream, 0, readers)
 		defer func() {
 			cancel(nil)
 			wg.Wait()
 			for _, task := range active {
 				for record := range task.records {
-					record.Release()
+					record.record.Release()
+					q.release(task.task, record.bytes)
 				}
 				task.release()
 			}
@@ -180,6 +290,9 @@ func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weig
 		next := 0
 		initial := true
 		for next < len(weights) || len(active) != 0 {
+			if len(updateDemand) != 0 {
+				updateDemand[0](prefetchWindowDemand(weights, next, len(active), readers, used))
+			}
 			for next < len(weights) && len(active) < readers && ctx.Err() == nil {
 				weight := weights[next]
 				if used+weight > maxPrefetchDataBytes {
@@ -193,8 +306,8 @@ func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weig
 				if len(buffers) != 0 {
 					capacity = buffers[next]
 				}
-				ch := make(chan arrow.RecordBatch, capacity)
-				active = append(active, prefetchStream{records: ch, release: release, bytes: weight})
+				ch := make(chan queuedRecord, capacity)
+				active = append(active, prefetchStream{records: ch, task: next, release: release, bytes: weight})
 				used += weight
 				if stats != nil {
 					stats.ReadConcurrency = max(stats.ReadConcurrency, len(active))
@@ -214,9 +327,15 @@ func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weig
 							cancel(err)
 							return
 						}
+						size := retainedRecordBytes(record)
+						if !q.acquire(ctx, task, size) {
+							record.Release()
+							return
+						}
 						select {
-						case ch <- record:
+						case ch <- queuedRecord{record, size}:
 						case <-ctx.Done():
+							q.release(task, size)
 							record.Release()
 							return
 						}
@@ -244,11 +363,16 @@ func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weig
 					if !ok {
 						break drain
 					}
-					if !yield(record, nil) {
+					q.release(head.task, record.bytes)
+					if !yield(record.record, nil) {
 						return
 					}
 				}
 			}
+			q.mu.Lock()
+			q.head = head.task + 1
+			q.signal()
+			q.mu.Unlock()
 			head.release()
 			used -= head.bytes
 			copy(active, active[1:])
