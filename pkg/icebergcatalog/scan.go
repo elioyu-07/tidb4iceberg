@@ -60,43 +60,6 @@ var (
 	icebergS3Operations = semaphore.NewWeighted(32)
 )
 
-type scanReaderBudget struct {
-	mu     sync.Mutex
-	active int
-}
-
-// reserve gives a scan at least one reader so an already opened sibling cannot
-// prevent it from progressing. All readers count against the allowance for
-// additional prefetch on this node.
-func (b *scanReaderBudget) reserve(requested, allowance int) (int, func()) {
-	b.mu.Lock()
-	workers := max(1, min(requested, allowance-b.active))
-	b.active += workers
-	b.mu.Unlock()
-	return workers, sync.OnceFunc(func() {
-		b.mu.Lock()
-		b.active -= workers
-		b.mu.Unlock()
-	})
-}
-
-// tryReserveOne charges an adaptive task only while it is in flight. Like
-// reserve, it lets a scan with no running task make progress.
-func (b *scanReaderBudget) tryReserveOne(allowance int, mustProgress bool) func() {
-	b.mu.Lock()
-	if !mustProgress && b.active >= allowance {
-		b.mu.Unlock()
-		return nil
-	}
-	b.active++
-	b.mu.Unlock()
-	return func() {
-		b.mu.Lock()
-		b.active--
-		b.mu.Unlock()
-	}
-}
-
 // ScanSource holds one immutable Catalog response for a table in a statement.
 type ScanSource struct {
 	Table        *table.Table
@@ -218,6 +181,7 @@ type plannedScan struct {
 	taskRowFilter  bool
 	closer         io.Closer
 	tasks          []table.FileScanTask
+	batchSize      int
 	planningTime   time.Duration
 }
 
@@ -260,7 +224,7 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFil
 		cancel(err)
 		return nil, scanErr
 	}
-	return &plannedScan{ctx: ctx, cancel: cancel, fsys: fsys, pinned: pinned, scan: scan, options: options, planOnlyFilter: earlyFilter != nil, closer: closer, tasks: tasks, planningTime: time.Since(started)}, nil
+	return &plannedScan{ctx: ctx, cancel: cancel, fsys: fsys, pinned: pinned, scan: scan, options: options, planOnlyFilter: earlyFilter != nil, closer: closer, tasks: tasks, batchSize: batchSize, planningTime: time.Since(started)}, nil
 }
 
 // Open plans static filters once, then opens only the retained tasks.
@@ -386,11 +350,17 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	requested := min(readerLimit, len(tasks), allowance)
 	legacy := min(requested, int(maxPrefetchDataBytes/max(largestFile, 1)))
 	weights := adaptivePrefetchWeights(tasks, max(1, legacy), requested, limits.AdaptivePrefetch)
+	if weights == nil && limits.AdaptivePrefetch && requested > 1 {
+		weights = redistributableTaskWeights(tasks)
+	}
+	var lease *scanReaderLease
 	switch {
 	case weights != nil:
 		// Each adaptive stream reads exactly one task. Reserve process slots
 		// when tasks start, not for the lifetime of the scan.
 		workers = 1
+		lease = icebergFileReaders.lease(requested, allowance)
+		releaseReaders = lease.close
 	case len(tasks) != 0:
 		workers, releaseReaders = icebergFileReaders.reserve(legacy, allowance)
 	}
@@ -440,8 +410,8 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 		if stats != nil {
 			stats.AdaptivePrefetch = true
 		}
-		records = prefetchedRecords(p.ctx, p.cancel, weights, requested,
-			func(progress bool) func() { return icebergFileReaders.tryReserveOne(allowance, progress) },
+		records = prefetchedRecords(p.ctx, p.cancel, weights, taskRecordBuffers(tasks, p.batchSize), requested,
+			lease.reserve,
 			func(i int) (iter.Seq2[arrow.RecordBatch, error], error) {
 				_, stream, err := scan.ReadTasks(p.ctx, tasks[i:i+1])
 				return stream, err
@@ -727,6 +697,7 @@ type ScanStats struct {
 	PlannedScanBytes        int64
 	PlanTime                time.Duration
 	ReadConcurrency         int
+	InitialReadConcurrency  int
 	AutoReadTarget          int
 	AdaptivePrefetch        bool
 	PeakPrefetchBytes       int64

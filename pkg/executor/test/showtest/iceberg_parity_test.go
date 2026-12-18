@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -37,6 +38,17 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 )
+
+// Exercise the same Spark-written snapshots through the opt-in file-boundary
+// dispatcher, including its safe fallbacks for deletes and split files.
+func TestIcebergAdaptiveReaderSparkParity(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(cfg *config.Config) {
+		cfg.Iceberg.AdaptivePrefetch = true
+		cfg.Iceberg.ReadConcurrency = 4
+	})
+	TestIcebergSparkParity(t)
+}
 
 func TestIcebergSparkParity(t *testing.T) {
 	dir := os.Getenv("TILAKE_ICEBERG_FIXTURE_DIR")

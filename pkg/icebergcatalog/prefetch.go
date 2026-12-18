@@ -111,6 +111,43 @@ func adaptivePrefetchWeights(tasks []table.FileScanTask, legacy, requested int, 
 	return weights
 }
 
+// Uniform full-file scans need the same file-boundary admission as skewed
+// scans. Keep deletes, splits, unknown sizes and duplicate files in the SDK
+// path so its shared loaders and their semantics remain unchanged.
+func redistributableTaskWeights(tasks []table.FileScanTask) []int64 {
+	weights := make([]int64, len(tasks))
+	seen := make(map[string]struct{}, len(tasks))
+	for i, task := range tasks {
+		n := task.File.FileSizeBytes()
+		if n <= 0 || task.Start != 0 || task.Length != n ||
+			len(task.DeleteFiles)+len(task.EqualityDeleteFiles)+len(task.DeletionVectorFiles) != 0 {
+			return nil
+		}
+		path := task.File.FilePath()
+		if _, ok := seen[path]; ok {
+			return nil
+		}
+		seen[path] = struct{}{}
+		weights[i] = min(n, maxPrefetchDataBytes)
+	}
+	return weights
+}
+
+// Bound record descriptors even for very large or corrupt file row counts.
+// The file-weight byte cap still bounds admitted full files as in the SDK path;
+// it is an estimated compressed-byte bound, not a decoded Arrow/RSS limit.
+func taskRecordBuffers(tasks []table.FileScanTask, batchSize int) []int {
+	const maxBufferedBatchesPerFile = 1024
+	sizes := make([]int, len(tasks))
+	for i, task := range tasks {
+		rows := task.File.Count()
+		if rows > 0 && batchSize > 0 {
+			sizes[i] = int(min(1+(rows-1)/int64(batchSize), maxBufferedBatchesPerFile))
+		}
+	}
+	return sizes
+}
+
 type prefetchReader func(int) (iter.Seq2[arrow.RecordBatch, error], error)
 
 type prefetchStream struct {
@@ -119,11 +156,11 @@ type prefetchStream struct {
 	bytes   int64
 }
 
-// prefetchedRecords retains task order and uses a zero-depth handoff for
+// prefetchedRecords retains task order and uses a bounded record handoff for
 // every task. The next task is admitted only when both a reader slot and
 // estimated compressed bytes are available. The same cancellable context
 // must be used by the task readers and the underlying object opens.
-func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weights []int64, readers int,
+func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weights []int64, buffers []int, readers int,
 	reserve func(bool) func(), read prefetchReader, stats *ScanStats,
 ) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
@@ -133,11 +170,15 @@ func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weig
 			cancel(nil)
 			wg.Wait()
 			for _, task := range active {
+				for record := range task.records {
+					record.Release()
+				}
 				task.release()
 			}
 		}()
 		var used int64
 		next := 0
+		initial := true
 		for next < len(weights) || len(active) != 0 {
 			for next < len(weights) && len(active) < readers && ctx.Err() == nil {
 				weight := weights[next]
@@ -148,7 +189,11 @@ func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weig
 				if release == nil {
 					break
 				}
-				ch := make(chan arrow.RecordBatch)
+				capacity := 0
+				if len(buffers) != 0 {
+					capacity = buffers[next]
+				}
+				ch := make(chan arrow.RecordBatch, capacity)
 				active = append(active, prefetchStream{records: ch, release: release, bytes: weight})
 				used += weight
 				if stats != nil {
@@ -177,6 +222,12 @@ func prefetchedRecords(ctx context.Context, cancel context.CancelCauseFunc, weig
 						}
 					}
 				})
+			}
+			if initial {
+				if stats != nil {
+					stats.InitialReadConcurrency = len(active)
+				}
+				initial = false
 			}
 			if ctx.Err() != nil {
 				yield(nil, context.Cause(ctx))

@@ -41,6 +41,9 @@ func TestIcebergAdaptivePrefetchEligibility(t *testing.T) {
 		return table.FileScanTask{File: builder.Build(), Length: size}
 	}
 	original := []table.FileScanTask{task(0, 70), task(1, 18), task(2, 18), task(3, 18)}
+	require.Equal(t, []int64{64 << 20, 18 << 20, 18 << 20, 18 << 20}, redistributableTaskWeights(original))
+	require.Equal(t, []int{2, 2, 2, 2}, taskRecordBuffers(original, 8))
+	require.Equal(t, []int64{40 << 20, 40 << 20}, redistributableTaskWeights([]table.FileScanTask{task(0, 40), task(1, 40)}))
 	require.Equal(t, []int64{64 << 20, 18 << 20, 18 << 20, 18 << 20},
 		adaptivePrefetchWeights(original, 1, 3, true))
 	require.Nil(t, adaptivePrefetchWeights(original, 1, 3, false))
@@ -50,14 +53,28 @@ func TestIcebergAdaptivePrefetchEligibility(t *testing.T) {
 	partial := append([]table.FileScanTask(nil), original...)
 	partial[0].Length--
 	require.Nil(t, adaptivePrefetchWeights(partial, 1, 3, true))
+	require.Nil(t, redistributableTaskWeights(partial))
 	partial[0] = original[0]
 	partial[0].DeleteFiles = []iceberg.DataFile{task(10, 1).File}
 	require.Nil(t, adaptivePrefetchWeights(partial, 1, 3, true))
+	require.Nil(t, redistributableTaskWeights(partial))
 	partial[0].DeleteFiles = nil
 	partial[0].EqualityDeleteFiles = []iceberg.DataFile{task(10, 1).File}
 	require.Nil(t, adaptivePrefetchWeights(partial, 1, 3, true))
+	require.Nil(t, redistributableTaskWeights(partial))
 	partial[0] = original[1]
 	require.Nil(t, adaptivePrefetchWeights(partial, 1, 3, true))
+	require.Nil(t, redistributableTaskWeights(partial))
+}
+
+func TestIcebergRecordBufferArithmetic(t *testing.T) {
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		"large.parquet", iceberg.ParquetFile, nil, nil, nil, math.MaxInt64, 128)
+	require.NoError(t, err)
+	tasks := []table.FileScanTask{{File: builder.Build(), Length: 128}}
+	require.Equal(t, []int{1024}, taskRecordBuffers(tasks, 1))
+	require.Equal(t, []int{1024}, taskRecordBuffers(tasks, 5000))
+	require.Equal(t, []int{0}, taskRecordBuffers(tasks, 0))
 }
 
 func TestIcebergAutomaticReadTarget(t *testing.T) {
@@ -107,7 +124,7 @@ func TestIcebergAdaptivePrefetchBoundsAndOrder(t *testing.T) {
 	var active atomic.Int32
 	var admitted []int32
 	stats := &ScanStats{}
-	stream := prefetchedRecords(ctx, fail, []int64{64 << 20, 20 << 20, 20 << 20, 20 << 20, 20 << 20}, 4,
+	stream := prefetchedRecords(ctx, fail, []int64{64 << 20, 20 << 20, 20 << 20, 20 << 20, 20 << 20}, nil, 4,
 		func(bool) func() {
 			active.Add(1)
 			return func() { active.Add(-1) }
@@ -146,7 +163,7 @@ func TestIcebergAdaptivePrefetchStopAndError(t *testing.T) {
 			if mode == "last_task_error" {
 				weights = weights[:1]
 			}
-			stream := prefetchedRecords(ctx, fail, weights, 2, func(progress bool) func() {
+			stream := prefetchedRecords(ctx, fail, weights, nil, 2, func(progress bool) func() {
 				put := slots.tryReserveOne(2, progress)
 				if put == nil {
 					return nil
@@ -223,4 +240,53 @@ func TestIcebergAdaptivePrefetchReaderAllowance(t *testing.T) {
 	require.NotNil(t, refill)
 	refill()
 	require.Zero(t, b.active)
+}
+
+func TestIcebergBufferedPrefetchOrderAndEarlyClose(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprint(stop), func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+			slots := &scanReaderBudget{}
+			lease := slots.lease(4, 4)
+			defer lease.close()
+			var produced atomic.Int32
+			ready := make(chan struct{})
+			stream := prefetchedRecords(ctx, cancel, []int64{1, 1, 1, 1}, []int{16, 16, 16, 16}, 4,
+				lease.reserve, func(i int) (iter.Seq2[arrow.RecordBatch, error], error) {
+					return func(yield func(arrow.RecordBatch, error) bool) {
+						for j := range 4 {
+							if !yield(prefetchTestRecord(mem, int64(i*4+j)), nil) {
+								return
+							}
+							if produced.Add(1) == 16 {
+								close(ready)
+							}
+						}
+					}, nil
+				}, nil)
+			n := 0
+			for record, err := range stream {
+				require.NoError(t, err)
+				require.Equal(t, int64(n), record.Column(0).(*array.Int64).Value(0))
+				record.Release()
+				n++
+				if stop {
+					select {
+					case <-ready:
+					case <-time.After(5 * time.Second):
+						t.Fatal("buffered producers stalled")
+					}
+					break
+				}
+			}
+			require.Zero(t, slots.active)
+			if stop {
+				require.Equal(t, 1, n)
+			} else {
+				require.Equal(t, 16, n)
+			}
+		})
+	}
 }

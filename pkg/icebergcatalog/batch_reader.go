@@ -378,7 +378,7 @@ func (e *batchReader) Close() error {
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
 			runtimePlanning: e.stats.RuntimePlanning, runtimeFileMetrics: e.stats.RuntimeFileMetrics, runtimeRowGroups: e.stats.RuntimeRowGroups, runtimeBucketProjection: e.stats.RuntimeBucketProjection, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
 			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes, plannedScanBytes: e.stats.PlannedScanBytes, layers: e.stats.Layers(), plannedUniqueDataFiles: e.stats.PlannedUniqueDataFiles,
-			readConcurrency: e.stats.ReadConcurrency, autoReadTarget: e.stats.AutoReadTarget, adaptivePrefetch: e.stats.AdaptivePrefetch, peakPrefetchBytes: e.stats.PeakPrefetchBytes, metadataCount: e.metadataCount != nil,
+			initialReadConcurrency: e.stats.InitialReadConcurrency, readConcurrency: e.stats.ReadConcurrency, autoReadTarget: e.stats.AutoReadTarget, adaptivePrefetch: e.stats.AdaptivePrefetch, peakPrefetchBytes: e.stats.PeakPrefetchBytes, metadataCount: e.metadataCount != nil,
 		})
 	}
 	e.stats = nil
@@ -473,23 +473,23 @@ func (e *batchReader) MetadataRowCount() (int64, bool) {
 }
 
 type icebergRuntimeStats struct {
-	layers                                   ScanLayers
-	firstIO, planTime                        time.Duration
-	plannedDataBytes                         int64
-	plannedScanBytes, plannedUniqueDataFiles int64
-	readConcurrency, autoReadTarget          int
-	adaptivePrefetch                         bool
-	peakPrefetchBytes                        int64
-	metadataCount                            bool
-	files, opens, bytesRead, peakArrow       int64
-	runtimeStatus, runtimeFallback           string
-	runtimePlanning                          bool
-	runtimeFileMetrics                       bool
-	runtimeRowGroups                         bool
-	runtimeBucketProjection                  bool
-	runtimeKeys, partitions, droppedTasks    int
-	dataFiles, dataBytes                     int64
-	buildWait                                time.Duration
+	layers                                                  ScanLayers
+	firstIO, planTime                                       time.Duration
+	plannedDataBytes                                        int64
+	plannedScanBytes, plannedUniqueDataFiles                int64
+	initialReadConcurrency, readConcurrency, autoReadTarget int
+	adaptivePrefetch                                        bool
+	peakPrefetchBytes                                       int64
+	metadataCount                                           bool
+	files, opens, bytesRead, peakArrow                      int64
+	runtimeStatus, runtimeFallback                          string
+	runtimePlanning                                         bool
+	runtimeFileMetrics                                      bool
+	runtimeRowGroups                                        bool
+	runtimeBucketProjection                                 bool
+	runtimeKeys, partitions, droppedTasks                   int
+	dataFiles, dataBytes                                    int64
+	buildWait                                               time.Duration
 }
 
 func (s *icebergRuntimeStats) String() string {
@@ -502,7 +502,7 @@ func (s *icebergRuntimeStats) String() string {
 		info += fmt.Sprintf(", auto_reader_target: %d", s.autoReadTarget)
 	}
 	if s.adaptivePrefetch {
-		info += fmt.Sprintf(", adaptive_prefetch: true, peak_prefetch_estimated_bytes: %d", s.peakPrefetchBytes)
+		info += fmt.Sprintf(", adaptive_prefetch: true, initial_readers: %d, peak_prefetch_estimated_bytes: %d", s.initialReadConcurrency, s.peakPrefetchBytes)
 	}
 	if s.metadataCount {
 		info += ", metadata_count: true"
@@ -552,6 +552,7 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.layers.RowGroupsTotal += n.layers.RowGroupsTotal
 	s.layers.RowGroupsTouched += n.layers.RowGroupsTouched
 	s.readConcurrency = max(s.readConcurrency, n.readConcurrency)
+	s.initialReadConcurrency = max(s.initialReadConcurrency, n.initialReadConcurrency)
 	s.autoReadTarget = max(s.autoReadTarget, n.autoReadTarget)
 	s.adaptivePrefetch = s.adaptivePrefetch || n.adaptivePrefetch
 	s.peakPrefetchBytes = max(s.peakPrefetchBytes, n.peakPrefetchBytes)
