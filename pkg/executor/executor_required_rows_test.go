@@ -789,3 +789,47 @@ func (mp *mockPlan) Schema() *expression.Schema {
 func (mp *mockPlan) MemoryUsage() (sum int64) {
 	return
 }
+
+func TestSelectionExternalWholeFilteredChunk(t *testing.T) {
+	fields := []*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}
+	for _, tc := range []struct {
+		name         string
+		selected     []bool
+		selection    []int
+		requiredRows int
+		prefill      bool
+		swap         bool
+	}{
+		{name: "all pass", selected: []bool{true, true, true}, requiredRows: 3, swap: true},
+		{name: "some fail", selected: []bool{true, false, true}, requiredRows: 3},
+		{name: "uncertified selection", selected: []bool{true, true}, requiredRows: 3},
+		{name: "selection vector", selected: []bool{true, true, true}, selection: []int{2, 0, 1}, requiredRows: 3},
+		{name: "short limit", selected: []bool{true, true, true}, requiredRows: 2},
+		{name: "partial output", selected: []bool{true, true, true}, requiredRows: 3, prefill: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := chunk.NewChunkWithCapacity(fields, 8)
+			for _, value := range []int64{4, 5, 6} {
+				child.AppendInt64(0, value)
+			}
+			child.SetSel(tc.selection)
+			req := chunk.NewChunkWithCapacity(fields, 3).SetRequiredRows(tc.requiredRows, 3)
+			if tc.prefill {
+				req.AppendInt64(0, 9)
+			}
+			previous := child.Column(0)
+			tracker := memory.NewTracker(0, -1)
+			tracker.Consume(child.MemoryUsage())
+			e := &SelectionExec{childResult: child, selected: tc.selected, memTracker: tracker}
+			require.Equal(t, tc.swap, e.takeWholeFilteredChunk(req))
+			require.Equal(t, child.MemoryUsage(), tracker.BytesConsumed())
+			if tc.swap {
+				require.Same(t, previous, req.Column(0))
+				require.Equal(t, []int64{4, 5, 6}, req.Column(0).Int64s())
+				require.Zero(t, child.NumRows())
+			} else {
+				require.Same(t, previous, child.Column(0))
+			}
+		})
+	}
+}

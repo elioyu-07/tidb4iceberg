@@ -2168,10 +2168,12 @@ func (b *executorBuilder) buildSelection(v *plannercore.PhysicalSelection) exec.
 	if b.err != nil {
 		return nil
 	}
+	_, externalInput := childExec.(*externalScanExec)
 	e := &SelectionExec{
 		selectionExecutorContext: newSelectionExecutorContext(b.sctx),
 		BaseExecutorV2:           exec.NewBaseExecutorV2(b.sctx.GetSessionVars(), v.Schema(), v.ID(), childExec),
 		filters:                  v.Conditions,
+		externalInput:            externalInput,
 	}
 	return e
 }

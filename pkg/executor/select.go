@@ -18,6 +18,7 @@ import (
 	"context"
 	stderrors "errors"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -694,12 +695,13 @@ type SelectionExec struct {
 	selectionExecutorContext
 	exec.BaseExecutorV2
 
-	batched     bool
-	filters     []expression.Expression
-	selected    []bool
-	inputIter   *chunk.Iterator4Chunk
-	inputRow    chunk.Row
-	childResult *chunk.Chunk
+	batched       bool
+	filters       []expression.Expression
+	selected      []bool
+	inputIter     *chunk.Iterator4Chunk
+	inputRow      chunk.Row
+	childResult   *chunk.Chunk
+	externalInput bool
 
 	memTracker *memory.Tracker
 }
@@ -779,8 +781,27 @@ func (e *SelectionExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		if err != nil {
 			return err
 		}
+		if e.externalInput && e.takeWholeFilteredChunk(req) {
+			return nil
+		}
 		e.inputRow = e.inputIter.Begin()
 	}
+}
+
+// takeWholeFilteredChunk transfers a full external input batch after SQL has
+// evaluated every row. File selection or a storage predicate is not proof
+// that the SQL predicate was satisfied.
+func (e *SelectionExec) takeWholeFilteredChunk(req *chunk.Chunk) bool {
+	rows := e.childResult.NumRows()
+	if req.NumRows() != 0 || rows != req.RequiredRows() ||
+		req.NumCols() != e.childResult.NumCols() || req.IsInCompleteChunk() ||
+		e.childResult.Sel() != nil || len(e.selected) != rows || slices.Contains(e.selected, false) {
+		return false
+	}
+	before := e.childResult.MemoryUsage()
+	req.SwapColumns(e.childResult)
+	e.memTracker.Consume(e.childResult.MemoryUsage() - before)
+	return true
 }
 
 // unBatchedNext filters input rows one by one and returns once an input row is selected.
