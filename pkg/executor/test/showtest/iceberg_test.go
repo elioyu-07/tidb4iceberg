@@ -54,7 +54,7 @@ func TestIcebergSQLManagedCatalog(t *testing.T) {
 			if replaced.Load() {
 				id = "4c4f3efa-d4c6-4e2c-b7d9-189c01f817c0"
 			}
-			writeIcebergMetadata(w, id)
+			writeIcebergMetadata(w, id, false)
 		default:
 			http.NotFound(w, r)
 		}
@@ -169,16 +169,101 @@ func TestIcebergSQLManagedCatalog(t *testing.T) {
 
 }
 
-func writeIcebergMetadata(w http.ResponseWriter, uuid string) {
-	fmt.Fprintf(w, `{"metadata-location":"s3://test/metadata/00000.json","metadata":{
+func TestIcebergPreparedSchemaInspection(t *testing.T) {
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_REGION", "us-east-1")
+	var tableLoads atomic.Int64
+	var renamed, replaced atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/config":
+			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
+		case "/v1/namespaces/sales":
+			fmt.Fprint(w, `{"namespace":["sales"],"properties":{}}`)
+		case "/v1/namespaces":
+			fmt.Fprint(w, `{"namespaces":[["sales"]]}`)
+		case "/v1/namespaces/sales/tables":
+			fmt.Fprint(w, `{"identifiers":[{"namespace":["sales"],"name":"Orders"}]}`)
+		case "/v1/namespaces/sales/tables/Orders":
+			tableLoads.Add(1)
+			id := "6bf87366-c6e5-4bb8-aeb4-f72bb004a6f9"
+			if replaced.Load() {
+				id = "4c4f3efa-d4c6-4e2c-b7d9-189c01f817c0"
+			}
+			writeIcebergMetadata(w, id, renamed.Load())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	originalTransport := http.DefaultTransport
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	http.DefaultTransport = transport
+	defer func() {
+		http.DefaultTransport = originalTransport
+		transport.CloseIdleConnections()
+	}()
+
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec(fmt.Sprintf("create catalog schema_lake using iceberg options (uri='%s', data_root='s3://test')", server.URL))
+	admin.MustExec("create user schema_reader")
+	admin.MustExec("grant select on schema_lake.sales.orders to schema_reader")
+	reader := testkit.NewTestKit(t, store)
+	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "schema_reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustExec("prepare schema_columns from 'show columns from schema_lake.sales.orders'")
+	reader.MustExec("prepare schema_desc from 'describe schema_lake.sales.orders'")
+	executes := []string{"execute schema_columns", "execute schema_desc"}
+	for _, sql := range executes {
+		reader.MustQuery(sql).CheckAt([]int{0}, testkit.Rows("ID", "category"))
+	}
+
+	// Only the external schema changes. The table UUID, column IDs and TiDB
+	// schema version are unchanged; neither statement is prepared again.
+	renamed.Store(true)
+	reader.MustQuery("show columns from schema_lake.sales.orders").
+		CheckAt([]int{0}, testkit.Rows("ID", "renamed_category"))
+	for _, sql := range executes {
+		before := tableLoads.Load()
+		reader.MustQuery(sql).CheckAt([]int{0}, testkit.Rows("ID", "renamed_category"))
+		require.Equal(t, before+1, tableLoads.Load(), "each execution must load the current table")
+	}
+
+	// The old grant must not follow a new table with the same SQL name.
+	replaced.Store(true)
+	for _, sql := range executes {
+		reader.MustGetErrCode(sql, mysql.ErrTableaccessDenied)
+	}
+	replaced.Store(false)
+	for _, sql := range executes {
+		reader.MustQuery(sql).CheckAt([]int{0}, testkit.Rows("ID", "renamed_category"))
+	}
+	admin.MustExec("revoke select on schema_lake.sales.orders from schema_reader")
+	for _, sql := range executes {
+		reader.MustGetErrCode(sql, mysql.ErrTableaccessDenied)
+	}
+}
+
+func writeIcebergMetadata(w http.ResponseWriter, uuid string, renamed bool) {
+	schemaID := 0
+	var evolution string
+	if renamed {
+		schemaID = 1
+		evolution = `,{"type":"struct","schema-id":1,"fields":[
+			{"id":1,"name":"ID","required":true,"type":"long"},
+			{"id":2,"name":"renamed_category","required":false,"type":"string","doc":"owner's category"}
+		]}`
+	}
+	fmt.Fprintf(w, `{"metadata-location":"s3://test/metadata/%05d.json","metadata":{
 		"format-version":2,"table-uuid":%q,"location":"s3://test",
 		"last-sequence-number":0,"last-updated-ms":1797233725038,"last-column-id":2,
-		"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[
+		"current-schema-id":%d,"schemas":[{"type":"struct","schema-id":0,"fields":[
 			{"id":1,"name":"ID","required":true,"type":"long"},
 			{"id":2,"name":"category","required":false,"type":"string","doc":"owner's category"}
-		]}],
+		]}%s],
 		"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,
 		"default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}],
 		"current-snapshot-id":-1,"refs":{},"snapshots":[],"snapshot-log":[],"metadata-log":[]
-	}}`, uuid)
+	}}`, schemaID, uuid, schemaID, evolution)
 }

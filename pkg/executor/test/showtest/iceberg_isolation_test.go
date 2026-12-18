@@ -114,6 +114,7 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 	admin.MustExec("set @id = 2")
 	reader := testkit.NewTestKit(t, store)
 	require.NoError(t, reader.Session().Auth(&auth.UserIdentity{Username: "isolation_reader", Hostname: "%"}, nil, nil, nil))
+	reader.MustExec("prepare native_describe from 'describe test.orders'")
 
 	const point = "select amount from test.orders where id=2"
 	const join = "select d.label,sum(o.amount) from orders o join dims d on o.dim=d.id group by d.label order by d.label"
@@ -125,6 +126,7 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 		admin.MustQuery("with filtered as (select id from orders where amount>2) select count(*) from filtered").
 			Check(testkit.Rows("2"))
 		admin.MustQuery("execute native_statement using @id").Check(testkit.Rows("9"))
+		reader.MustQuery("execute native_describe").CheckAt([]int{0}, testkit.Rows("id", "amount"))
 		reader.MustQuery(point).Check(testkit.Rows("9"))
 		reader.MustGetErrCode("select confidential from test.orders where id=2", mysql.ErrColumnaccessDenied)
 
@@ -155,6 +157,11 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 	require.Greater(t, catalogRequests.Load(), catalogBefore)
 	require.Greater(t, objectRequests.Load(), objectsBefore)
 	require.Positive(t, parquetRequests.Load())
+
+	objectsBeforeDescribe := objectRequests.Load()
+	admin.MustExec("prepare external_describe from 'describe isolation_lake.test.orders'")
+	admin.MustQuery("execute external_describe").CheckAt([]int{0}, testkit.Rows("id", "title"))
+	require.Equal(t, objectsBeforeDescribe, objectRequests.Load(), "external DESCRIBE must not read objects")
 
 	// Both tables use the same database and table names. Only the binding
 	// identifies which relation owns each column's SELECT requirement.

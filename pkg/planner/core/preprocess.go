@@ -1843,9 +1843,8 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		case ast.ShowIcebergFiles, ast.ShowIcebergPartitions:
 			showMetadata = true
 			vars.StmtCtx.SetSkipPlanCache("Iceberg metadata uses a statement snapshot")
-		case ast.ShowColumns:
-		case ast.ShowCreateTable:
-			p.resolveCtx.RequireRebind("Iceberg SHOW CREATE TABLE uses the current schema")
+		case ast.ShowColumns, ast.ShowCreateTable:
+			p.resolveCtx.RequireRebind("Iceberg schema inspection uses the current schema")
 		default:
 			return icebergcatalog.ErrReadOnly
 		}
