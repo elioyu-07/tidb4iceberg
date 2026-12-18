@@ -31,6 +31,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"gocloud.dev/blob"
+	"gocloud.dev/gcerrors"
 )
 
 var (
@@ -162,7 +163,16 @@ func pinnedS3ObjectRange(ctx context.Context, getRange getS3ObjectRange, key str
 // Only known data/delete objects use a bounded identity probe. Manifests and
 // estimate readers still use blobfs.Open and retain their streaming behavior.
 // Do not use HEAD: GetObject permission need not include it.
-func openS3ScanObject(ctx context.Context, bucket *blob.Bucket, key, location string, getRange getS3ObjectRange) (*s3ScanObjectFile, error) {
+func openS3ScanObject(ctx context.Context, bucket *blob.Bucket, key, location string, getRange getS3ObjectRange) (_ *s3ScanObjectFile, err error) {
+	// Match blobfs.Open's fs.NotExist classification and path context.
+	defer func() {
+		if err != nil {
+			if gcerrors.Code(err) == gcerrors.NotFound {
+				err = fs.ErrNotExist
+			}
+			err = &fs.PathError{Op: "open", Path: location, Err: err}
+		}
+	}()
 	r, err := bucket.NewRangeReader(ctx, key, 0, 1, nil)
 	if err != nil {
 		var status interface{ HTTPStatusCode() int }

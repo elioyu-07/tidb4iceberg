@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -432,7 +433,7 @@ func TestIcebergS3RangePinsObjectWithoutFooterCache(t *testing.T) {
 }
 
 func TestIcebergS3BoundedOpen(t *testing.T) {
-	for _, tc := range []string{"normal", "empty", "ignored range", "403", "416", "bad range", "bad length", "missing range", "missing identity", "truncated", "versioned", "cancel"} {
+	for _, tc := range []string{"normal", "empty", "404", "ignored range", "403", "416", "bad range", "bad length", "missing range", "missing identity", "truncated", "versioned", "cancel"} {
 		t.Run(tc, func(t *testing.T) {
 			var mu sync.Mutex
 			var requests []string
@@ -446,6 +447,10 @@ func TestIcebergS3BoundedOpen(t *testing.T) {
 				if r.Method != http.MethodGet {
 					t.Error("HEAD not permitted")
 					w.WriteHeader(403)
+					return
+				}
+				if tc == "404" {
+					w.WriteHeader(404)
 					return
 				}
 				if tc == "403" {
@@ -525,9 +530,12 @@ func TestIcebergS3BoundedOpen(t *testing.T) {
 			}
 			file, err := fsys.Open(loc)
 			switch tc {
-			case "403", "416", "bad range", "bad length", "missing range", "missing identity", "truncated", "cancel":
+			case "404", "403", "416", "bad range", "bad length", "missing range", "missing identity", "truncated", "cancel":
 				require.Error(t, err)
 				require.Nil(t, file)
+				if tc == "404" {
+					require.ErrorIs(t, err, fs.ErrNotExist)
+				}
 				if tc == "cancel" {
 					require.True(t, errors.Is(err, context.Canceled), err)
 				}
