@@ -17,6 +17,7 @@ package icebergcatalog
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -46,6 +47,8 @@ type lateStringRead struct {
 	keyPos    int
 	batch     int64
 	matches   func(int64) bool
+	// Set only for the four signed monotone comparisons planned below.
+	mayMatch func(int64, int64) bool
 }
 
 func planLateStringRead(scan *table.Scan, filter iceberg.BooleanExpression, tasks []table.FileScanTask, batch int) *lateStringRead {
@@ -91,6 +94,7 @@ func planLateStringRead(scan *table.Scan, filter iceberg.BooleanExpression, task
 	default:
 		return nil
 	}
+	p.mayMatch = func(lo, hi int64) bool { return p.matches(lo) || p.matches(hi) }
 	for _, t := range tasks {
 		if t.Start != 0 || t.Length != t.File.FileSizeBytes() || t.Length < 1<<20 || t.Length > maxPrefetchDataBytes ||
 			t.File.Count() <= 0 || t.File.Count() > lateMaxRows || len(t.File.SplitOffsets()) > 1 ||
@@ -243,30 +247,36 @@ func (p *lateStringRead) readGroup(ctx context.Context, input io.ReaderAt, r *fi
 	if !validStringPages(pages, n, text.DataPageOffset(), text.TotalCompressedSize(), data.FileSizeBytes()) {
 		return nil, nil
 	}
-	col, err := rg.Column(ki)
+	ids, keyStart, used, err := p.readKeyPages(ctx, input, r, ki, key, n, data.FileSizeBytes(), stats)
 	if err != nil {
 		return nil, err
 	}
-	defer col.Close()
-	ids := make([]int64, n)
-	levels, count, err := col.(*file.Int64ColumnChunkReader).ReadBatch(n, ids, nil, nil)
-	if err != nil {
-		return nil, err
+	if !used {
+		col, err := rg.Column(ki)
+		if err != nil {
+			return nil, err
+		}
+		defer col.Close()
+		ids = make([]int64, n)
+		levels, count, err := col.(*file.Int64ColumnChunkReader).ReadBatch(n, ids, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if levels != n || int64(count) != n {
+			return nil, io.ErrUnexpectedEOF
+		}
 	}
-	if levels != n || int64(count) != n {
-		return nil, io.ErrUnexpectedEOF
-	}
-	return p.readWindow(ctx, input, r, vi, text, pages, ids, out, stats)
+	return p.readWindow(ctx, input, r, vi, text, pages, ids, keyStart, n, out, stats)
 }
 
 func (p *lateStringRead) readWindow(ctx context.Context, input io.ReaderAt, r *file.Reader, vi int,
-	text *metadata.ColumnChunkMetaData, pages []*metadata.PageLocation, ids []int64, out *arrow.Schema, stats *ScanStats,
+	text *metadata.ColumnChunkMetaData, pages []*metadata.PageLocation, ids []int64, keyStart, rows int64, out *arrow.Schema, stats *ScanStats,
 ) (arrow.RecordBatch, error) {
-	first, last, selected := len(ids), -1, 0
+	first, last, selected := rows, int64(-1), 0
 	for i, id := range ids {
 		if p.matches(id) {
-			first = min(first, i)
-			last = i
+			first = min(first, keyStart+int64(i))
+			last = keyStart + int64(i)
 			selected++
 			if selected > lateMaxSelected {
 				return nil, nil
@@ -306,12 +316,12 @@ func (p *lateStringRead) readWindow(ctx context.Context, input io.ReaderAt, r *f
 				return nil, err
 			}
 			page := pages[i]
-			end := int64(len(ids))
+			end := rows
 			if i+1 < len(pages) {
 				end = pages[i+1].FirstRowIndex
 			}
 			offset := page.Offset - start
-			if err := p.appendPage(ctx, r, vi, text, buf[offset:offset+int64(page.CompressedPageSize)], ids[page.FirstRowIndex:end], builder); err != nil {
+			if err := p.appendPage(ctx, r, vi, text, buf[offset:offset+int64(page.CompressedPageSize)], ids, keyStart, page.FirstRowIndex, end, builder); err != nil {
 				return nil, err
 			}
 			readPages++
@@ -339,7 +349,7 @@ func validStringPages(pages []*metadata.PageLocation, n, start, size, fileSize i
 	return off == start+size
 }
 
-func (p *lateStringRead) appendPage(ctx context.Context, r *file.Reader, vi int, meta *metadata.ColumnChunkMetaData, raw []byte, ids []int64, b *array.RecordBuilder) error {
+func (p *lateStringRead) appendPage(ctx context.Context, r *file.Reader, vi int, meta *metadata.ColumnChunkMetaData, raw []byte, ids []int64, keyStart, pageStart, pageEnd int64, b *array.RecordBuilder) error {
 	mem := compute.GetAllocator(ctx)
 	props := parquet.NewReaderProperties(mem)
 	props.BufferedStreamEnabled = true
@@ -347,7 +357,7 @@ func (p *lateStringRead) appendPage(ctx context.Context, r *file.Reader, vi int,
 	if err != nil {
 		return err
 	}
-	rows := int64(len(ids))
+	rows := pageEnd - pageStart
 	pager, err := file.NewPageReader(stream, rows, meta.Compression(), mem, nil)
 	if err != nil {
 		return err
@@ -370,13 +380,14 @@ func (p *lateStringRead) appendPage(ctx context.Context, r *file.Reader, vi int,
 	keys := b.Field(p.keyPos).(*array.Int64Builder)
 	texts := b.Field(1 - p.keyPos).(*array.StringBuilder)
 	j := 0
-	for i, id := range ids {
+	for i := range int(rows) {
 		valid := defs[i] == desc.MaxDefinitionLevel()
 		if defs[i] < 0 || defs[i] > desc.MaxDefinitionLevel() || (valid && j >= count) {
 			return errors.New("invalid Parquet string definition level")
 		}
-		if p.matches(id) {
-			keys.Append(id)
+		k := pageStart + int64(i) - keyStart
+		if k >= 0 && k < int64(len(ids)) && p.matches(ids[k]) {
+			keys.Append(ids[k])
 			if valid {
 				texts.BinaryBuilder.Append(values[j])
 			} else {
@@ -391,4 +402,152 @@ func (p *lateStringRead) appendPage(ctx context.Context, r *file.Reader, vi int,
 		return errors.New("invalid Parquet string definition levels")
 	}
 	return nil
+}
+
+// readKeyPages is an optional replacement for reading the whole key chunk.
+// A single bounded window keeps GET count independent of the number of pages.
+// OffsetIndex row positions, never page ordinals, join it to the text column.
+// Missing/unsupported indexes use the original key reader. Read/decode errors
+// are returned, not retried against another object or silently downgraded.
+func (p *lateStringRead) readKeyPages(ctx context.Context, input io.ReaderAt, r *file.Reader, ki int,
+	key *metadata.ColumnChunkMetaData, n, fileSize int64, stats *ScanStats,
+) ([]int64, int64, bool, error) {
+	ci, oi := key.GetColumnIndexLocation(), key.GetOffsetIndexLocation()
+	desc := r.MetaData().Schema.Column(ki)
+	validIndex := func(loc *metadata.IndexLocation) bool {
+		return loc != nil && loc.Length > 0 && loc.Length <= 64<<10 && loc.Offset >= 4 && loc.Offset <= fileSize-int64(loc.Length)
+	}
+	if p.mayMatch == nil || key.HasDictionaryPage() || desc.SortOrder() != schema.SortSIGNED ||
+		desc.ColumnOrder() != parquet.ColumnOrders.TypeDefinedOrder || !validIndex(ci) || !validIndex(oi) {
+		return nil, 0, false, nil
+	}
+	indexBytes := int64(ci.Length) + int64(oi.Length)
+	// The added index traffic must be small even if selection proves dense.
+	if indexBytes > key.TotalCompressedSize()/8 {
+		return nil, 0, false, nil
+	}
+	readIndex := func(loc *metadata.IndexLocation) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		buf := make([]byte, loc.Length)
+		n, err := input.ReadAt(buf, loc.Offset)
+		if stats != nil {
+			stats.lateKeyIndexBytes.Add(int64(n))
+		}
+		return buf, err
+	}
+	raw, err := readIndex(oi)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	props := parquet.NewReaderProperties(compute.GetAllocator(ctx))
+	pages := metadata.NewOffsetIndex(raw, props, nil).GetPageLocations()
+	if !validStringPages(pages, n, key.DataPageOffset(), key.TotalCompressedSize(), fileSize) {
+		return nil, 0, false, nil
+	}
+	raw, err = readIndex(ci)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	index := metadata.NewColumnIndex(desc, raw, props, nil)
+	lo, hi, candidates, ok := p.keyPageWindow(index, pages)
+	if !ok {
+		return nil, 0, false, nil
+	}
+	recordWindow := func() {
+		if stats != nil {
+			stats.lateKeyPagesTotal.Add(int64(len(pages)))
+			stats.lateKeyCandidates.Add(int64(candidates))
+		}
+	}
+	if hi < 0 { // Every page is excluded by signed bounds.
+		recordWindow()
+		return []int64{}, 0, true, nil
+	}
+	start := pages[lo].Offset
+	size := pages[hi].Offset + int64(pages[hi].CompressedPageSize) - start
+	if size > lateMaxRange || size+indexBytes > key.TotalCompressedSize()/2 {
+		return nil, 0, false, nil
+	}
+	recordWindow()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	buf := make([]byte, size)
+	if _, err := input.ReadAt(buf, start); err != nil {
+		return nil, 0, false, err
+	}
+	keyStart, end := pages[lo].FirstRowIndex, n
+	if hi+1 < len(pages) {
+		end = pages[hi+1].FirstRowIndex
+	}
+	ids := make([]int64, end-keyStart)
+	for i := lo; i <= hi; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, false, err
+		}
+		page := pages[i]
+		pageEnd := end
+		if i+1 < len(pages) {
+			pageEnd = pages[i+1].FirstRowIndex
+		}
+		offset := page.Offset - start
+		stream, err := props.GetStream(bytes.NewReader(buf[offset:offset+int64(page.CompressedPageSize)]), 0, int64(page.CompressedPageSize))
+		if err != nil {
+			return nil, 0, false, err
+		}
+		rows := pageEnd - page.FirstRowIndex
+		pager, err := file.NewPageReader(stream, rows, key.Compression(), compute.GetAllocator(ctx), nil)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		reader := file.NewColumnReader(desc, pager, compute.GetAllocator(ctx), r.BufferPool()).(*file.Int64ColumnChunkReader)
+		err = func() error {
+			defer reader.Close()
+			if !reader.HasNext() || int64(pager.Page().NumValues()) != rows {
+				return errors.New("Parquet key page disagrees with offset index")
+			}
+			levels, count, err := reader.ReadBatchInPage(rows, ids[page.FirstRowIndex-keyStart:pageEnd-keyStart], nil, nil)
+			if err != nil {
+				return err
+			}
+			if levels != rows || int64(count) != rows {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}()
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if stats != nil {
+			stats.lateKeyPages.Add(1)
+		}
+	}
+	return ids, keyStart, true, nil
+}
+
+// Only exact 8-byte, non-null, signed INT64 bounds are useful here. Do not
+// assume sorting across pages, or use arithmetic that overflows at MIN/MAX.
+func (p *lateStringRead) keyPageWindow(index metadata.ColumnIndex, pages []*metadata.PageLocation) (lo, hi, candidates int, ok bool) {
+	nulls, mins, maxs := index.GetNullPages(), index.GetMinValues(), index.GetMaxValues()
+	if p.mayMatch == nil || len(nulls) != len(pages) || len(mins) != len(pages) || len(maxs) != len(pages) ||
+		(index.IsSetNullCounts() && len(index.GetNullCounts()) != len(pages)) {
+		return 0, 0, 0, false
+	}
+	lo, hi = len(pages), -1
+	for i := range pages {
+		if nulls[i] || len(mins[i]) != 8 || len(maxs[i]) != 8 || (index.IsSetNullCounts() && index.GetNullCounts()[i] != 0) {
+			return 0, 0, 0, false
+		}
+		minValue, maxValue := int64(binary.LittleEndian.Uint64(mins[i])), int64(binary.LittleEndian.Uint64(maxs[i]))
+		if minValue > maxValue {
+			return 0, 0, 0, false
+		}
+		if p.mayMatch(minValue, maxValue) {
+			lo, hi = min(lo, i), i
+			candidates++
+		}
+	}
+	return lo, hi, candidates, true
 }

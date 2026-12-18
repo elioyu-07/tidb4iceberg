@@ -16,6 +16,7 @@ package icebergcatalog
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/url"
@@ -238,7 +239,7 @@ func testLateStringReaderAdmission(t *testing.T, root *url.URL, source string, r
 			tbl := table.New([]string{"db", "t"}, meta, root.String()+"/metadata.json", func(context.Context) (icebergio.IO, error) { return fs, nil }, nil)
 			options := []table.ScanOption{table.WithSelectedFields("key", "text")}
 			p := plannedScan{ctx: ctx, cancel: cancel, fsys: fs, pinned: tbl, scan: tbl.Scan(options...), options: options, closer: io.NopCloser(strings.NewReader("")), tasks: tasks, batchSize: 512,
-				lateRead: &lateStringRead{key: iceberg.NestedField{ID: 3, Name: "key"}, text: iceberg.NestedField{ID: 7, Name: "text"}, keyPos: 0, batch: 512, matches: func(v int64) bool { return v < 1000 }}}
+				lateRead: &lateStringRead{key: iceberg.NestedField{ID: 3, Name: "key"}, text: iceberg.NestedField{ID: 7, Name: "text"}, keyPos: 0, batch: 512, matches: func(v int64) bool { return v < 1000 }, mayMatch: func(lo, hi int64) bool { return lo < 1000 }}}
 			opened, err := p.read(stats, false, true)
 			require.NoError(t, err)
 			defer opened.Close()
@@ -254,9 +255,167 @@ func testLateStringReaderAdmission(t *testing.T, root *url.URL, source string, r
 			}
 			require.EqualValues(t, 4000, got)
 			require.Positive(t, stats.Layers().LatePages)
+			require.EqualValues(t, 4, stats.Layers().LateKeyPages)
 			require.Positive(t, stats.Layers().LateSkipped)
 			require.Zero(t, stats.Layers().LateFallback)
 			require.Equal(t, adaptive, stats.AdaptivePrefetch)
 		})
 	}
 }
+
+// Key/text pages deliberately have different row boundaries. Exercise real V1
+// and V2 page decoders, signed extremes and the original full-key fallback.
+func TestIcebergLateKeyPages(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		version    parquet.DataPageVersion
+		keyIndex   bool
+		dictionary bool
+	}{
+		{"v1", parquet.DataPageV1, true, false}, {"v2", parquet.DataPageV2, true, false},
+		{"missing-key-index", parquet.DataPageV1, false, false}, {"dictionary", parquet.DataPageV1, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const n = 65536
+			root := &url.URL{Scheme: "file", Path: t.TempDir()}
+			path := filepath.Join(root.Path, "keys.parquet")
+			f, err := os.Create(path)
+			require.NoError(t, err)
+			text, err := schema.NewPrimitiveNodeLogical("t", parquet.Repetitions.Optional, schema.StringLogicalType{}, parquet.Types.ByteArray, -1, 7)
+			require.NoError(t, err)
+			group, err := schema.NewGroupNode("root", parquet.Repetitions.Required, schema.FieldList{schema.NewInt64Node("k", parquet.Repetitions.Required, 3), text}, -1)
+			require.NoError(t, err)
+			props := parquet.NewWriterProperties(parquet.WithDataPageVersion(tc.version), parquet.WithPageIndexEnabled(true), parquet.WithPageIndexEnabledFor("k", tc.keyIndex), parquet.WithDictionaryDefault(false), parquet.WithDictionaryFor("k", tc.dictionary), parquet.WithDictionaryCostFallbackFor("k", false), parquet.WithDataPageSize(32768))
+			w := file.NewParquetWriter(f, group, file.WithWriterProps(props))
+			rg := w.AppendRowGroup()
+			ids := make([]int64, n)
+			defs := make([]int16, n)
+			var texts []parquet.ByteArray
+			for i := range n {
+				ids[i] = int64(i - n/2)
+				if i%7 != 0 {
+					defs[i] = 1
+					texts = append(texts, []byte(fmt.Sprintf("%064d", i)))
+				}
+			}
+			ids[0], ids[n-1] = -1<<63, 1<<63-1
+			col, err := rg.NextColumn()
+			require.NoError(t, err)
+			_, err = col.(*file.Int64ColumnChunkWriter).WriteBatch(ids, nil, nil)
+			require.NoError(t, err)
+			col, err = rg.NextColumn()
+			require.NoError(t, err)
+			_, err = col.(*file.ByteArrayColumnChunkWriter).WriteBatch(texts, defs, nil)
+			require.NoError(t, err)
+			require.NoError(t, rg.Close())
+			require.NoError(t, w.Close())
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			d, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "file://"+path, iceberg.ParquetFile, nil, nil, nil, n, info.Size())
+			require.NoError(t, err)
+			out := arrow.NewSchema([]arrow.Field{{Name: "k", Type: arrow.PrimitiveTypes.Int64}, {Name: "t", Type: arrow.BinaryTypes.String, Nullable: true}}, nil)
+			for _, comparison := range []struct {
+				name  string
+				match func(int64) bool
+			}{
+				{"lt", func(v int64) bool { return v < -30000 }}, {"le", func(v int64) bool { return v <= -30000 }},
+				{"gt", func(v int64) bool { return v > 30000 }}, {"ge", func(v int64) bool { return v >= 30000 }},
+				{"min", func(v int64) bool { return v <= -1<<63 }}, {"max", func(v int64) bool { return v >= 1<<63-1 }},
+				{"empty", func(v int64) bool { return v < -1<<63 }},
+			} {
+				t.Run(comparison.name, func(t *testing.T) {
+					stats := &ScanStats{}
+					fs := &rootedIcebergIO{root: root, open: func(name string) (icebergio.File, error) { return os.Open(name) }, stats: stats}
+					p := lateStringRead{key: iceberg.NestedField{ID: 3, Name: "k"}, text: iceberg.NestedField{ID: 7, Name: "t"}, matches: comparison.match}
+					p.mayMatch = func(lo, hi int64) bool { return p.matches(lo) || p.matches(hi) }
+					rec, err := p.read(t.Context(), fs, out, d.Build())
+					require.NoError(t, err)
+					require.NotNil(t, rec)
+					defer rec.Release()
+					keys, values := rec.Column(0).(*array.Int64), rec.Column(1).(*array.String)
+					j := 0
+					for i, id := range ids {
+						if !p.matches(id) {
+							continue
+						}
+						require.Less(t, j, keys.Len())
+						require.Equal(t, id, keys.Value(j))
+						require.Equal(t, i%7 == 0, values.IsNull(j))
+						if !values.IsNull(j) {
+							require.Equal(t, fmt.Sprintf("%064d", i), values.Value(j))
+						}
+						j++
+					}
+					require.Equal(t, j, keys.Len())
+					if tc.keyIndex && !tc.dictionary {
+						require.Positive(t, stats.Layers().LateKeyIndexBytes)
+						require.Greater(t, stats.Layers().LateKeyPagesTotal, stats.Layers().LateKeyPages)
+					} else {
+						require.Zero(t, stats.Layers().LateKeyIndexBytes)
+					}
+				})
+			}
+			// An index read failure must propagate, not silently turn into a full read.
+			if tc.keyIndex && !tc.dictionary {
+				in, err := os.Open(path)
+				require.NoError(t, err)
+				defer in.Close()
+				r, err := file.NewParquetReader(in)
+				require.NoError(t, err)
+				defer r.Close()
+				key, err := r.RowGroup(0).MetaData().ColumnChunk(0)
+				require.NoError(t, err)
+				p := lateStringRead{mayMatch: func(lo, hi int64) bool { return lo < 0 }}
+				_, _, _, err = p.readKeyPages(t.Context(), lateKeyReadError{}, r, 0, key, n, info.Size(), nil)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				_, _, _, err = p.readKeyPages(ctx, in, r, 0, key, n, info.Size(), nil)
+				require.ErrorIs(t, err, context.Canceled)
+			}
+		})
+	}
+}
+
+type lateKeyReadError struct{}
+
+func (lateKeyReadError) ReadAt([]byte, int64) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// Index boundary order is not a prerequisite: choose a conservative contiguous
+// window even on unsorted pages. Reject ambiguous bounds rather than pruning.
+func TestIcebergLateKeyIndexBounds(t *testing.T) {
+	encode := func(v int64) []byte { b := make([]byte, 8); binary.LittleEndian.PutUint64(b, uint64(v)); return b }
+	idx := &lateKeyTestIndex{nulls: make([]bool, 3), mins: [][]byte{encode(-1 << 63), encode(100), encode(-10)}, maxs: [][]byte{encode(-100), encode(1<<63 - 1), encode(10)}}
+	p := lateStringRead{mayMatch: func(lo, hi int64) bool { return lo < 0 }}
+	pages := make([]*metadata.PageLocation, 3)
+	lo, hi, count, ok := p.keyPageWindow(idx, pages)
+	require.True(t, ok)
+	require.Equal(t, 0, lo)
+	require.Equal(t, 2, hi)
+	require.Equal(t, 2, count)
+	for _, bad := range []func(*lateKeyTestIndex){
+		func(i *lateKeyTestIndex) { i.mins = i.mins[:2] },
+		func(i *lateKeyTestIndex) { i.mins = [][]byte{{1}, encode(100), encode(-10)} },
+		func(i *lateKeyTestIndex) { i.nulls = []bool{true, false, false} },
+		func(i *lateKeyTestIndex) { i.mins = [][]byte{encode(0), encode(100), encode(-10)} },
+		func(i *lateKeyTestIndex) { i.counts = []int64{1, 0, 0} },
+	} {
+		clone := *idx
+		bad(&clone)
+		_, _, _, ok = p.keyPageWindow(&clone, pages)
+		require.False(t, ok)
+	}
+}
+
+type lateKeyTestIndex struct {
+	metadata.ColumnIndex
+	nulls      []bool
+	mins, maxs [][]byte
+	counts     []int64
+}
+
+func (i *lateKeyTestIndex) GetNullPages() []bool   { return i.nulls }
+func (i *lateKeyTestIndex) GetMinValues() [][]byte { return i.mins }
+func (i *lateKeyTestIndex) GetMaxValues() [][]byte { return i.maxs }
+func (i *lateKeyTestIndex) IsSetNullCounts() bool  { return i.counts != nil }
+func (i *lateKeyTestIndex) GetNullCounts() []int64 { return i.counts }

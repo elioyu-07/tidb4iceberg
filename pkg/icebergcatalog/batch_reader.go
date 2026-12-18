@@ -501,6 +501,9 @@ func (s *icebergRuntimeStats) String() string {
 	if s.layers.LatePages+s.layers.LateSkipped+s.layers.LateFallback > 0 {
 		info += fmt.Sprintf(", late_string_pages: %d, late_string_skipped: %d, late_fallback_files: %d", s.layers.LatePages, s.layers.LateSkipped, s.layers.LateFallback)
 	}
+	if s.layers.LateKeyIndexBytes > 0 {
+		info += fmt.Sprintf(", late_key_total: %d, late_key_candidates: %d, late_key_pages: %d, late_key_index_bytes: %d", s.layers.LateKeyPagesTotal, s.layers.LateKeyCandidates, s.layers.LateKeyPages, s.layers.LateKeyIndexBytes)
+	}
 	if s.autoReadTarget > 0 {
 		info += fmt.Sprintf(", auto_reader_target: %d", s.autoReadTarget)
 	}
@@ -553,6 +556,10 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.layers.FooterCacheHits += n.layers.FooterCacheHits
 	s.layers.FooterProfiledFiles += n.layers.FooterProfiledFiles
 	s.layers.RowGroupsTotal += n.layers.RowGroupsTotal
+	s.layers.LateKeyPagesTotal += n.layers.LateKeyPagesTotal
+	s.layers.LateKeyCandidates += n.layers.LateKeyCandidates
+	s.layers.LateKeyPages += n.layers.LateKeyPages
+	s.layers.LateKeyIndexBytes += n.layers.LateKeyIndexBytes
 	s.layers.LatePages += n.layers.LatePages
 	s.layers.LateSkipped += n.layers.LateSkipped
 	s.layers.LateFallback += n.layers.LateFallback

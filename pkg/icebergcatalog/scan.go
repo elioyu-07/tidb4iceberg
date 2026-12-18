@@ -734,25 +734,29 @@ type ScanStats struct {
 	RuntimeFallback         string
 	RuntimeDroppedTasks     int
 
-	started          time.Time
-	firstIO          atomic.Int64
-	opens            atomic.Int64
-	dataOpened       atomic.Int64
-	dataBytesRead    atomic.Int64
-	latePages        atomic.Int64
-	lateSkipped      atomic.Int64
-	lateFallback     atomic.Int64
-	bytesRead        atomic.Int64
-	allocated        atomic.Int64
-	peakAllocated    atomic.Int64
-	metaOpens        [3]atomic.Int64
-	metaBytes        [3]atomic.Int64
-	footerReads      atomic.Int64
-	footerBytes      atomic.Int64
-	footerNanos      atomic.Int64
-	footerCacheHits  atomic.Int64
-	ProfileRowGroups bool     // diagnostic only; decode already-read footer bytes, never fetch twice
-	groupProfiles    sync.Map // path -> *groupReadProfile
+	started           time.Time
+	firstIO           atomic.Int64
+	opens             atomic.Int64
+	dataOpened        atomic.Int64
+	dataBytesRead     atomic.Int64
+	lateKeyPagesTotal atomic.Int64
+	lateKeyCandidates atomic.Int64
+	lateKeyPages      atomic.Int64
+	lateKeyIndexBytes atomic.Int64
+	latePages         atomic.Int64
+	lateSkipped       atomic.Int64
+	lateFallback      atomic.Int64
+	bytesRead         atomic.Int64
+	allocated         atomic.Int64
+	peakAllocated     atomic.Int64
+	metaOpens         [3]atomic.Int64
+	metaBytes         [3]atomic.Int64
+	footerReads       atomic.Int64
+	footerBytes       atomic.Int64
+	footerNanos       atomic.Int64
+	footerCacheHits   atomic.Int64
+	ProfileRowGroups  bool     // diagnostic only; decode already-read footer bytes, never fetch twice
+	groupProfiles     sync.Map // path -> *groupReadProfile
 }
 
 type scanObjectKind int
@@ -766,12 +770,13 @@ const (
 // ScanLayers profiles requests made through the file interface, not HTTP retry
 // attempts. Footer reads cover recognized Parquet footer ranges on data files.
 type ScanLayers struct {
-	LatePages, LateSkipped, LateFallback                  int64
-	FooterProfiledFiles, RowGroupsTotal, RowGroupsTouched int64
-	ManifestListOpens, ManifestOpens, ManifestBytes       int64
-	FooterReads, FooterBytes                              int64
-	FooterTime                                            time.Duration
-	FooterCacheHits                                       int64
+	LateKeyPagesTotal, LateKeyCandidates, LateKeyPages, LateKeyIndexBytes int64
+	LatePages, LateSkipped, LateFallback                                  int64
+	FooterProfiledFiles, RowGroupsTotal, RowGroupsTouched                 int64
+	ManifestListOpens, ManifestOpens, ManifestBytes                       int64
+	FooterReads, FooterBytes                                              int64
+	FooterTime                                                            time.Duration
+	FooterCacheHits                                                       int64
 }
 
 // Layers returns the planning and Parquet footer counters for this scan.
@@ -779,7 +784,8 @@ func (s *ScanStats) Layers() ScanLayers {
 	out := ScanLayers{ManifestListOpens: s.metaOpens[scanObjectManifestList].Load(), ManifestOpens: s.metaOpens[scanObjectManifest].Load(),
 		ManifestBytes: s.metaBytes[scanObjectManifestList].Load() + s.metaBytes[scanObjectManifest].Load(), FooterReads: s.footerReads.Load(),
 		FooterBytes: s.footerBytes.Load(), FooterTime: time.Duration(s.footerNanos.Load()), FooterCacheHits: s.footerCacheHits.Load(), LatePages: s.latePages.Load(),
-		LateSkipped: s.lateSkipped.Load(), LateFallback: s.lateFallback.Load()}
+		LateSkipped: s.lateSkipped.Load(), LateFallback: s.lateFallback.Load(),
+		LateKeyPagesTotal: s.lateKeyPagesTotal.Load(), LateKeyCandidates: s.lateKeyCandidates.Load(), LateKeyPages: s.lateKeyPages.Load(), LateKeyIndexBytes: s.lateKeyIndexBytes.Load()}
 	s.groupProfiles.Range(func(_, value any) bool {
 		p := value.(*groupReadProfile)
 		out.FooterProfiledFiles++
