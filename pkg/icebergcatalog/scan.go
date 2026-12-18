@@ -216,6 +216,7 @@ type plannedScan struct {
 	options        []table.ScanOption
 	planOnlyFilter bool
 	taskRowFilter  bool
+	lateRead       *lateStringRead
 	closer         io.Closer
 	tasks          []table.FileScanTask
 	planningTime   time.Duration
@@ -302,6 +303,9 @@ func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string,
 		_ = p.scan.Close()
 		_ = p.closer.Close()
 		return nil, err
+	}
+	if runtimeFilter == nil && filter != nil && batchSize > 0 {
+		p.lateRead = planLateStringRead(p.scan, filter, p.tasks, batchSize)
 	}
 	return p.read(stats, tryMetadataCount, filter != nil)
 }
@@ -431,7 +435,20 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	var schema *arrow.Schema
 	var records iter.Seq2[arrow.RecordBatch, error]
 	var err error
-	if weights == nil {
+	if weights == nil && p.lateRead != nil {
+		// Reuse the ordered, cancellable handoff. The ordinary reader slots
+		// were reserved above, so don't acquire a second set of slots.
+		schema, _, err = scan.ReadTasks(p.ctx, nil)
+		weights = make([]int64, len(tasks))
+		for i, t := range tasks {
+			weights[i] = min(maxPrefetchDataBytes, scanTaskFileBytes(t))
+		}
+		records = prefetchedRecords(p.ctx, p.cancel, weights, workers,
+			func(bool) func() { return func() {} },
+			func(i int) (iter.Seq2[arrow.RecordBatch, error], error) {
+				return p.lateRead.open(p.ctx, p.fsys, scan, schema, tasks[i:i+1])
+			}, stats)
+	} else if weights == nil {
 		schema, records, err = scan.ReadTasks(p.ctx, tasks)
 	} else {
 		// Ask the SDK for the same Arrow schema as the task readers. No
@@ -743,6 +760,9 @@ type ScanStats struct {
 	opens            atomic.Int64
 	dataOpened       atomic.Int64
 	dataBytesRead    atomic.Int64
+	latePages        atomic.Int64
+	lateSkipped      atomic.Int64
+	lateFallback     atomic.Int64
 	bytesRead        atomic.Int64
 	allocated        atomic.Int64
 	peakAllocated    atomic.Int64
@@ -767,6 +787,7 @@ const (
 // ScanLayers profiles requests made through the file interface, not HTTP retry
 // attempts. Footer reads cover recognized Parquet footer ranges on data files.
 type ScanLayers struct {
+	LatePages, LateSkipped, LateFallback                  int64
 	FooterProfiledFiles, RowGroupsTotal, RowGroupsTouched int64
 	ManifestListOpens, ManifestOpens, ManifestBytes       int64
 	FooterReads, FooterBytes                              int64
@@ -778,7 +799,8 @@ type ScanLayers struct {
 func (s *ScanStats) Layers() ScanLayers {
 	out := ScanLayers{ManifestListOpens: s.metaOpens[scanObjectManifestList].Load(), ManifestOpens: s.metaOpens[scanObjectManifest].Load(),
 		ManifestBytes: s.metaBytes[scanObjectManifestList].Load() + s.metaBytes[scanObjectManifest].Load(), FooterReads: s.footerReads.Load(),
-		FooterBytes: s.footerBytes.Load(), FooterTime: time.Duration(s.footerNanos.Load()), FooterCacheHits: s.footerCacheHits.Load()}
+		FooterBytes: s.footerBytes.Load(), FooterTime: time.Duration(s.footerNanos.Load()), FooterCacheHits: s.footerCacheHits.Load(), LatePages: s.latePages.Load(),
+		LateSkipped: s.lateSkipped.Load(), LateFallback: s.lateFallback.Load()}
 	s.groupProfiles.Range(func(_, value any) bool {
 		p := value.(*groupReadProfile)
 		out.FooterProfiledFiles++
