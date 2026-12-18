@@ -28,10 +28,11 @@ import (
 // IcebergCatalog configures Iceberg reads and deployment-managed authentication.
 // Connection and namespace fields are resolved from SQL Catalog metadata.
 type IcebergCatalog struct {
-	ReadConcurrency int                                  `toml:"read-concurrency" json:"read-concurrency"`
-	FooterCache     bool                                 `toml:"footer-cache" json:"footer-cache"`
-	StorageProfiles map[string]IcebergStorageProfile     `toml:"storage-profiles" json:"storage-profiles"`
-	AuthProfiles    map[string]IcebergCatalogAuthProfile `toml:"auth-profiles" json:"auth-profiles"`
+	AdaptivePrefetch bool                                 `toml:"adaptive-prefetch" json:"adaptive-prefetch"`
+	ReadConcurrency  int                                  `toml:"read-concurrency" json:"read-concurrency"`
+	FooterCache      bool                                 `toml:"footer-cache" json:"footer-cache"`
+	StorageProfiles  map[string]IcebergStorageProfile     `toml:"storage-profiles" json:"storage-profiles"`
+	AuthProfiles     map[string]IcebergCatalogAuthProfile `toml:"auth-profiles" json:"auth-profiles"`
 
 	URI            string   `toml:"-" json:"-"`
 	Warehouse      string   `toml:"-" json:"-"`

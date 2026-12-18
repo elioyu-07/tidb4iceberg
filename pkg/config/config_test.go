@@ -1370,9 +1370,11 @@ registered-catalog-token-file = "/run/secrets/catalog"
 
 func TestIcebergDirectCatalogConfiguration(t *testing.T) {
 	conf := NewConfig()
+	require.False(t, conf.Iceberg.AdaptivePrefetch)
 	metadata, err := toml.Decode(`
 [iceberg]
 read-concurrency = 4
+adaptive-prefetch = true
 schema = "retired"
 uri = "https://old.example.com/catalog"
 allow-create-table = true
@@ -1394,6 +1396,7 @@ token-file = "/run/secrets/sales-catalog"
 	}, metadata.Undecoded())
 	require.NoError(t, conf.Valid())
 	require.Equal(t, 4, conf.Iceberg.IcebergReadConcurrency())
+	require.True(t, conf.Iceberg.AdaptivePrefetch)
 	tokenFile, err := conf.Iceberg.ManagedCatalogTokenFile("sales", "https://catalog.example.com/api/")
 	require.NoError(t, err)
 	require.Equal(t, "/run/secrets/sales-catalog", tokenFile)

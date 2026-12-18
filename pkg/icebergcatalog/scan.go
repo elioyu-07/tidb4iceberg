@@ -80,6 +80,23 @@ func (b *scanReaderBudget) reserve(requested, allowance int) (int, func()) {
 	})
 }
 
+// tryReserveOne charges an adaptive task only while it is in flight. Like
+// reserve, it lets a scan with no running task make progress.
+func (b *scanReaderBudget) tryReserveOne(allowance int, mustProgress bool) func() {
+	b.mu.Lock()
+	if !mustProgress && b.active >= allowance {
+		b.mu.Unlock()
+		return nil
+	}
+	b.active++
+	b.mu.Unlock()
+	return func() {
+		b.mu.Lock()
+		b.active--
+		b.mu.Unlock()
+	}
+}
+
 // ScanSource holds one immutable Catalog response for a table in a statement.
 type ScanSource struct {
 	Table        *table.Table
@@ -192,6 +209,7 @@ type OpenedScan struct {
 // or detach their delete-file associations.
 type plannedScan struct {
 	ctx            context.Context
+	cancel         context.CancelCauseFunc
 	fsys           *rootedIcebergIO
 	pinned         *table.Table
 	scan           *table.Scan
@@ -204,12 +222,14 @@ type plannedScan struct {
 }
 
 func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFilter iceberg.BooleanExpression, batchSize int, stats *ScanStats) (*plannedScan, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
 	if stats != nil {
 		stats.started = time.Now()
 		ctx = compute.WithAllocator(ctx, &scanAllocator{stats: stats})
 	}
 	fsys, closer, err := openDataRoot(ctx, s.Config)
 	if err != nil {
+		cancel(err)
 		return nil, err
 	}
 	fsys.stats = stats
@@ -236,9 +256,11 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFil
 	if err != nil {
 		_ = scan.Close()
 		_ = closer.Close()
-		return nil, scanError(ctx, "plan", err)
+		scanErr := scanError(ctx, "plan", err)
+		cancel(err)
+		return nil, scanErr
 	}
-	return &plannedScan{ctx: ctx, fsys: fsys, pinned: pinned, scan: scan, options: options, planOnlyFilter: earlyFilter != nil, closer: closer, tasks: tasks, planningTime: time.Since(started)}, nil
+	return &plannedScan{ctx: ctx, cancel: cancel, fsys: fsys, pinned: pinned, scan: scan, options: options, planOnlyFilter: earlyFilter != nil, closer: closer, tasks: tasks, planningTime: time.Since(started)}, nil
 }
 
 // Open plans static filters once, then opens only the retained tasks.
@@ -276,6 +298,7 @@ func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string,
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		p.cancel(err)
 		_ = p.scan.Close()
 		_ = p.closer.Close()
 		return nil, err
@@ -320,6 +343,7 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	workers := 1
 	var releaseReaders func()
 	closeScan := sync.OnceValue(func() error {
+		p.cancel(nil)
 		if releaseReaders != nil {
 			defer releaseReaders()
 		}
@@ -344,20 +368,21 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 			_ = closeScan()
 			return nil, err
 		}
-		workingBytes := task.File.FileSizeBytes()
-		for _, file := range task.DeleteFiles {
-			workingBytes += file.FileSizeBytes()
-		}
-		for _, file := range task.EqualityDeleteFiles {
-			workingBytes += file.FileSizeBytes()
-		}
-		largestFile = max(largestFile, workingBytes)
+		largestFile = max(largestFile, scanTaskFileBytes(task))
 	}
-	// The scan reader holds decoded data while yielding records in order.
-	concurrency := min(config.GetGlobalConfig().Iceberg.IcebergReadConcurrency(), len(tasks),
-		int(maxPrefetchDataBytes/max(largestFile, 1)))
-	if len(tasks) != 0 {
-		workers, releaseReaders = icebergFileReaders.reserve(concurrency, min(maxIcebergReaderAllowance, runtime.GOMAXPROCS(0)))
+	// The SDK's ordered queue can otherwise retain a whole task per reader.
+	limits := config.GetGlobalConfig().Iceberg
+	allowance := min(maxIcebergReaderAllowance, runtime.GOMAXPROCS(0))
+	requested := min(limits.IcebergReadConcurrency(), len(tasks), allowance)
+	legacy := min(requested, int(maxPrefetchDataBytes/max(largestFile, 1)))
+	weights := adaptivePrefetchWeights(tasks, max(1, legacy), requested, limits.AdaptivePrefetch)
+	switch {
+	case weights != nil:
+		// Each adaptive stream reads exactly one task. Reserve process slots
+		// when tasks start, not for the lifetime of the scan.
+		workers = 1
+	case len(tasks) != 0:
+		workers, releaseReaders = icebergFileReaders.reserve(legacy, allowance)
 	}
 	// The reader consumes existing tasks and their residuals. Only the
 	// planner is given the additional manifest pruning predicate.
@@ -365,10 +390,8 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 		_ = scan.Close()
 		scan = p.pinned.Scan(append(p.options, table.WithMaxConcurrency(workers))...)
 	}
-	if stats != nil {
-		if len(tasks) != 0 {
-			stats.ReadConcurrency = workers
-		}
+	if stats != nil && len(tasks) != 0 && weights == nil {
+		stats.ReadConcurrency = workers
 	}
 	if stats != nil || p.fsys.readObjectRange != nil {
 		// Classify against the tasks, not the path suffix: deletes are also Parquet.
@@ -395,10 +418,29 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 			}
 		}
 	}
-	schema, records, err := scan.ReadTasks(p.ctx, tasks)
+	var schema *arrow.Schema
+	var records iter.Seq2[arrow.RecordBatch, error]
+	var err error
+	if weights == nil {
+		schema, records, err = scan.ReadTasks(p.ctx, tasks)
+	} else {
+		// Ask the SDK for the same Arrow schema as the task readers. No
+		// file is opened to compute it.
+		schema, _, err = scan.ReadTasks(p.ctx, nil)
+		if stats != nil {
+			stats.AdaptivePrefetch = true
+		}
+		records = prefetchedRecords(p.ctx, p.cancel, weights, requested,
+			func(progress bool) func() { return icebergFileReaders.tryReserveOne(allowance, progress) },
+			func(i int) (iter.Seq2[arrow.RecordBatch, error], error) {
+				_, stream, err := scan.ReadTasks(p.ctx, tasks[i:i+1])
+				return stream, err
+			}, stats)
+	}
 	if err != nil {
+		scanErr := scanError(p.ctx, "open", err)
 		_ = closeScan()
-		return nil, scanError(p.ctx, "open", err)
+		return nil, scanErr
 	}
 	return &OpenedScan{Schema: schema, Close: closeScan, Records: func(yield func(arrow.RecordBatch, error) bool) {
 		if releaseReaders != nil {
@@ -406,7 +448,13 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 		}
 		for record, err := range records {
 			if err != nil {
-				yield(nil, scanError(p.ctx, "read", err))
+				// A sibling task failure also cancels object reads. Keep
+				// that original error rather than masking it as cancellation.
+				ctx := p.ctx
+				if weights != nil && !errors.Is(err, ctx.Err()) {
+					ctx = context.WithoutCancel(ctx)
+				}
+				yield(nil, scanError(ctx, "read", err))
 				return
 			}
 			if !yield(record, nil) {
@@ -669,6 +717,8 @@ type ScanStats struct {
 	PlannedScanBytes        int64
 	PlanTime                time.Duration
 	ReadConcurrency         int
+	AdaptivePrefetch        bool
+	PeakPrefetchBytes       int64
 	RuntimeBucketProjection bool
 	RuntimePlanning         bool
 	RuntimeFileMetrics      bool

@@ -374,7 +374,7 @@ func (e *icebergScanExec) Close() error {
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
 			runtimePlanning: e.stats.RuntimePlanning, runtimeFileMetrics: e.stats.RuntimeFileMetrics, runtimeRowGroups: e.stats.RuntimeRowGroups, runtimeBucketProjection: e.stats.RuntimeBucketProjection, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
 			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes, plannedScanBytes: e.stats.PlannedScanBytes, layers: e.stats.Layers(), plannedUniqueDataFiles: e.stats.PlannedUniqueDataFiles,
-			readConcurrency: e.stats.ReadConcurrency, metadataCount: e.metadataCount != nil,
+			readConcurrency: e.stats.ReadConcurrency, adaptivePrefetch: e.stats.AdaptivePrefetch, peakPrefetchBytes: e.stats.PeakPrefetchBytes, metadataCount: e.metadataCount != nil,
 		})
 	}
 	e.stats = nil
@@ -482,6 +482,8 @@ type icebergRuntimeStats struct {
 	plannedDataBytes                         int64
 	plannedScanBytes, plannedUniqueDataFiles int64
 	readConcurrency                          int
+	adaptivePrefetch                         bool
+	peakPrefetchBytes                        int64
 	metadataCount                            bool
 	files, opens, bytesRead, peakArrow       int64
 	runtimeStatus, runtimeFallback           string
@@ -500,6 +502,9 @@ func (s *icebergRuntimeStats) String() string {
 	info += fmt.Sprintf(", planned_unique_data_files: %d, planned_scan_bytes: %d", s.plannedUniqueDataFiles, s.plannedScanBytes)
 	info += fmt.Sprintf(", manifest_list_opens: %d, manifest_opens: %d, manifest_bytes: %d, footer_reads: %d, footer_bytes: %d, footer_time: %s, footer_cache_hits: %d", s.layers.ManifestListOpens, s.layers.ManifestOpens, s.layers.ManifestBytes, s.layers.FooterReads, s.layers.FooterBytes, execdetails.FormatDuration(s.layers.FooterTime), s.layers.FooterCacheHits)
 	info += fmt.Sprintf(", footer_profiled_files: %d, row_groups_total: %d, row_groups_touched: %d", s.layers.FooterProfiledFiles, s.layers.RowGroupsTotal, s.layers.RowGroupsTouched)
+	if s.adaptivePrefetch {
+		info += fmt.Sprintf(", adaptive_prefetch: true, peak_prefetch_estimated_bytes: %d", s.peakPrefetchBytes)
+	}
 	if s.metadataCount {
 		info += ", metadata_count: true"
 	}
@@ -548,6 +553,8 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.layers.RowGroupsTotal += n.layers.RowGroupsTotal
 	s.layers.RowGroupsTouched += n.layers.RowGroupsTouched
 	s.readConcurrency = max(s.readConcurrency, n.readConcurrency)
+	s.adaptivePrefetch = s.adaptivePrefetch || n.adaptivePrefetch
+	s.peakPrefetchBytes = max(s.peakPrefetchBytes, n.peakPrefetchBytes)
 	s.metadataCount = s.metadataCount && n.metadataCount
 	s.files += n.files
 	s.opens += n.opens
