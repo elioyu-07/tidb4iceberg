@@ -366,12 +366,109 @@ func TestIcebergLateKeyPages(t *testing.T) {
 				key, err := r.RowGroup(0).MetaData().ColumnChunk(0)
 				require.NoError(t, err)
 				p := lateStringRead{mayMatch: func(lo, hi int64) bool { return lo < 0 }}
-				_, _, _, err = p.readKeyPages(t.Context(), lateKeyReadError{}, r, 0, key, n, info.Size(), nil)
+				_, _, _, _, err = p.readKeyPages(t.Context(), lateKeyReadError{}, r, 0, key, n, info.Size(), nil)
 				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
-				_, _, _, err = p.readKeyPages(ctx, in, r, 0, key, n, info.Size(), nil)
+				_, _, _, _, err = p.readKeyPages(ctx, in, r, 0, key, n, info.Size(), nil)
 				require.ErrorIs(t, err, context.Canceled)
+			}
+		})
+	}
+}
+
+// A valid index may identify three sparse candidates whose enclosing key
+// window is too expensive. Keep index counts, and count the full successful
+// key read, even when the text still takes its page fast path.
+func TestIcebergLateKeyCostFallbackStats(t *testing.T) {
+	const n = 90000
+	for _, withIndex := range []bool{true, false} {
+		t.Run(fmt.Sprintf("index=%v", withIndex), func(t *testing.T) {
+			root := &url.URL{Scheme: "file", Path: t.TempDir()}
+			path := filepath.Join(root.Path, "widekey.parquet")
+			f, err := os.Create(path)
+			require.NoError(t, err)
+			text, err := schema.NewPrimitiveNodeLogical("t", parquet.Repetitions.Optional, schema.StringLogicalType{}, parquet.Types.ByteArray, -1, 7)
+			require.NoError(t, err)
+			group, err := schema.NewGroupNode("root", parquet.Repetitions.Required, schema.FieldList{schema.NewInt64Node("k", parquet.Repetitions.Required, 3), text}, -1)
+			require.NoError(t, err)
+			props := parquet.NewWriterProperties(parquet.WithDataPageVersion(parquet.DataPageV2), parquet.WithPageIndexEnabled(true), parquet.WithPageIndexEnabledFor("k", withIndex), parquet.WithDictionaryDefault(false), parquet.WithDataPageSize(25000), parquet.WithBatchSize(197))
+			w := file.NewParquetWriter(f, group, file.WithWriterProps(props))
+			rg := w.AppendRowGroup()
+			ids := make([]int64, n)
+			defs := make([]int16, n)
+			var texts []parquet.ByteArray
+			for i := range n {
+				ids[i] = int64(i + 1)
+				if i%3 != 0 {
+					defs[i] = 1
+					texts = append(texts, []byte(fmt.Sprintf("%064d", i)))
+				}
+			}
+			for _, i := range []int{22900, 45060, 66300} {
+				ids[i] = -int64(i)
+			}
+			col, err := rg.NextColumn()
+			require.NoError(t, err)
+			_, err = col.(*file.Int64ColumnChunkWriter).WriteBatch(ids, nil, nil)
+			require.NoError(t, err)
+			col, err = rg.NextColumn()
+			require.NoError(t, err)
+			_, err = col.(*file.ByteArrayColumnChunkWriter).WriteBatch(texts, defs, nil)
+			require.NoError(t, err)
+			require.NoError(t, rg.Close())
+			require.NoError(t, w.Close())
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			data, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, "file://"+path, iceberg.ParquetFile, nil, nil, nil, n, info.Size())
+			require.NoError(t, err)
+			out := arrow.NewSchema([]arrow.Field{{Name: "t", Type: arrow.BinaryTypes.String, Nullable: true}, {Name: "k", Type: arrow.PrimitiveTypes.Int64}}, nil)
+			for _, empty := range []bool{false, true} {
+				stats := &ScanStats{}
+				fs := &rootedIcebergIO{root: root, open: func(name string) (icebergio.File, error) { return os.Open(name) }, stats: stats}
+				p := lateStringRead{key: iceberg.NestedField{ID: 3, Name: "k"}, text: iceberg.NestedField{ID: 7, Name: "t"}, keyPos: 1, matches: func(v int64) bool { return v < 0 }}
+				if empty {
+					p.matches = func(v int64) bool { return v < -100000 }
+				}
+				p.mayMatch = func(lo, hi int64) bool { return p.matches(lo) || p.matches(hi) }
+				rec, err := p.read(t.Context(), fs, out, data.Build())
+				require.NoError(t, err)
+				require.NotNil(t, rec)
+				defer rec.Release()
+				l := stats.Layers()
+				t.Logf("empty=%v stats=%+v", empty, l)
+				if withIndex {
+					require.EqualValues(t, 29, l.LateKeyPagesTotal)
+					require.Positive(t, l.LateKeyIndexBytes)
+					if empty {
+						require.Zero(t, l.LateKeyCandidates)
+						require.Zero(t, l.LateKeyPages)
+					} else {
+						require.EqualValues(t, 3, l.LateKeyCandidates)
+						require.Equal(t, l.LateKeyPagesTotal, l.LateKeyPages)
+					}
+				} else {
+					require.Zero(t, l.LateKeyPagesTotal)
+					require.Zero(t, l.LateKeyCandidates)
+					require.Zero(t, l.LateKeyPages)
+					require.Zero(t, l.LateKeyIndexBytes)
+				}
+				if empty {
+					require.Zero(t, rec.NumRows())
+					require.Zero(t, l.LatePages)
+					continue
+				}
+				require.EqualValues(t, 3, rec.NumRows())
+				require.Positive(t, l.LatePages) // text page fast path survives key fallback
+				require.Positive(t, l.LateSkipped)
+				for j, i := range []int{22900, 45060, 66300} {
+					require.EqualValues(t, -i, rec.Column(1).(*array.Int64).Value(j))
+					values := rec.Column(0).(*array.String)
+					require.Equal(t, i%3 == 0, values.IsNull(j))
+					if !values.IsNull(j) {
+						require.Equal(t, fmt.Sprintf("%064d", i), values.Value(j))
+					}
+				}
 			}
 		})
 	}

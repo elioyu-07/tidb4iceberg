@@ -14,8 +14,12 @@ or unsupported semantics use the prior full-key reader; I/O/decode errors are
 returned. OffsetIndex first-row positions align independently partitioned key
 and text pages, including partial overlap. No key/text page-ordinal assumption.
 
-EXPLAIN adds late_key_total/candidates/pages for admitted optimized windows
-(not a count of SDK/full-key fallback pages), and late_key_index_bytes for
+EXPLAIN adds late_key_total/candidates once both key indexes have been validated,
+including cost fallbacks. late_key_pages counts successfully decoded optimized
+pages, or all known pages after a successful full-key cost fallback. Missing or
+unsupported indexes leave these page counts unknown (zero), not guessed. A valid
+index excluding every page reports a positive total with zero candidates/read.
+These are not SDK fallback page counts. late_key_index_bytes records
 index reads, including cost fallbacks. Bytes are interface-returned index bytes,
 not HTTP totals. Text counters keep their original meaning. A contiguous window
 may include intervening non-candidate pages; this first version does not split
