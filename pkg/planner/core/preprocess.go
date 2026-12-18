@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/icebergcatalog"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -150,8 +151,12 @@ func Preprocess(ctx context.Context, sctx sessionctx.Context, node *resolve.Node
 		v.PreprocessorReturn = &PreprocessorReturn{}
 	}
 	node.Node.Accept(&v)
-	if v.err == nil && len(v.icebergTables) > 0 && v.IsStaleness {
-		v.err = errors.New("Iceberg scans require an autocommit SELECT without TiDB stale reads")
+	if v.err == nil && v.IsStaleness {
+		if len(v.icebergTables) > 0 {
+			v.err = errors.New("Iceberg scans require an autocommit SELECT without TiDB stale reads")
+		} else if len(v.externalTables) > 0 {
+			v.err = errors.New("External table scans require an autocommit SELECT without TiDB stale reads")
+		}
 	}
 	// InfoSchema must be non-nil after preprocessing
 	v.ensureInfoSchema()
@@ -263,9 +268,10 @@ type preprocessor struct {
 	*PreprocessorReturn
 	err error
 
-	icebergTables map[[3]string]*icebergcatalog.ScanSource
-	resolveCtx    *resolve.Context
-	root          ast.Node
+	icebergTables  map[icebergcatalog.StatementTableKey]*icebergcatalog.ScanSource
+	externalTables map[[2]string]scanapi.Binding
+	resolveCtx     *resolve.Context
+	root           ast.Node
 }
 
 func (p *preprocessor) Enter(in ast.Node) (out ast.Node, skipChildren bool) {
@@ -1664,6 +1670,10 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 	}
 
 	if tn.Catalog.L != "" {
+		if catalog := scanapi.CatalogForRead(p.ctx, tn.Catalog); catalog != nil {
+			p.err = p.resolveHostExternalTable(tn, catalog)
+			return
+		}
 		var cfg config.IcebergCatalog
 		cfg, p.err = icebergcatalog.Qualified(p.ensureInfoSchema(), tn.Catalog, tn.Schema.O)
 		if p.err == nil {
@@ -1744,6 +1754,73 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 	})
 }
 
+// checkExternalReadMode is shared by providers; they do not define the
+// transaction or SQL write semantics.
+func (p *preprocessor) checkExternalReadMode(stmt ast.Node, tn *ast.TableName, label string) error {
+	vars := p.sctx.GetSessionVars()
+	switch stmt.(type) {
+	case *ast.SelectStmt, *ast.SetOprStmt:
+	default:
+		return errors.Errorf("%s scans require a SELECT", label)
+	}
+	if !ast.IsReadOnly(stmt) || !vars.IsAutocommit() || vars.InTxn() || tn.AsOf != nil ||
+		vars.SnapshotTS != 0 || vars.TxnReadTS.PeakTxnReadTS() != 0 || p.IsStaleness ||
+		(vars.TxnCtx != nil && vars.TxnCtx.IsStaleness) {
+		return errors.Errorf("%s scans require an autocommit SELECT without TiDB stale reads", label)
+	}
+	if tn.TableSample != nil || len(tn.PartitionNames) > 0 || len(tn.IndexHints) > 0 {
+		return errors.Errorf("%s scans do not support TABLESAMPLE, PARTITION, or index hints", label)
+	}
+	return nil
+}
+
+func (p *preprocessor) resolveHostExternalTable(tn *ast.TableName, catalog scanapi.ReadCatalog) error {
+	const reason = "external table uses a statement snapshot"
+	stmt := p.root
+	if explain, ok := stmt.(*ast.ExplainStmt); ok {
+		stmt = explain.Stmt
+	}
+	if err := p.checkExternalReadMode(stmt, tn, "External table"); err != nil {
+		return err
+	}
+	if tn.Version != nil {
+		return errors.Errorf("%s requires an external table with version history", tn.Version.Clause())
+	}
+	name := scanapi.ReadName{Namespace: tn.Schema, Table: tn.Name}
+	key := [2]string{tn.Catalog.L, catalog.Key(name)}
+	binding, ok := p.externalTables[key]
+	if !ok {
+		var err error
+		binding, err = catalog.BindCurrent(p.ctx, name)
+		if accessErr := p.checkExternalSelect(tn, binding.PrivilegeDB, binding.PrivilegeKey); accessErr != nil {
+			return accessErr
+		}
+		if err != nil {
+			return err
+		}
+		if binding.Read == nil {
+			return errors.New("external catalog returned no bound reader")
+		}
+		if !privilege.IsExternalGrantNamespace(binding.PrivilegeDB) || !privilege.IsExternalTableGrantKey(binding.PrivilegeKey) {
+			return errors.New("external catalog returned no valid authorization identity")
+		}
+		if p.externalTables == nil {
+			p.externalTables = make(map[[2]string]scanapi.Binding)
+		}
+		p.externalTables[key] = binding
+	}
+	resolved := &resolve.TableNameW{TableName: tn, ExternalPrivilege: resolve.ExternalPrivilegeTarget{
+		Database: binding.PrivilegeDB, Key: binding.PrivilegeKey,
+	}}
+	if err := resolved.BindExternalRead(binding.Read); err != nil {
+		return err
+	}
+	p.sctx.GetSessionVars().StmtCtx.SetSkipPlanCache(reason)
+	p.resolveCtx.RequireRebind(reason)
+	p.resolveCtx.AddTableName(resolved)
+	return nil
+}
+
 func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.IcebergCatalog) error {
 	const snapshotReason = "Iceberg table uses a statement snapshot"
 	stmt := p.root
@@ -1754,13 +1831,8 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	var scanTable, showSnapshots, showMetadata bool
 	switch x := stmt.(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
-		if !ast.IsReadOnly(stmt) || !vars.IsAutocommit() || vars.InTxn() || tn.AsOf != nil ||
-			vars.SnapshotTS != 0 || vars.TxnReadTS.PeakTxnReadTS() != 0 || p.IsStaleness ||
-			(vars.TxnCtx != nil && vars.TxnCtx.IsStaleness) {
-			return errors.New("Iceberg scans require an autocommit SELECT without TiDB stale reads")
-		}
-		if tn.TableSample != nil || len(tn.PartitionNames) > 0 || len(tn.IndexHints) > 0 {
-			return errors.New("Iceberg scans do not support TABLESAMPLE, PARTITION, or index hints")
+		if err := p.checkExternalReadMode(stmt, tn, "Iceberg"); err != nil {
+			return err
 		}
 		vars.StmtCtx.SetSkipPlanCache(snapshotReason)
 		scanTable = true
@@ -1781,7 +1853,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		return icebergcatalog.ErrReadOnly
 	}
 
-	cacheKey := [3]string{tn.Catalog.L, tn.Schema.O, tn.Name.L}
+	cacheKey := icebergcatalog.StatementKey(cfg, tn.Name)
 	source := p.icebergTables[cacheKey]
 	if source == nil {
 		var err error
@@ -1791,7 +1863,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 		}
 		if scanTable {
 			if p.icebergTables == nil {
-				p.icebergTables = make(map[[3]string]*icebergcatalog.ScanSource)
+				p.icebergTables = make(map[icebergcatalog.StatementTableKey]*icebergcatalog.ScanSource)
 			}
 			p.icebergTables[cacheKey] = source
 		}
@@ -1839,7 +1911,7 @@ func (p *preprocessor) resolveIcebergTable(tn *ast.TableName, cfg config.Iceberg
 	return nil
 }
 
-func (p *preprocessor) checkIcebergSelect(tn *ast.TableName, db, key string) error {
+func (p *preprocessor) checkExternalSelect(tn *ast.TableName, db, key string) error {
 	vars := p.sctx.GetSessionVars()
 	if pm := privilege.GetPrivilegeManager(p.sctx); pm != nil && !pm.RequestExternalTableSelect(vars.ActiveRoles, db, tn.Name.O, key) {
 		user, host := auth.GetUserAndHostName(vars.User)
@@ -1860,7 +1932,7 @@ func (p *preprocessor) loadIcebergTable(tn *ast.TableName, cfg config.IcebergCat
 		source.PrivilegeKey = catalog.PrivilegeKey(source.Table)
 	}
 	// With an empty key, only global SELECT can disclose a lookup error.
-	if accessErr := p.checkIcebergSelect(tn, cfg.PrivilegeDB, source.PrivilegeKey); accessErr != nil {
+	if accessErr := p.checkExternalSelect(tn, cfg.PrivilegeDB, source.PrivilegeKey); accessErr != nil {
 		return nil, accessErr
 	}
 	if err != nil {

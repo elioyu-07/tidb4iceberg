@@ -15,7 +15,7 @@
 | `pkg/parser`、`pkg/ddl`、`pkg/meta`、`pkg/infoschema` | 管理 Catalog 语法、SQL DDL、集群元数据和名称空间。以 TiDB 的现有 DDL 与元数据机制发布变更。 |
 | `pkg/planner/core/resolve`、`pkg/planner/core/preprocess.go`、`pkg/planner/core/plan_cache.go` | 管理关系绑定、权限交接和语句读视图。外部关系的交接使用有类型的读句柄与通用生命周期策略。 |
 | `pkg/types`、`pkg/privilege`、`pkg/planner/core` 的共享规划逻辑 | 使用通用字段来源与权限目标。外表专用身份留在关系绑定和授权边界。共享列、投影、聚合及计划缓存使用通用语义。 |
-| `pkg/icebergcatalog` 与 `pkg/executor/iceberg_scan.go` | 集中维护 REST Catalog、快照、Manifest、分区演进、删除文件、Parquet、对象版本以及 Arrow 到 Chunk 的转换。 |
+| `pkg/icebergcatalog` | 集中维护 REST Catalog、快照、Manifest、分区演进、删除文件、Parquet、对象版本以及 Arrow 到 Chunk 的转换。 |
 | `pkg/executor/join` 和 `pkg/planner/core` 的成本与重排逻辑 | 优先复用现有完整构建键回调。扫描能力提供行数、字节、文件请求和等待成本等证据，TiDB 在自身成本单位下比较合法计划。 |
 
 依赖从宿主和适配器指向通用外表能力。具体 SDK 类型只在适配器及扫描转换处使用。外表接入优先复用**关系绑定、扫描规划、批读取**三个接点，运行时裁剪作为可选能力。逐步治理已有专用分支，每个提交写清消除了哪项具体依赖。测试复现里的表名、行数和分区布局只是样本，适用条件以查询语义、可靠统计和可观测成本为依据。
@@ -40,7 +40,7 @@ go test -tags=intest -count=1 -run '^(TestIceberg|TestCatalogReadOnlyOrigin)' \
 
 go test -tags=intest -count=1 \
   -run '^(TestAppendNonNullBatches|TestIcebergAppendBatch|TestIcebergBatchEarlyClose)$' \
-  ./pkg/util/chunk ./pkg/executor
+  ./pkg/util/chunk ./pkg/icebergcatalog
 ```
 
 - **原生路径。** 改动共享规划、权限、缓存、表达式或执行代码时，选取对应的 TiDB 测试，并对照两组原生查询。比较行结果、错误和权限行为，核对稳定用例的算子形状及外部请求计数。

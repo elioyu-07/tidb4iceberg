@@ -532,7 +532,7 @@ func (e *ShowExec) fetchShowIcebergCatalogs(ctx context.Context) error {
 		pm := privilege.GetPrivilegeManager(e.Ctx())
 		roles := e.Ctx().GetSessionVars().ActiveRoles
 		all := pm == nil || pm.RequestDynamicVerification(roles, privilege.IcebergCatalogAdmin, false) ||
-			pm.RequestExternalTableSelect(roles, "", "", "")
+			pm.RequestExternalTableSelect(roles, privilege.ExternalDiscoveryGrantScope, "", "")
 		var scopes map[string]struct{}
 		if !all {
 			scopes = pm.ExternalTableSelectScopes(roles)

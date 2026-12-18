@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/externaltable"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
@@ -44,12 +45,13 @@ import (
 type LogicalMemTable struct {
 	LogicalSchemaProducer
 
-	Extractor        base.MemTablePredicateExtractor
-	DBName           pmodel.CIStr
-	TableInfo        *model.TableInfo
-	ExternalRead     resolve.ExternalTableRead
-	ExternalEstimate *externaltable.ScanEstimate
-	Columns          []*model.ColumnInfo
+	Extractor         base.MemTablePredicateExtractor
+	DBName            pmodel.CIStr
+	TableInfo         *model.TableInfo
+	ExternalRead      resolve.ExternalTableRead
+	ExternalPrivilege resolve.ExternalPrivilegeTarget
+	ExternalEstimate  *externaltable.ScanEstimate
+	Columns           []*model.ColumnInfo
 	// QueryTimeRange is used to specify the time range for metrics summary tables and inspection tables
 	// e.g: select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary;
 	//      select /*+ time_range('2020-02-02 12:10:00', '2020-02-02 13:00:00') */ from metrics_summary_by_label;
@@ -62,7 +64,7 @@ type LogicalMemTable struct {
 func (p LogicalMemTable) Init(ctx base.PlanContext, offset int) *LogicalMemTable {
 	tp := plancodec.TypeMemTableScan
 	if p.ExternalRead != nil {
-		tp = plancodec.TypeIcebergScan
+		tp = plancodec.TypeExternalScan
 	}
 	p.BaseLogicalPlan = NewBaseLogicalPlan(ctx, tp, &p, offset)
 	return &p
@@ -144,9 +146,7 @@ func (p *LogicalMemTable) DeriveStats(_ []*property.StatsInfo, selfSchema *expre
 	statsTable := statistics.PseudoTable(p.TableInfo, false, false)
 	var partitionNDV, integerNDV map[int64]int64
 	if p.ExternalRead != nil {
-		if extractor, ok := p.Extractor.(interface {
-			EstimateExternalScan([]*model.ColumnInfo) *externaltable.ScanEstimate
-		}); ok {
+		if extractor, ok := p.Extractor.(scanapi.ScanEstimator); ok {
 			p.ExternalEstimate = extractor.EstimateExternalScan(p.Columns)
 		}
 		if p.ExternalEstimate != nil {

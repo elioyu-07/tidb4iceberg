@@ -71,7 +71,7 @@ func TestIcebergSQLManagedCatalog(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	admin := testkit.NewTestKit(t, store)
 	require.NoError(t, admin.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
-	admin.MustExec("create user catalog_admin, catalog_reader, catalog_role_reader, catalog_global_reader")
+	admin.MustExec("create user catalog_admin, catalog_reader, catalog_role_reader, catalog_global_reader, catalog_native_reader")
 	admin.MustExec("create role catalog_select_role")
 	admin.MustExec("grant catalog_select_role to catalog_role_reader")
 	admin.MustExec("grant select on *.* to catalog_global_reader")
@@ -128,6 +128,13 @@ func TestIcebergSQLManagedCatalog(t *testing.T) {
 	admin.MustExec("revoke select on sql_lake.sales.orders from catalog_select_role")
 	roleReader.MustQuery("show catalogs").Check(testkit.Rows())
 	roleReader.MustGetErrCode("show create table sql_lake.sales.orders", mysql.ErrTableaccessDenied)
+
+	admin.MustExec("grant select on `%`.* to catalog_native_reader")
+	nativeReader := testkit.NewTestKit(t, store)
+	require.NoError(t, nativeReader.Session().Auth(&auth.UserIdentity{Username: "catalog_native_reader", Hostname: "%"}, nil, nil, nil))
+	before = requests.Load()
+	nativeReader.MustQuery("show catalogs").Check(testkit.Rows())
+	require.Equal(t, before, requests.Load(), "native wildcard grants must not expose external Catalogs")
 
 	globalReader := testkit.NewTestKit(t, store)
 	require.NoError(t, globalReader.Session().Auth(&auth.UserIdentity{Username: "catalog_global_reader", Hostname: "%"}, nil, nil, nil))

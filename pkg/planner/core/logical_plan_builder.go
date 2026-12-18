@@ -731,8 +731,8 @@ func (b *PlanBuilder) buildJoin(ctx context.Context, joinNode *ast.Join) (base.L
 	if joinNode.Right == nil {
 		return b.buildResultSetNode(ctx, joinNode.Left, false)
 	}
-	b.icebergJoinDepth++
-	defer func() { b.icebergJoinDepth-- }()
+	b.externalJoinDepth++
+	defer func() { b.externalJoinDepth-- }()
 
 	// Detect whether the right subtree contains any LATERAL table source.
 	// This is used only to decide whether to push outerSchemas before building
@@ -5500,7 +5500,7 @@ func (b *PlanBuilder) timeRangeForSummaryTable() util.QueryTimeRange {
 	return util.QueryTimeRange{From: from, To: to}
 }
 
-func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, read resolve.ExternalTableRead, extractor base.MemTablePredicateExtractor) (base.LogicalPlan, error) {
+func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, tableInfo *model.TableInfo, external *resolve.TableNameW, extractor base.MemTablePredicateExtractor) (base.LogicalPlan, error) {
 	// We can use the `TableInfo.Columns` directly because the memory table has
 	// a stable schema and there is no online DDL on the memory table.
 	schema := expression.NewSchema(make([]*expression.Column, 0, len(tableInfo.Columns))...)
@@ -5535,18 +5535,21 @@ func (b *PlanBuilder) buildMemTable(ctx context.Context, dbName pmodel.CIStr, ta
 	}
 
 	// NOTE: Add a `LogicalUnionScan` if we support update memory table in the future
-	p := logicalop.LogicalMemTable{
-		DBName:       dbName,
-		TableInfo:    tableInfo,
-		ExternalRead: read,
-		Extractor:    extractor,
-		Columns:      make([]*model.ColumnInfo, len(tableInfo.Columns)),
-	}.Init(b.ctx, b.getSelectOffset())
+	mem := logicalop.LogicalMemTable{
+		DBName:    dbName,
+		TableInfo: tableInfo,
+		Extractor: extractor,
+		Columns:   make([]*model.ColumnInfo, len(tableInfo.Columns)),
+	}
+	if external != nil {
+		mem.ExternalRead, mem.ExternalPrivilege = external.ExternalRead, external.ExternalPrivilege
+	}
+	p := mem.Init(b.ctx, b.getSelectOffset())
 	p.SetSchema(schema)
 	p.SetOutputNames(names)
 	copy(p.Columns, tableInfo.Columns)
 
-	if read != nil {
+	if external != nil {
 		return p, nil
 	}
 

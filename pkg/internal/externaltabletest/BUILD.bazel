@@ -1,0 +1,20 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "externaltabletest",
+    srcs = ["memory.go"],
+    importpath = "github.com/pingcap/tidb/pkg/internal/externaltabletest",
+    testonly = True,
+    visibility = ["//pkg:__subpackages__"],
+    deps = [
+        "//pkg/expression",
+        "//pkg/externaltable",
+        "//pkg/externaltable/scanapi",
+        "//pkg/meta/model",
+        "//pkg/parser/model",
+        "//pkg/parser/mysql",
+        "//pkg/privilege",
+        "//pkg/types",
+        "//pkg/util/chunk",
+    ],
+)

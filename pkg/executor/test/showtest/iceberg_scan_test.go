@@ -443,7 +443,12 @@ func TestIcebergCompositeJoinPruning(t *testing.T) {
 	})
 }
 
-func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *table.Table) {
+func makeIcebergScanFixture(t testing.TB, warehouse string) (*table.Table, *table.Table) {
+	t.Helper()
+	return makeIcebergScanFixtureWithRows(t, warehouse, []int64{1, 2}, []string{"red", ""}, []bool{true, false})
+}
+
+func makeIcebergScanFixtureWithRows(t testing.TB, warehouse string, ids []int64, titles []string, valid []bool) (*table.Table, *table.Table) {
 	t.Helper()
 	ctx := context.Background()
 	writer, err := hadoop.NewCatalog("fixture", warehouse, nil)
@@ -472,7 +477,7 @@ func makeIcebergScanFixture(t *testing.T, warehouse string) (*table.Table, *tabl
 		require.NoError(t, err)
 		return tbl
 	}
-	before := appendRows(created, []int64{1, 2}, []string{"red", ""}, []bool{true, false})
+	before := appendRows(created, ids, titles, valid)
 	after := appendRows(before, []int64{3}, []string{"blue"}, nil)
 	return before, after
 }

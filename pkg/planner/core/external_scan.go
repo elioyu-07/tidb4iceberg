@@ -20,6 +20,7 @@ import (
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/externaltable"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -62,13 +63,11 @@ func (p *basePhysicalAgg) MetadataCountScan() (*PhysicalMemTable, string) {
 	if !ok || scan.ExternalRead == nil || scan.ExternalJoinFilter != nil {
 		return nil, ""
 	}
-	provider, ok := scan.Extractor.(interface {
-		metadataCountCandidate(*PhysicalMemTable, []expression.Expression) (string, bool)
-	})
+	provider, ok := scan.ExternalScanPlanner().(scanapi.MetadataCountPlanner)
 	if !ok {
 		return nil, ""
 	}
-	label, eligible := provider.metadataCountCandidate(scan, conditions)
+	label, eligible := provider.MetadataCountCandidate(scan.Schema(), scan.Columns, conditions)
 	if !eligible {
 		return nil, ""
 	}
@@ -178,14 +177,16 @@ func (p *PhysicalHashJoin) externalJoinRuntimeTarget() externalJoinCandidate {
 		if scan == nil || scan.ExternalJoinFilter != nil && scan.ExternalJoinFilter.JoinID != p.ID() {
 			continue
 		}
-		provider, ok := scan.Extractor.(interface {
-			runtimeJoinKeyKind(*expression.ScalarFunction, *types.FieldType, *types.FieldType, *model.ColumnInfo) (externaltable.JoinKeyKind, bool)
-		})
+		estimate := scan.ExternalEstimate
+		if estimate == nil || estimate.Pruning == nil {
+			continue
+		}
+		provider, ok := scan.ExternalScanPlanner().(scanapi.RuntimeKeyPlanner)
 		if !ok {
 			continue
 		}
 		key := buildKeys[i]
-		kind, compatible := provider.runtimeJoinKeyKind(cond, key.RetType, probeKeys[i].RetType, col)
+		kind, compatible := provider.RuntimeJoinKeyKind(cond, key.RetType, probeKeys[i].RetType, col)
 		if !compatible {
 			continue
 		}
@@ -193,18 +194,15 @@ func (p *PhysicalHashJoin) externalJoinRuntimeTarget() externalJoinCandidate {
 			scan: scan, buildKey: key,
 			filter: externaltable.JoinFilter{JoinID: p.ID(), KeyIndex: i, FieldID: col.ID, FieldName: col.Name.O, KeyKind: kind},
 		}
-		estimate := scan.ExternalEstimate
 		var rows, ndv float64
 		var reliable bool
 		if stats != nil {
 			rows, ndv, reliable = stats.RowCount, min(stats.RowCount, stats.ColNDVs[key.UniqueID]), stats.StatsVersion != 0
 		}
-		if estimate != nil && estimate.Pruning != nil {
-			candidate.filter.Fallback = estimate.Pruning.RuntimePruningFallback(col.ID, rows, ndv, reliable)
-			if candidate.filter.Fallback == "" {
-				candidate.savings = estimate.Pruning.RuntimePruningSavings(col.ID, rows, ndv, reliable)
-				candidate.netBytes = candidate.savings.NetBytes(estimate.ScanBytes)
-			}
+		candidate.filter.Fallback = estimate.Pruning.RuntimePruningFallback(col.ID, rows, ndv, reliable)
+		if candidate.filter.Fallback == "" {
+			candidate.savings = estimate.Pruning.RuntimePruningSavings(col.ID, rows, ndv, reliable)
+			candidate.netBytes = candidate.savings.NetBytes(estimate.ScanBytes)
 		}
 		if candidate.betterThan(best) {
 			best = candidate

@@ -1,8 +1,8 @@
-load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "privilege",
-    srcs = ["privilege.go"],
+    srcs = ["external.go", "privilege.go"],
     importpath = "github.com/pingcap/tidb/pkg/privilege",
     visibility = ["//visibility:public"],
     deps = [
@@ -14,4 +14,10 @@ go_library(
         "//pkg/types",
         "//pkg/util/sqlexec",
     ],
+)
+
+go_test(
+    name = "privilege_test",
+    srcs = ["external_test.go"],
+    embed = [":privilege"],
 )

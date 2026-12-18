@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
+	"github.com/pingcap/tidb/pkg/externaltable"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util"
@@ -71,21 +72,10 @@ const (
 	maxHashJoinFilterBytes = 1 << 20
 )
 
-// BuildKey represents a supported SQL equality key. Its encoding is fixed by
-// the consumer for the lifetime of the join (integer, microseconds, or text).
-type BuildKey struct {
-	Number int64
-	Text   string
-}
-
-// BuildKeyResult is published once in the probe goroutine. Only a complete
-// result (no fallback) can be used to exclude probe data.
-type BuildKeyResult struct {
-	Keys      map[BuildKey]struct{}
-	Fallback  string
-	Wait      time.Duration
-	Projected bool
-}
+// BuildKey and BuildKeyResult retain the join API while using the common
+// representation supplied to optional external runtime pruning.
+type BuildKey = externaltable.BuildKey
+type BuildKeyResult = externaltable.BuildKeyResult
 
 type hashJoinBuildKeyFilter struct {
 	index           int

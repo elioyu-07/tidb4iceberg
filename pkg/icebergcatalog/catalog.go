@@ -53,7 +53,7 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 			return config.IcebergCatalog{}, fmt.Errorf("Iceberg Catalog %q has no source identity", info.Name.O)
 		}
 		cfg := config.IcebergCatalog{
-			CatalogName: info.Name.O, URI: info.URI, Warehouse: info.Warehouse,
+			CatalogName: info.Name.O, SourceID: info.SourceID, URI: info.URI, Warehouse: info.Warehouse,
 			DataRoot: info.DataRoot, AuthProfile: info.AuthProfile, StorageProfile: info.StorageProfile,
 		}
 		if namespace != "" {
@@ -64,12 +64,24 @@ func Qualified(is infoschema.InfoSchema, name model.CIStr, namespace string) (co
 				return config.IcebergCatalog{}, errors.New("invalid Iceberg namespace")
 			}
 			cfg.Namespace = []string{namespace}
-			cfg.PrivilegeDB = privilege.IcebergCatalogGrantDBPrefix +
-				identityDigest([]string{strconv.FormatInt(info.SourceID, 10), namespace}, 32)
+			cfg.PrivilegeDB = privilege.ExternalNamespaceGrantDB(strconv.FormatInt(info.SourceID, 10), namespace)
 		}
 		return cfg, nil
 	}
 	return config.IcebergCatalog{}, fmt.Errorf("Iceberg Catalog %q does not exist", name.O)
+}
+
+// StatementTableKey identifies one table lookup in a qualified SQL Catalog.
+// It is not the persisted grant identity and does not select a snapshot.
+type StatementTableKey struct {
+	SourceID         int64
+	Namespace, Table string
+}
+
+// StatementKey uses the namespace returned by Qualified and the same
+// case-insensitive SQL table lookup as Resolve. REST namespace case is retained.
+func StatementKey(cfg config.IcebergCatalog, name model.CIStr) StatementTableKey {
+	return StatementTableKey{SourceID: cfg.SourceID, Namespace: strings.Join(cfg.Namespace, "\x00"), Table: name.L}
 }
 
 // ValidateManagedCatalog checks the connection before publishing SQL DDL.
@@ -344,10 +356,11 @@ func (c *Catalog) Load(ctx context.Context, name model.CIStr) (*table.Table, err
 
 // PrivilegeKey binds a table grant to the configured catalog and Iceberg UUID.
 func (c *Catalog) PrivilegeKey(tbl *table.Table) string {
-	identity := []string{c.cfg.PrivilegeDB, tbl.Metadata().TableUUID().String()}
-	return privilege.IcebergTableGrantPrefix + identityDigest(identity, 32)
+	return privilege.ExternalTableGrantKey(c.cfg.PrivilegeDB, tbl.Metadata().TableUUID().String())
 }
 
+// identityDigest scopes object reads and footer caches without coupling their
+// lifetime to the separately persisted SQL grant identity.
 func identityDigest(identity []string, bytes int) string {
 	encoded, _ := json.Marshal(identity)
 	digest := sha256.Sum256(encoded)

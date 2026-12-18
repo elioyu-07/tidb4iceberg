@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package executor
+package icebergcatalog
 
 import (
 	"context"
@@ -27,38 +27,28 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/iceberg-go"
-	"github.com/pingcap/tidb/pkg/executor/internal/exec"
-	"github.com/pingcap/tidb/pkg/executor/join"
 	"github.com/pingcap/tidb/pkg/externaltable"
-	"github.com/pingcap/tidb/pkg/icebergcatalog"
-	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	plannercore "github.com/pingcap/tidb/pkg/planner/core"
-	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
-	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
-	"github.com/pingcap/tidb/pkg/util/memory"
 )
 
-type icebergScanExec struct {
-	exec.BaseExecutor
-	plan                           *plannercore.PhysicalMemTable
-	source                         *icebergcatalog.ScanSource
+type batchReader struct {
+	opts                           scanapi.ReadOptions
+	source                         *ScanSource
 	scanCtx                        context.Context
-	cancel                         context.CancelFunc
 	closeScan                      func() error
 	next                           func() (arrow.RecordBatch, error, bool)
 	stop                           func()
 	record                         arrow.RecordBatch
 	row                            int
 	ordinals                       []int
-	stats                          *icebergcatalog.ScanStats
-	memTracker                     *memory.Tracker
+	stats                          *ScanStats
 	filter                         iceberg.BooleanExpression
-	runtimeFilter                  *icebergcatalog.RuntimePartitionFilter
-	bucketProjection               *icebergcatalog.RuntimeBucketProjection
+	runtimeFilter                  *RuntimePartitionFilter
+	bucketProjection               *RuntimeBucketProjection
 	runtimeStatus, runtimeFallback string
 	runtimeKeys                    int
 	buildWait                      time.Duration
@@ -67,36 +57,25 @@ type icebergScanExec struct {
 	skipScan                       bool
 }
 
-func (b *executorBuilder) buildExternalScan(plan *plannercore.PhysicalMemTable) exec.Executor {
-	source, ok := plan.ExternalRead.(*icebergcatalog.ScanSource)
-	if !ok {
-		b.err = fmt.Errorf("unsupported external scan binding %T", plan.ExternalRead)
-		return nil
-	}
-	return &icebergScanExec{BaseExecutor: exec.NewBaseExecutor(b.sctx, plan.Schema(), plan.ID()), plan: plan, source: source}
+type icebergBatchPlan struct {
+	source *ScanSource
+	filter iceberg.BooleanExpression
 }
 
-func (e *icebergScanExec) Open(ctx context.Context) error {
-	vars := e.Ctx().GetSessionVars()
-	pm := privilege.GetPrivilegeManager(e.Ctx())
-	if pm != nil && !pm.RequestExternalTableSelect(vars.ActiveRoles, e.source.Config.PrivilegeDB, e.plan.Table.Name.O, e.source.PrivilegeKey) {
-		user, host := auth.GetUserAndHostName(vars.User)
-		return exeerrors.ErrTableaccessDenied.GenWithStackByArgs("SELECT", user, host, e.plan.Table.Name.O)
-	}
-	e.scanCtx, e.cancel = context.WithCancel(ctx)
-	e.filter = e.plan.IcebergFilter()
+func (p icebergBatchPlan) NewReader(opts scanapi.ReadOptions) scanapi.Reader {
+	return &batchReader{opts: opts, source: p.source, filter: p.filter}
+}
+
+func (e *batchReader) Open(ctx context.Context) error {
+	e.scanCtx = ctx
 	e.runtimeFilter = nil
 	e.runtimeStatus, e.runtimeFallback = "", ""
 	e.runtimeKeys, e.buildWait = 0, 0
 	e.metadataCount = nil
 	e.skipScan = false
-	e.stats = &icebergcatalog.ScanStats{ProfileRowGroups: vars.StmtCtx.InExplainAnalyzeStmt}
-	if vars.StmtCtx.MemTracker != nil {
-		e.memTracker = memory.NewTracker(e.ID(), -1)
-		e.memTracker.AttachTo(vars.StmtCtx.MemTracker)
-	}
-	if f := e.plan.ExternalJoinFilter; f != nil {
-		if vars.DisableIcebergDynamicPruning {
+	e.stats = &ScanStats{ProfileRowGroups: e.opts.ProfileRowGroups}
+	if f := e.opts.JoinFilter; f != nil {
+		if e.opts.DisableRuntimePruning {
 			e.runtimeStatus, e.runtimeFallback = "off", "session disabled"
 		} else if f.Fallback != "" {
 			e.runtimeStatus, e.runtimeFallback = "fallback", f.Fallback
@@ -108,46 +87,42 @@ func (e *icebergScanExec) Open(ctx context.Context) error {
 	return e.openScan()
 }
 
-func (e *icebergScanExec) attachBuildKeys(joinID int, keyColumns []int, receiver buildKeyFilterReceiver) {
-	filter := e.plan.ExternalJoinFilter
-	if filter == nil || filter.JoinID != joinID || filter.Fallback != "" || e.Ctx().GetSessionVars().DisableIcebergDynamicPruning {
-		return
-	}
-	receiver.SetBuildKeyFilter(keyColumns[filter.KeyIndex], e.encodeBuildKey, e.applyBuildKeyFilter)
-	projection := e.source.NewRuntimeBucketProjection(int(filter.FieldID))
+func (e *batchReader) BuildKeyProjection() (func(), func(externaltable.BuildKey) bool) {
+	projection := e.source.NewRuntimeBucketProjection(int(e.opts.JoinFilter.FieldID))
 	e.bucketProjection = projection
-	if projection != nil {
-		receiver.SetBuildKeyProjection(projection.Reset, func(key join.BuildKey) bool { return projection.Add(key.Number) })
+	if projection == nil {
+		return nil, nil
 	}
+	return projection.Reset, func(key externaltable.BuildKey) bool { return projection.Add(key.Number) }
 }
 
-func (e *icebergScanExec) encodeBuildKey(row chunk.Row, index int) (join.BuildKey, bool) {
-	switch e.plan.ExternalJoinFilter.KeyKind {
+func (e *batchReader) EncodeBuildKey(row chunk.Row, index int) (externaltable.BuildKey, bool) {
+	switch e.opts.JoinFilter.KeyKind {
 	case externaltable.JoinKeyInt32, externaltable.JoinKeyInt64:
-		return join.BuildKey{Number: row.GetInt64(index)}, true
+		return externaltable.BuildKey{Number: row.GetInt64(index)}, true
 	case externaltable.JoinKeyString:
 		text := row.GetString(index)
-		return join.BuildKey{Text: text}, utf8.ValidString(text)
+		return externaltable.BuildKey{Text: text}, utf8.ValidString(text)
 	case externaltable.JoinKeyDate, externaltable.JoinKeyTimestamp, externaltable.JoinKeyTimestampWithZone:
 		value := row.GetTime(index)
 		loc := time.UTC
-		withZone := e.plan.ExternalJoinFilter.KeyKind == externaltable.JoinKeyTimestampWithZone
+		withZone := e.opts.JoinFilter.KeyKind == externaltable.JoinKeyTimestampWithZone
 		if withZone {
-			loc = e.Ctx().GetSessionVars().Location()
+			loc = e.opts.Location
 		}
 		instant, err := value.GoTime(loc)
 		if err != nil || value.Year() < 1 {
-			return join.BuildKey{}, false
+			return externaltable.BuildKey{}, false
 		}
 		if withZone && ambiguousIcebergInstant(instant) {
-			return join.BuildKey{}, false
+			return externaltable.BuildKey{}, false
 		}
-		if e.plan.ExternalJoinFilter.KeyKind == externaltable.JoinKeyDate {
-			return join.BuildKey{Number: instant.Unix() / 86400}, true
+		if e.opts.JoinFilter.KeyKind == externaltable.JoinKeyDate {
+			return externaltable.BuildKey{Number: instant.Unix() / 86400}, true
 		}
-		return join.BuildKey{Number: instant.UnixMicro()}, true
+		return externaltable.BuildKey{Number: instant.UnixMicro()}, true
 	default:
-		return join.BuildKey{}, false
+		return externaltable.BuildKey{}, false
 	}
 }
 
@@ -176,14 +151,18 @@ func ambiguousIcebergInstant(t time.Time) bool {
 	return false
 }
 
-func (e *icebergScanExec) applyBuildKeyFilter(result join.BuildKeyResult) {
+func (e *batchReader) ApplyBuildKeys(result externaltable.BuildKeyResult) {
 	e.buildWait = result.Wait
 	if result.Fallback != "" {
 		e.runtimeStatus, e.runtimeFallback = "fallback", result.Fallback
 		return
 	}
-	f := e.plan.ExternalJoinFilter
+	f := e.opts.JoinFilter
 	if result.Projected {
+		if e.bucketProjection == nil {
+			e.runtimeStatus, e.runtimeFallback = "fallback", "no build key projection"
+			return
+		}
 		e.runtimeStatus = "applied"
 		e.runtimeFilter = e.bucketProjection.Filter()
 		e.stats.RuntimeBucketProjection = true
@@ -213,17 +192,16 @@ func (e *icebergScanExec) applyBuildKeyFilter(result join.BuildKeyResult) {
 		return
 	}
 	e.runtimeStatus = "applied"
-	e.runtimeFilter = &icebergcatalog.RuntimePartitionFilter{FieldID: int(f.FieldID), Keys: literals}
+	e.runtimeFilter = &RuntimePartitionFilter{FieldID: int(f.FieldID), Keys: literals}
 }
 
-func (e *icebergScanExec) openScan() error {
-	fields := make([]string, len(e.plan.Columns))
-	for i, col := range e.plan.Columns {
+func (e *batchReader) openScan() error {
+	fields := make([]string, len(e.opts.Columns))
+	for i, col := range e.opts.Columns {
 		fields[i] = col.Name.O
 	}
-	opened, err := e.source.OpenWithRuntimeFilter(e.scanCtx, fields, e.filter, e.MaxChunkSize(), e.stats, e.tryMetadataCount, e.runtimeFilter)
+	opened, err := e.source.OpenWithRuntimeFilter(e.scanCtx, fields, e.filter, e.opts.BatchSize, e.stats, e.tryMetadataCount, e.runtimeFilter)
 	if err != nil {
-		e.cancel()
 		return err
 	}
 	e.closeScan = opened.Close
@@ -236,7 +214,6 @@ func (e *icebergScanExec) openScan() error {
 	for i, field := range fields {
 		index := opened.Schema.FieldIndices(field)
 		if len(index) != 1 {
-			e.cancel()
 			_ = e.closeScan()
 			e.closeScan = nil
 			return fmt.Errorf("Iceberg scan schema does not contain exactly one field named %q", field)
@@ -248,13 +225,11 @@ func (e *icebergScanExec) openScan() error {
 	return nil
 }
 
-func (e *icebergScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
+func (e *batchReader) Next(ctx context.Context, req *chunk.Chunk) error {
 	req.Reset()
 	if req.NumCols() == 0 {
 		req.SetNumVirtualRows(0)
 	}
-	stopCancel := context.AfterFunc(ctx, e.cancel)
-	defer stopCancel()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -276,10 +251,10 @@ func (e *icebergScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 				return err
 			}
 			e.record = record
-			if e.memTracker != nil {
+			if e.opts.TrackBytes != nil {
 				// Account for workers' Arrow allocations at batch handoff so
 				// the session's memory-quota action runs on the executor thread.
-				e.memTracker.ReplaceBytesUsed(e.stats.ArrowBytes())
+				e.opts.TrackBytes(e.stats.ArrowBytes())
 			}
 		}
 		n := int(min(int64(req.RequiredRows()-req.NumRows()), e.record.NumRows()-int64(e.row)))
@@ -300,7 +275,7 @@ func (e *icebergScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 
 // appendBatch copies a span in the current Arrow record into an output Chunk.
 // The Arrow buffers may be released as soon as the record has been consumed.
-func (e *icebergScanExec) appendBatch(ctx context.Context, req *chunk.Chunk, lo, hi int) error {
+func (e *batchReader) appendBatch(ctx context.Context, req *chunk.Chunk, lo, hi int) error {
 	if len(e.ordinals) == 0 {
 		req.SetNumVirtualRows(req.NumRows() + hi - lo)
 		return nil
@@ -339,11 +314,7 @@ func (e *icebergScanExec) appendBatch(ctx context.Context, req *chunk.Chunk, lo,
 	return nil
 }
 
-func (e *icebergScanExec) Close() error {
-	if e.cancel != nil {
-		e.cancel()
-		e.cancel = nil
-	}
+func (e *batchReader) Close() error {
 	if e.record != nil {
 		e.record.Release()
 		e.record = nil
@@ -359,17 +330,13 @@ func (e *icebergScanExec) Close() error {
 		err = e.closeScan()
 		e.closeScan = nil
 	}
-	if e.memTracker != nil {
-		e.memTracker.Detach()
-		e.memTracker = nil
-	}
-	if coll := e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl; e.stats != nil && coll != nil {
+	if e.stats != nil && e.opts.PublishStats != nil {
 		firstIO, opens, bytesRead, peakArrow := e.stats.Snapshot()
 		dataFiles, dataBytes := e.stats.DataIO()
 		if e.stats.RuntimeFallback != "" {
 			e.runtimeStatus, e.runtimeFallback = "fallback", e.stats.RuntimeFallback
 		}
-		coll.RegisterStats(e.ID(), &icebergRuntimeStats{
+		e.opts.PublishStats(&icebergRuntimeStats{
 			firstIO: firstIO, files: int64(e.stats.PlannedFiles), opens: opens, bytesRead: bytesRead, peakArrow: peakArrow,
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
 			runtimePlanning: e.stats.RuntimePlanning, runtimeFileMetrics: e.stats.RuntimeFileMetrics, runtimeRowGroups: e.stats.RuntimeRowGroups, runtimeBucketProjection: e.stats.RuntimeBucketProjection, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
@@ -382,7 +349,7 @@ func (e *icebergScanExec) Close() error {
 	return err
 }
 
-func (e *icebergScanExec) appendValue(req *chunk.Chunk, col int, data arrow.Array, row int) error {
+func (e *batchReader) appendValue(req *chunk.Chunk, col int, data arrow.Array, row int) error {
 	switch values := data.(type) {
 	case *array.Boolean:
 		var value int64
@@ -409,11 +376,11 @@ func (e *icebergScanExec) appendValue(req *chunk.Chunk, col int, data arrow.Arra
 	case *array.Struct, *array.List, *array.LargeList, *array.Map:
 		value, err := icebergJSONValue(data, row, 0)
 		if err != nil {
-			return fmt.Errorf("cannot read nested Iceberg column %q: %w", e.plan.Columns[col].Name.O, err)
+			return fmt.Errorf("cannot read nested Iceberg column %q: %w", e.opts.Columns[col].Name.O, err)
 		}
 		j, err := types.CreateBinaryJSONWithCheck(value)
 		if err != nil {
-			return fmt.Errorf("cannot encode nested Iceberg column %q: %w", e.plan.Columns[col].Name.O, err)
+			return fmt.Errorf("cannot encode nested Iceberg column %q: %w", e.opts.Columns[col].Name.O, err)
 		}
 		req.AppendJSON(col, j)
 	case *array.FixedSizeBinary:
@@ -438,9 +405,9 @@ func (e *icebergScanExec) appendValue(req *chunk.Chunk, col int, data arrow.Arra
 	case *array.Timestamp:
 		dt := values.DataType().(*arrow.TimestampType)
 		value := values.Value(row).ToTime(dt.Unit).UTC()
-		tp := e.plan.Columns[col].GetType()
+		tp := e.opts.Columns[col].GetType()
 		if tp == mysql.TypeTimestamp {
-			value = value.In(e.Ctx().GetSessionVars().Location())
+			value = value.In(e.opts.Location)
 		}
 		return e.appendTime(req, col, value, tp, 6)
 	default:
@@ -449,27 +416,21 @@ func (e *icebergScanExec) appendValue(req *chunk.Chunk, col int, data arrow.Arra
 	return nil
 }
 
-func (e *icebergScanExec) appendTime(req *chunk.Chunk, col int, input time.Time, tp byte, fsp int) error {
+func (e *batchReader) appendTime(req *chunk.Chunk, col int, input time.Time, tp byte, fsp int) error {
 	if input.Year() < 1 || input.Year() > 9999 {
 		return errors.New("Iceberg timestamp is outside the TiDB date range")
 	}
 	value := types.NewTime(types.FromGoTime(input), tp, fsp)
-	if err := value.Check(e.Ctx().GetSessionVars().StmtCtx.TypeCtx()); err != nil {
+	if err := value.Check(e.opts.TypeContext); err != nil {
 		return err
 	}
 	req.AppendTime(col, value)
 	return nil
 }
 
-func (e *icebergScanExec) enableMetadataCountFor(plan *plannercore.PhysicalMemTable) bool {
-	if e.plan != plan {
-		return false
-	}
-	e.tryMetadataCount = true
-	return true
-}
+func (e *batchReader) EnableMetadataCount() { e.tryMetadataCount = true }
 
-func (e *icebergScanExec) metadataRowCount() (int64, bool) {
+func (e *batchReader) MetadataRowCount() (int64, bool) {
 	if e.metadataCount == nil {
 		return 0, false
 	}
@@ -477,7 +438,7 @@ func (e *icebergScanExec) metadataRowCount() (int64, bool) {
 }
 
 type icebergRuntimeStats struct {
-	layers                                   icebergcatalog.ScanLayers
+	layers                                   ScanLayers
 	firstIO, planTime                        time.Duration
 	plannedDataBytes                         int64
 	plannedScanBytes, plannedUniqueDataFiles int64

@@ -21,7 +21,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
-	"github.com/pingcap/tidb/pkg/externaltable"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -211,9 +211,7 @@ func (p *LogicalSelection) DeriveStats(childStats []*property.StatsInfo, _ *expr
 	}
 	if len(p.Children()) == 1 {
 		if scan, ok := p.Children()[0].(*LogicalMemTable); ok && scan.ExternalRead != nil {
-			if extractor, ok := scan.Extractor.(interface {
-				SelectionCoveredByEstimate(*externaltable.ScanEstimate, []expression.Expression, expression.EvalContext) bool
-			}); ok && extractor.SelectionCoveredByEstimate(scan.ExternalEstimate, p.Conditions, p.SCtx().GetExprCtx().GetEvalCtx()) {
+			if extractor, ok := scan.Extractor.(scanapi.EstimateCoverage); ok && extractor.SelectionCoveredByEstimate(scan.ExternalEstimate, p.Conditions, p.SCtx().GetExprCtx().GetEvalCtx()) {
 				p.SetStats(childStats[0].Scale(1))
 				p.StatsInfo().GroupNDVs = nil
 				return p.StatsInfo(), nil

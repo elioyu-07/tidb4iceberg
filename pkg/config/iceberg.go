@@ -39,6 +39,7 @@ type IcebergCatalog struct {
 	DataRoot       string   `toml:"-" json:"-"`
 	Namespace      []string `toml:"-" json:"-"`
 	CatalogName    string   `toml:"-" json:"-"`
+	SourceID       int64    `toml:"-" json:"-"`
 	AuthProfile    string   `toml:"-" json:"-"`
 	StorageProfile string   `toml:"-" json:"-"`
 	PrivilegeDB    string   `toml:"-" json:"-"`

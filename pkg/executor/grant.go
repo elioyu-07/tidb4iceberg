@@ -875,7 +875,7 @@ func icebergGrantLevel(ctx context.Context, sctx sessionctx.Context, level *ast.
 	if level.Level != ast.GrantLevelTable {
 		return nil, nil
 	}
-	if strings.HasPrefix(level.DBName, privilege.IcebergCatalogGrantDBPrefix) || strings.HasPrefix(level.TableName, privilege.IcebergTableGrantPrefix) {
+	if privilege.IsExternalGrantNamespace(level.DBName) || privilege.IsExternalTableGrantKey(level.TableName) {
 		return nil, infoschema.ErrTableNotExists.GenWithStackByArgs(level.DBName, level.TableName)
 	}
 	return nil, nil

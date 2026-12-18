@@ -143,15 +143,15 @@ func (p *UserPrivileges) RequestDynamicVerification(activeRoles []*auth.RoleIden
 
 // RequestVerification implements the Manager interface.
 func (p *UserPrivileges) RequestVerification(activeRoles []*auth.RoleIdentity, db, table, column string, priv mysql.PrivilegeType) bool {
-	if strings.HasPrefix(table, privilege.IcebergTableGrantPrefix) {
+	if privilege.IsExternalTableGrantKey(table) {
 		return false
 	}
 	return p.requestVerification(activeRoles, db, table, table, column, priv)
 }
 
-// RequestExternalTableSelect checks SELECT using the UUID-bound privilege key.
+// RequestExternalTableSelect checks SELECT using an external grant scope and a stable table key.
 func (p *UserPrivileges) RequestExternalTableSelect(activeRoles []*auth.RoleIdentity, db, table, key string) bool {
-	if key != "" && !strings.HasPrefix(key, privilege.IcebergTableGrantPrefix) {
+	if !privilege.IsExternalGrantNamespace(db) || (key != "" && !privilege.IsExternalTableGrantKey(key)) {
 		return false
 	}
 	return p.requestVerification(activeRoles, db, table, key, "", mysql.SelectPriv)
@@ -171,8 +171,8 @@ func (p *UserPrivileges) ExternalTableSelectScopes(activeRoles []*auth.RoleIdent
 		}
 		for _, grant := range item.data {
 			if grant.TablePriv&mysql.SelectPriv != 0 &&
-				strings.HasPrefix(grant.DB, privilege.IcebergCatalogGrantDBPrefix) &&
-				strings.HasPrefix(grant.TableName, privilege.IcebergTableGrantPrefix) &&
+				privilege.IsExternalGrantNamespace(grant.DB) &&
+				privilege.IsExternalTableGrantKey(grant.TableName) &&
 				grant.baseRecord.match(role.Username, role.Hostname) {
 				if scopes == nil {
 					scopes = make(map[string]struct{})
@@ -248,7 +248,7 @@ func (p *UserPrivileges) requestVerification(activeRoles []*auth.RoleIdentity, d
 
 // RequestVerificationWithUser implements the Manager interface.
 func (p *UserPrivileges) RequestVerificationWithUser(db, table, column string, priv mysql.PrivilegeType, user *auth.UserIdentity) bool {
-	if strings.HasPrefix(table, privilege.IcebergTableGrantPrefix) {
+	if privilege.IsExternalTableGrantKey(table) {
 		return false
 	}
 	if SkipWithGrant {

@@ -40,7 +40,7 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 	defer config.RestoreFunc()()
 	config.UpdateGlobal(func(c *config.Config) { c.Iceberg = config.IcebergCatalog{} })
 	const dataRoot = "s3://fixture-bucket/warehouse"
-	objects, metadata := icebergIsolationFixture(t, dataRoot)
+	objects, metadata, uppercaseMetadata := icebergVersionedFixture(t, dataRoot, true)
 	var catalogRequests, objectRequests, parquetRequests atomic.Int64
 	objectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		objectRequests.Add(1)
@@ -71,10 +71,18 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 			fmt.Fprint(w, `{"defaults":{},"overrides":{}}`)
 		case "/v1/namespaces/test/tables":
 			fmt.Fprint(w, `{"identifiers":[{"namespace":["test"],"name":"orders"}]}`)
-		case "/v1/namespaces/test/tables/orders":
+		case "/v1/namespaces/TEST/tables":
+			fmt.Fprint(w, `{"identifiers":[{"namespace":["TEST"],"name":"orders"}]}`)
+		case "/v1/namespaces/test/tables/orders", "/v1/namespaces/TEST/tables/orders":
+			current := metadata
+			location := dataRoot + "/metadata/v1.metadata.json"
+			if strings.Contains(r.URL.Path, "/TEST/") {
+				current = uppercaseMetadata
+				location = dataRoot + "/metadata/v2.metadata.json"
+			}
 			err := json.NewEncoder(w).Encode(map[string]any{
-				"metadata-location": dataRoot + "/metadata/v1.metadata.json",
-				"metadata":          metadata,
+				"metadata-location": location,
+				"metadata":          current,
 			})
 			if err != nil {
 				t.Errorf("encode Iceberg metadata: %v", err)
@@ -174,17 +182,26 @@ func TestIcebergNativeCatalogIsolation(t *testing.T) {
 	admin.MustExec("revoke select on isolation_lake.test.orders from isolation_reader")
 	reader.MustQuery(point).Check(testkit.Rows("9"))
 	reader.MustGetErrCode("execute mixed_privileges", mysql.ErrTableaccessDenied)
+	admin.MustQuery("select count(*),max(a.id),max(b.id) from isolation_lake.test.orders a cross join isolation_lake.TEST.orders b").Check(testkit.Rows("6 2 3"))
 }
 
-func icebergIsolationFixture(t *testing.T, root string) (map[string][]byte, table.Metadata) {
+func icebergVersionedFixture(t testing.TB, root string, includeSecond bool) (map[string][]byte, table.Metadata, table.Metadata) {
+	t.Helper()
+	return icebergSizedFixture(t, root, includeSecond, 2)
+}
+
+func icebergSizedFixture(t testing.TB, root string, includeSecond bool, rows int) (map[string][]byte, table.Metadata, table.Metadata) {
 	t.Helper()
 	warehouse := (&url.URL{Scheme: "file", Path: t.TempDir()}).String()
-	source, _ := makeIcebergScanFixture(t, warehouse)
-	files, err := source.Scan().PlanFiles(t.Context())
-	require.NoError(t, err)
-	require.Len(t, files, 2)
-	const snapshotID int64 = 1
-	sequence := int64(1)
+	ids, titles, valid := []int64{1, 2}, []string{"red", ""}, []bool{true, false}
+	if rows > 2 {
+		ids, titles, valid = make([]int64, rows), make([]string, rows), nil
+		for i := range rows {
+			ids[i] = 1 + int64(i%2)
+			titles[i] = "dense test row"
+		}
+	}
+	first, second := makeIcebergScanFixtureWithRows(t, warehouse, ids, titles, valid)
 	objects := make(map[string][]byte)
 	put := func(name string, contents []byte) string {
 		location := root + "/" + name
@@ -194,38 +211,55 @@ func icebergIsolationFixture(t *testing.T, root string) (map[string][]byte, tabl
 		return location
 	}
 
-	snapshot := *source.CurrentSnapshot()
-	snapshot.SnapshotID, snapshot.SequenceNumber = snapshotID, sequence
-	snapshot.ParentSnapshotID = nil
-	spec, schema := source.Spec(), source.Schema()
-	entries := make([]iceberg.ManifestEntry, 0, len(files))
-	for i, task := range files {
-		file := task.File
-		local, err := url.Parse(file.FilePath())
+	writeSnapshot := func(source *table.Table, snapshotID int64, parent *int64) table.Snapshot {
+		files, err := source.Scan().PlanFiles(t.Context())
 		require.NoError(t, err)
-		data, err := os.ReadFile(local.Path)
+		require.Len(t, files, int(snapshotID)+1)
+		sequence := snapshotID
+		snapshot := *source.CurrentSnapshot()
+		snapshot.SnapshotID, snapshot.SequenceNumber = snapshotID, sequence
+		snapshot.ParentSnapshotID = parent
+		spec, schema := source.Spec(), source.Schema()
+		entries := make([]iceberg.ManifestEntry, 0, len(files))
+		for i, task := range files {
+			file := task.File
+			local, err := url.Parse(file.FilePath())
+			require.NoError(t, err)
+			data, err := os.ReadFile(local.Path)
+			require.NoError(t, err)
+			location := put(fmt.Sprintf("data/%d-%d.parquet", snapshotID, i), data)
+			builder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, location, iceberg.ParquetFile,
+				file.Partition(), nil, nil, file.Count(), int64(len(data)))
+			require.NoError(t, err)
+			entries = append(entries, iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshot.SnapshotID, builder.Build()).Build())
+		}
+		var manifest, list bytes.Buffer
+		manifestName := fmt.Sprintf("metadata/manifest-%d.avro", snapshotID)
+		manifestFile, err := iceberg.WriteManifest(root+"/"+manifestName, &manifest, 2, spec, schema, snapshotID, entries)
 		require.NoError(t, err)
-		location := put(fmt.Sprintf("data/%d.parquet", i), data)
-		builder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData, location, iceberg.ParquetFile,
-			file.Partition(), nil, nil, file.Count(), int64(len(data)))
-		require.NoError(t, err)
-		entries = append(entries, iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshot.SnapshotID, builder.Build()).Build())
-	}
-	var manifest, list bytes.Buffer
-	manifestName := "metadata/manifest.avro"
-	manifestFile, err := iceberg.WriteManifest(root+"/"+manifestName, &manifest, 2, spec, schema, snapshotID, entries)
-	require.NoError(t, err)
-	put(manifestName, manifest.Bytes())
-	require.NoError(t, iceberg.WriteManifestList(2, &list, snapshotID, nil, &sequence, 0, []iceberg.ManifestFile{manifestFile}))
-	snapshot.ManifestList = put("metadata/snapshot.avro", list.Bytes())
+		put(manifestName, manifest.Bytes())
+		require.NoError(t, iceberg.WriteManifestList(2, &list, snapshotID, parent, &sequence, 0, []iceberg.ManifestFile{manifestFile}))
+		snapshot.ManifestList = put(fmt.Sprintf("metadata/snapshot-%d.avro", snapshotID), list.Bytes())
 
+		return snapshot
+	}
+	spec, schema := first.Spec(), first.Schema()
 	base, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, root, iceberg.Properties{"format-version": "2"})
 	require.NoError(t, err)
-	builder, err := table.MetadataBuilderFromBase(base, "")
-	require.NoError(t, err)
-	require.NoError(t, builder.AddSnapshot(&snapshot))
-	require.NoError(t, builder.SetSnapshotRef(table.MainBranch, snapshotID, table.BranchRef))
-	metadata, err := builder.Build()
-	require.NoError(t, err)
-	return objects, metadata
+	withSnapshot := func(base table.Metadata, snapshot table.Snapshot) table.Metadata {
+		builder, err := table.MetadataBuilderFromBase(base, "")
+		require.NoError(t, err)
+		require.NoError(t, builder.AddSnapshot(&snapshot))
+		require.NoError(t, builder.SetSnapshotRef(table.MainBranch, snapshot.SnapshotID, table.BranchRef))
+		metadata, err := builder.Build()
+		require.NoError(t, err)
+		return metadata
+	}
+	firstSnapshot := writeSnapshot(first, 1, nil)
+	before := withSnapshot(base, firstSnapshot)
+	if !includeSecond {
+		return objects, before, nil
+	}
+	after := withSnapshot(before, writeSnapshot(second, 2, &firstSnapshot.SnapshotID))
+	return objects, before, after
 }
