@@ -285,6 +285,12 @@ func (e *batchReader) appendBatch(ctx context.Context, req *chunk.Chunk, lo, hi 
 			return err
 		}
 		value := e.record.Column(ordinal)
+		if dates, ok := value.(*array.Date32); ok {
+			if err := e.appendDates(req.Column(i), dates, lo, hi); err != nil {
+				return err
+			}
+			continue
+		}
 		if value.NullN() == 0 {
 			col := req.Column(i)
 			switch v := value.(type) {
@@ -310,6 +316,37 @@ func (e *batchReader) appendBatch(ctx context.Context, req *chunk.Chunk, lo, hi 
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// appendDates converts an Arrow span to SQL DATE without the generic scalar
+// dispatch. Reuse the previous checked value for consecutive identical days;
+// repeated values are common in data partitioned by date.
+func (e *batchReader) appendDates(col *chunk.Column, dates *array.Date32, lo, hi int) error {
+	var last arrow.Date32
+	var value types.Time
+	haveLast := false
+	nullable := dates.NullN() != 0
+	for offset, day := range dates.Date32Values()[lo:hi] {
+		if nullable && dates.IsNull(lo+offset) {
+			col.AppendNull()
+			continue
+		}
+		if !haveLast || last != day {
+			// DATE32 represents UTC epoch days. Unix seconds avoid AddDate
+			// normalization, and midnight has no subsecond part to round.
+			year, month, dom := time.Unix(int64(day)*86400, 0).UTC().Date()
+			if year < 1 || year > 9999 {
+				return errors.New("Iceberg timestamp is outside the TiDB date range")
+			}
+			value = types.NewTime(types.FromDate(year, int(month), dom, 0, 0, 0, 0), mysql.TypeDate, 0)
+			if err := value.Check(e.opts.TypeContext); err != nil {
+				return err
+			}
+			last, haveLast = day, true
+		}
+		col.AppendTime(value)
 	}
 	return nil
 }
@@ -394,8 +431,6 @@ func (e *batchReader) appendValue(req *chunk.Chunk, col int, data arrow.Array, r
 			return err
 		}
 		req.AppendMyDecimal(col, &decimal)
-	case *array.Date32:
-		return e.appendTime(req, col, values.Value(row).ToTime(), mysql.TypeDate, 0)
 	case *array.Time64:
 		unit := values.DataType().(*arrow.Time64Type).Unit
 		if unit != arrow.Microsecond {

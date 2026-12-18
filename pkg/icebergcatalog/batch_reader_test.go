@@ -17,10 +17,12 @@ package icebergcatalog
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -126,4 +128,105 @@ func TestIcebergBatchEarlyClose(t *testing.T) {
 	require.Equal(t, 1, e.row)
 	require.NoError(t, e.Close())
 	require.EqualValues(t, 42, req.GetRow(0).GetInt64(0))
+}
+
+func TestIcebergAppendDate32(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+	builder := array.NewDate32Builder(alloc)
+	defer builder.Release()
+	schema := arrow.NewSchema([]arrow.Field{{Name: "d", Type: arrow.FixedWidthTypes.Date32, Nullable: true}}, nil)
+	ft := []*types.FieldType{types.NewFieldType(mysql.TypeDate)}
+	typeCtx := types.StrictContext.WithLocation(time.FixedZone("not UTC", -8*60*60))
+	e := &batchReader{ordinals: []int{0}, opts: scanapi.ReadOptions{TypeContext: typeCtx},
+		next: func() (arrow.RecordBatch, error, bool) { return nil, nil, false },
+	}
+	values := []arrow.Date32{-1 << 31, -719162, -25509, -1, -1, -1, 0, 11016, 20512, 2932896, 1<<31 - 1}
+	valid := []bool{true, true, true, true, false, true, true, true, true, true, true}
+	builder.AppendValues(values, valid)
+	arr := builder.NewArray()
+	defer arr.Release()
+	record := array.NewRecordBatch(schema, []arrow.Array{arr}, int64(arr.Len()))
+	defer record.Release()
+	// Slice away the invalid sentinels. Next also splits the sliced Arrow
+	// batch into multiple Chunks, including a null within a run of one day.
+	e.record = record.NewSlice(1, int64(arr.Len()-1))
+	defer func() { require.NoError(t, e.Close()) }()
+	req := chunk.NewChunkWithCapacity(ft, 3)
+	expected := chunk.NewChunkWithCapacity(ft, len(values))
+	for i, day := range values[1 : len(values)-1] {
+		if !valid[i+1] {
+			expected.AppendNull(0)
+			continue
+		}
+		require.NoError(t, e.appendTime(expected, 0, day.ToTime(), mysql.TypeDate, 0))
+	}
+	for offset := 0; offset < expected.NumRows(); {
+		require.NoError(t, e.Next(context.Background(), req))
+		require.Positive(t, req.NumRows())
+		for i := 0; i < req.NumRows(); i++ {
+			got, want := req.GetRow(i), expected.GetRow(offset+i)
+			require.Equal(t, want.IsNull(0), got.IsNull(0))
+			if !want.IsNull(0) {
+				require.Equal(t, want.GetTime(0), got.GetTime(0))
+			}
+		}
+		offset += req.NumRows()
+	}
+	for _, days := range [][]arrow.Date32{{-1 << 31}, {-719163}, {2932897}, {1<<31 - 1}} {
+		builder.AppendValues(days, nil)
+		invalid := builder.NewDate32Array()
+		old := e.appendTime(req, 0, days[0].ToTime(), mysql.TypeDate, 0)
+		got := e.appendDates(req.Column(0), invalid, 0, 1)
+		invalid.Release()
+		require.Error(t, old)
+		require.EqualError(t, got, old.Error())
+	}
+}
+
+func BenchmarkIcebergAppendDate32(b *testing.B) {
+	builder := array.NewDate32Builder(memory.DefaultAllocator)
+	defer builder.Release()
+	const rows = 1024
+	for _, tc := range []struct {
+		name string
+		step int
+	}{
+		{"repeated", 0}, {"different", 1},
+	} {
+		days := make([]arrow.Date32, rows)
+		for i := range days {
+			days[i] = arrow.Date32(20000 + tc.step*i)
+		}
+		builder.AppendValues(days, nil)
+		dates := builder.NewDate32Array()
+		for _, fast := range []bool{false, true} {
+			path := "scalar"
+			if fast {
+				path = "batch"
+			}
+			b.Run(tc.name+"/"+path, func(b *testing.B) {
+				req := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeDate)}, rows)
+				e := &batchReader{opts: scanapi.ReadOptions{TypeContext: types.StrictContext}}
+				b.ReportAllocs()
+				b.SetBytes(4 * rows)
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					req.Reset()
+					if fast {
+						if err := e.appendDates(req.Column(0), dates, 0, rows); err != nil {
+							b.Fatal(err)
+						}
+						continue
+					}
+					for _, day := range days {
+						if err := e.appendTime(req, 0, day.ToTime(), mysql.TypeDate, 0); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			})
+		}
+		dates.Release()
+	}
 }
