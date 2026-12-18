@@ -1,0 +1,224 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="674" viewBox="0 0 1120 674" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Arial, Liberation Sans, sans-serif" stroke-linejoin="miter" stroke-linecap="butt" style="font-variant-numeric:lining-nums tabular-nums">
+  <!-- Local example. One Parquet file per store, with the same Iceberg snapshot in both runs.
+       Matching IDs are highlighted. Blue dashed paths carry predicates and solid paths carry data.
+       Symbols: TiDB (docs/tidb-logo.png), TiKV (CNCF artwork), Apache Iceberg,
+       Amazon S3 (AWS Architecture Icons), MySQL (Simple Icons). -->
+  <title id="title">Join TiDB and Iceberg in one SQL query</title>
+  <desc id="desc">A MySQL client asks for order counts by Shanghai store. TiDB uses the two store IDs from TiKV to prune the Iceberg scan, then joins and aggregates the orders. In this eight-file example, turning on runtime filtering reduces the Parquet files opened from eight to two. The Iceberg scan returns 36 rows with filtering and 140 without it. Both runs return 24 orders for store 101 and 12 for store 205.</desc>
+<rect x="0" y="0" width="1120" height="674" fill="#ffffff" stroke="none" stroke-width="1.2"/>
+<g transform="translate(0 -8) scale(1)">
+<g transform="translate(32 28) scale(1)" id="client">
+<rect x="0" y="0" width="256" height="148" fill="#ffffff" stroke="#BFCEDD" stroke-width="1.4"/>
+<rect x="1" y="1" width="254" height="53" fill="#F2F6FB" stroke="none" stroke-width="1.2"/>
+<g transform="translate(17 11) scale(1.27)" data-mark="mysql">
+<g transform="scale(2.35) translate(-13.7 -3.85)" fill="#01648b" stroke="#01648b" stroke-width=".16" stroke-linejoin="round"><path d="M16.405 5.501c-.115 0-.193.014-.274.033v.013h.014c.054.104.146.18.214.273.054.107.1.214.154.32l.014-.015c.094-.066.14-.172.14-.333-.04-.047-.046-.094-.08-.14-.04-.067-.126-.1-.18-.153zM23.224 11.311c-.535-.014-.95.04-1.297.188-.1.04-.26.04-.274.167.055.053.063.14.11.214.08.134.218.313.346.407.14.11.28.216.427.31.26.16.555.255.81.416.145.094.293.213.44.313.073.05.12.14.214.172v-.02c-.046-.06-.06-.147-.105-.214-.067-.067-.134-.127-.2-.193a3.223 3.223 0 00-.695-.675c-.214-.146-.682-.35-.77-.595l-.013-.014c.146-.013.32-.066.46-.106.227-.06.435-.047.67-.106.106-.027.213-.06.32-.094v-.06c-.12-.12-.21-.283-.334-.395a8.867 8.867 0 00-1.104-.823c-.21-.134-.476-.22-.697-.334-.08-.04-.214-.06-.26-.127-.12-.146-.19-.34-.275-.514a17.69 17.69 0 01-.547-1.163c-.12-.262-.193-.523-.34-.763-.69-1.137-1.437-1.826-2.586-2.5-.247-.14-.543-.2-.856-.274-.167-.008-.334-.02-.5-.027-.11-.047-.216-.174-.31-.235-.38-.24-1.364-.76-1.644-.072-.18.434.267.862.422 1.082.115.153.26.328.34.5.047.116.06.235.107.356.106.294.207.622.347.897.073.14.153.287.247.413.054.073.146.107.167.227-.094.136-.1.334-.154.5-.24.757-.146 1.693.194 2.25.107.166.362.534.703.393.3-.12.234-.5.32-.835.02-.08.007-.133.048-.187v.015c.094.188.188.367.274.555.206.328.566.668.867.895.16.12.287.328.487.402v-.02h-.015c-.043-.058-.1-.086-.154-.133a3.445 3.445 0 01-.35-.4 8.76 8.76 0 01-.747-1.218c-.11-.21-.202-.436-.29-.643-.04-.08-.04-.2-.107-.24-.1.146-.247.273-.32.453-.127.288-.14.642-.188 1.01-.027.007-.014 0-.027.014-.214-.052-.287-.274-.367-.46-.2-.475-.233-1.238-.06-1.785.047-.14.247-.582.167-.716-.042-.127-.174-.2-.247-.303a2.478 2.478 0 01-.24-.427c-.16-.374-.24-.788-.414-1.162-.08-.173-.22-.354-.334-.513-.127-.18-.267-.307-.368-.52-.033-.073-.08-.194-.027-.274.014-.054.042-.075.094-.09.088-.072.335.022.422.062.247.1.455.194.662.334.094.066.195.193.315.226h.14c.214.047.455.014.655.073.355.114.675.28.962.46a5.953 5.953 0 012.085 2.286c.08.154.115.295.188.455.14.33.313.663.455.982.14.315.275.636.476.897.1.14.502.213.682.286.133.06.34.115.46.188.23.14.454.3.67.454.11.076.443.243.463.378z" /></g>
+</g>
+<text x="62" y="35" font-size="22" fill="#14253A" font-weight="600" text-anchor="start" letter-spacing="-0.42">MySQL client</text>
+<text x="20" y="92" font-size="19.5" fill="#14253A" font-weight="400" text-anchor="start" letter-spacing="0">Count orders for each</text>
+<text x="20" y="119" font-size="19.5" fill="#14253A" font-weight="400" text-anchor="start" letter-spacing="0">store in Shanghai.</text>
+</g>
+<g transform="translate(400 28) scale(1)" id="compute">
+<rect x="0" y="0" width="320" height="148" fill="#F2F8FF" stroke="#1474D3" stroke-width="1.6"/>
+<rect x="0" y="0" width="320" height="4" fill="#1474D3" stroke="none" stroke-width="1.2"/>
+<g transform="translate(108 20) scale(1.25)" data-mark="tidb">
+<g transform="scale(.1215)"><polygon fill="#dc150b" points="0 55.56 0 166.68 96.23 222.23 192.46 166.68 192.46 55.56 96.23 0 0 55.56" /><polygon fill="#fff" points="96.17 37.09 32.26 73.99 32.26 110.89 64.23 92.43 64.23 166.72 96.18 185.14 96.18 185.14 96.18 73.98 128.12 55.54 96.17 37.09" /><polygon fill="#fff" points="128.3 92.62 128.3 166.68 160.39 148.15 160.39 74.08 128.3 92.62" /></g>
+</g>
+<text x="151" y="48" font-size="26" fill="#14253A" font-weight="600" text-anchor="start" letter-spacing="-0.6">TiDB</text>
+<text x="160" y="90" font-size="20" fill="#14253A" font-weight="500" text-anchor="middle" letter-spacing="-0.18">Join on store ID</text>
+<text x="160" y="118" font-size="18.5" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">Count orders per store</text>
+</g>
+<g transform="translate(832 28) scale(1)" id="result">
+<rect x="0" y="0" width="256" height="148" fill="#ffffff" stroke="#BFCEDD" stroke-width="1.4"/>
+<rect x="1" y="1" width="254" height="53" fill="#F2F6FB" stroke="none" stroke-width="1.2"/>
+<path d="M0 101H256" fill="none" stroke="#DFE7F0" stroke-width="1.15"/>
+<path d="M120 0V148" fill="none" stroke="#BFCEDD" stroke-width="1.15"/>
+<text x="20" y="34" font-size="18" fill="#42546B" font-weight="400" text-anchor="start" letter-spacing="0">id</text>
+<text x="235" y="34" font-size="18" fill="#42546B" font-weight="400" text-anchor="end" letter-spacing="0">orders</text>
+<text x="20" y="84" font-size="20" fill="#095FBC" font-weight="400" text-anchor="start" letter-spacing="0">101</text>
+<text x="235" y="84" font-size="20" fill="#14253A" font-weight="400" text-anchor="end" letter-spacing="0">24</text>
+<text x="20" y="131" font-size="20" fill="#095FBC" font-weight="400" text-anchor="start" letter-spacing="0">205</text>
+<text x="235" y="131" font-size="20" fill="#14253A" font-weight="400" text-anchor="end" letter-spacing="0">12</text>
+</g>
+<path d="M288 102H392" fill="none" stroke="#506681" stroke-width="1.9"/>
+<rect x="284.5" y="98.5" width="7" height="7" fill="#506681" stroke="none" stroke-width="1.2"/>
+<polygon data-arrow="tip" points="0,0 -7,-7 -7,7" transform="translate(399 102) rotate(0)" fill="#506681"/>
+<text x="343.5" y="89" font-size="18" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">SQL query</text>
+<path d="M720 102H824" fill="none" stroke="#506681" stroke-width="1.9"/>
+<rect x="716.5" y="98.5" width="7" height="7" fill="#506681" stroke="none" stroke-width="1.2"/>
+<polygon data-arrow="tip" points="0,0 -7,-7 -7,7" transform="translate(831 102) rotate(0)" fill="#506681"/>
+<text x="775.5" y="89" font-size="18" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">Results</text>
+<g>
+<path d="M160 312V224H448V184" fill="none" stroke="#506681" stroke-width="1.85"/>
+<polygon data-arrow="tip" points="0,0 -7,-7 -7,7" transform="translate(448 177) rotate(-90)" fill="#506681"/>
+<path d="M512 176V272H288V304" fill="none" stroke="#095FBC" stroke-width="1.85" stroke-dasharray="6.66667 4" stroke-dashoffset="3.33333"/>
+<polygon data-arrow="tip" points="0,0 -7,-7 -7,7" transform="translate(288 311) rotate(90)" fill="#095FBC"/>
+</g>
+<g transform="translate(1120 0) scale(-1 1)">
+<path d="M160 312V224H448V184" fill="none" stroke="#506681" stroke-width="1.85"/>
+<polygon data-arrow="tip" points="0,0 -7,-7 -7,7" transform="translate(448 177) rotate(-90)" fill="#506681"/>
+<path d="M512 176V272H288V304" fill="none" stroke="#095FBC" stroke-width="1.85" stroke-dasharray="6.66667 4" stroke-dashoffset="3.33333"/>
+<polygon data-arrow="tip" points="0,0 -7,-7 -7,7" transform="translate(288 311) rotate(90)" fill="#095FBC"/>
+</g>
+<text x="304" y="211" font-size="18.5" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">2 matching stores</text>
+<text x="816" y="211" font-size="18.5" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">36 order rows</text>
+<text x="400" y="259" font-size="18.5" fill="#095FBC" font-weight="400" text-anchor="middle" letter-spacing="0">city = &#x27;Shanghai&#x27;</text>
+<text x="720" y="259" font-size="18.5" fill="#095FBC" font-weight="400" text-anchor="middle" letter-spacing="0">Store IDs 101, 205</text>
+<g transform="translate(32 312) scale(1)" id="tikv">
+<rect x="0" y="0" width="512" height="184" fill="#ffffff" stroke="#BFCEDD" stroke-width="1.4"/>
+<rect x="1" y="1" width="510" height="55" fill="#F2F6FB" stroke="none" stroke-width="1.2"/>
+<g transform="translate(20 13) scale(1.1)" data-mark="tikv">
+<g transform="scale(.1215)"><polygon fill="#e30c34" points="0 55.56 0 166.68 96.23 222.23 192.46 166.68 192.46 55.56 96.23 0 0 55.56" /><polygon fill="#fff" points="96.17 37.09 32.26 73.99 32.26 110.89 64.23 92.43 64.23 166.72 96.18 185.14 96.18 185.14 96.18 73.98 128.12 55.54 96.17 37.09" /><polygon fill="#fff" points="128.3 92.62 128.3 166.68 160.39 148.15 160.39 74.08 128.3 92.62" /></g>
+</g>
+<text x="60" y="36" font-size="22" fill="#14253A" font-weight="600" text-anchor="start" letter-spacing="-0.42">TiKV</text>
+<text x="492" y="36" font-size="18.5" fill="#42546B" font-weight="400" text-anchor="end" letter-spacing="0">app.stores</text>
+<path d="M0 56H512" fill="none" stroke="#BFCEDD" stroke-width="1.15"/>
+<path d="M0 98H512" fill="none" stroke="#DFE7F0" stroke-width="1.15"/>
+<path d="M0 141H512" fill="none" stroke="#DFE7F0" stroke-width="1.15"/>
+<path d="M180 56V184" fill="none" stroke="#BFCEDD" stroke-width="1.15"/>
+<text x="20" y="83" font-size="18" fill="#42546B" font-weight="400" text-anchor="start" letter-spacing="0">id</text>
+<text x="200" y="83" font-size="18" fill="#42546B" font-weight="400" text-anchor="start" letter-spacing="0">city</text>
+<text x="20" y="126" font-size="20" fill="#095FBC" font-weight="400" text-anchor="start" letter-spacing="0">101</text>
+<text x="200" y="126" font-size="18.5" fill="#14253A" font-weight="400" text-anchor="start" letter-spacing="0">Shanghai</text>
+<text x="20" y="169" font-size="20" fill="#095FBC" font-weight="400" text-anchor="start" letter-spacing="0">205</text>
+<text x="200" y="169" font-size="18.5" fill="#14253A" font-weight="400" text-anchor="start" letter-spacing="0">Shanghai</text>
+</g>
+<g transform="translate(576 312) scale(1)" id="iceberg">
+<rect x="0" y="0" width="512" height="184" fill="#ffffff" stroke="#BFCEDD" stroke-width="1.4"/>
+<rect x="1" y="1" width="510" height="55" fill="#F2F6FB" stroke="none" stroke-width="1.2"/>
+<g transform="translate(19 13) scale(1.15)" data-mark="ice">
+<g transform="scale(.15) translate(-603 -21)" fill-rule="evenodd">
+<g><path style="opacity:0.973" fill="#b8e1f3" d="M 764.5,63.5 C 750.833,63.5 737.167,63.5 723.5,63.5C 723.5,61.5 723.5,59.5 723.5,57.5C 728.607,57.8345 732.94,57.5012 736.5,56.5C 734.073,54.4424 731.407,52.6091 728.5,51C 706.167,50.3333 683.833,50.3333 661.5,51C 657.764,52.4098 654.098,53.9098 650.5,55.5C 647.053,57.0541 645.053,59.7208 644.5,63.5C 659.833,63.5 675.167,63.5 690.5,63.5C 690.173,73.6806 690.506,83.6806 691.5,93.5C 691.5,97.8333 691.5,102.167 691.5,106.5C 691.167,106.5 690.833,106.5 690.5,106.5C 672.032,98.7651 653.699,90.7651 635.5,82.5C 648.016,76.4095 660.683,70.5762 673.5,65C 663.506,64.5002 653.506,64.3335 643.5,64.5C 635.016,63.507 626.349,63.1736 617.5,63.5C 634.269,36.5202 658.769,22.8535 691,22.5C 723.231,22.8535 747.731,36.5202 764.5,63.5 Z" /></g>
+<g><path style="opacity:1" fill="#f5fafd" d="M 736.5,56.5 C 707.662,56.8313 678.995,56.498 650.5,55.5C 654.098,53.9098 657.764,52.4098 661.5,51C 683.833,50.3333 706.167,50.3333 728.5,51C 731.407,52.6091 734.073,54.4424 736.5,56.5 Z" /></g>
+<g><path style="opacity:1" fill="#eaf7fd" d="M 650.5,55.5 C 678.995,56.498 707.662,56.8313 736.5,56.5C 732.94,57.5012 728.607,57.8345 723.5,57.5C 723.5,59.5 723.5,61.5 723.5,63.5C 712.5,63.5 701.5,63.5 690.5,63.5C 675.167,63.5 659.833,63.5 644.5,63.5C 645.053,59.7208 647.053,57.0541 650.5,55.5 Z" /></g>
+<g><path style="opacity:1" fill="#4b94cb" d="M 617.5,63.5 C 626.349,63.1736 635.016,63.507 643.5,64.5C 643.5,65.1667 643.167,65.5 642.5,65.5C 634.167,64.8333 625.833,64.1667 617.5,63.5 Z" /></g>
+<g><path style="opacity:0.985" fill="#277abe" d="M 617.5,63.5 C 625.833,64.1667 634.167,64.8333 642.5,65.5C 640.013,70.4734 637.513,75.4734 635,80.5C 636.926,89.255 640.26,97.5884 645,105.5C 650.7,114.257 656.867,122.591 663.5,130.5C 663.569,135.854 663.902,141.187 664.5,146.5C 664.351,147.552 664.517,148.552 665,149.5C 673.707,158.704 682.207,168.037 690.5,177.5C 691.077,178.773 691.743,178.773 692.5,177.5C 699.178,166.139 705.845,154.806 712.5,143.5C 717.46,139.712 722.293,135.712 727,131.5C 727.5,122.506 727.666,113.506 727.5,104.5C 733.833,97.1667 740.167,89.8333 746.5,82.5C 746.804,81.8501 747.137,81.1835 747.5,80.5C 745.5,75.5 743.5,70.5 741.5,65.5C 749.472,64.5023 757.472,64.169 765.5,64.5C 777.293,84.3207 780.793,105.654 776,128.5C 767.539,160.962 747.372,182.462 715.5,193C 672.603,202.376 639.103,188.876 615,152.5C 602.206,127.892 600.539,102.559 610,76.5C 612.022,71.7768 614.522,67.4434 617.5,63.5 Z" /></g>
+<g><path style="opacity:1" fill="#68c1ea" d="M 723.5,64.5 C 723.5,73.8333 723.5,83.1667 723.5,92.5C 713.663,97.3434 703.663,102.01 693.5,106.5C 692.833,106.5 692.5,106.833 692.5,107.5C 692.167,107.5 691.833,107.5 691.5,107.5C 691.5,107.167 691.5,106.833 691.5,106.5C 691.5,102.167 691.5,97.8333 691.5,93.5C 691.5,83.8333 691.5,74.1667 691.5,64.5C 702.167,64.5 712.833,64.5 723.5,64.5 Z" /></g>
+<g><path style="opacity:1" fill="#4e8bc9" d="M 723.5,63.5 C 737.167,63.5 750.833,63.5 764.5,63.5C 765.167,63.5 765.5,63.8333 765.5,64.5C 757.472,64.169 749.472,64.5023 741.5,65.5C 743.5,70.5 745.5,75.5 747.5,80.5C 747.137,81.1835 746.804,81.8501 746.5,82.5C 738.712,85.5608 731.045,88.8941 723.5,92.5C 723.5,83.1667 723.5,73.8333 723.5,64.5C 723.5,64.1667 723.5,63.8333 723.5,63.5 Z" /></g>
+<g><path style="opacity:1" fill="#a2d8f1" d="M 690.5,63.5 C 701.5,63.5 712.5,63.5 723.5,63.5C 723.5,63.8333 723.5,64.1667 723.5,64.5C 712.833,64.5 702.167,64.5 691.5,64.5C 691.5,74.1667 691.5,83.8333 691.5,93.5C 690.506,83.6806 690.173,73.6806 690.5,63.5 Z" /></g>
+<g><path style="opacity:1" fill="#90d4f0" d="M 643.5,64.5 C 653.506,64.3335 663.506,64.5002 673.5,65C 660.683,70.5762 648.016,76.4095 635.5,82.5C 653.699,90.7651 672.032,98.7651 690.5,106.5C 690.141,108.371 689.141,109.871 687.5,111C 679.021,116.985 671.021,123.485 663.5,130.5C 656.867,122.591 650.7,114.257 645,105.5C 640.26,97.5884 636.926,89.255 635,80.5C 637.513,75.4734 640.013,70.4734 642.5,65.5C 643.167,65.5 643.5,65.1667 643.5,64.5 Z" /></g>
+<g><path style="opacity:1" fill="#266fa8" d="M 746.5,82.5 C 740.167,89.8333 733.833,97.1667 727.5,104.5C 716.812,105.28 706.145,106.28 695.5,107.5C 694.584,107.457 693.917,107.124 693.5,106.5C 703.663,102.01 713.663,97.3434 723.5,92.5C 731.045,88.8941 738.712,85.5608 746.5,82.5 Z" /></g>
+<g><path style="opacity:1" fill="#4d8ac8" d="M 727.5,104.5 C 727.666,113.506 727.5,122.506 727,131.5C 722.293,135.712 717.46,139.712 712.5,143.5C 712.167,142.833 711.833,142.167 711.5,141.5C 704.628,130.419 698.295,119.086 692.5,107.5C 692.5,106.833 692.833,106.5 693.5,106.5C 693.917,107.124 694.584,107.457 695.5,107.5C 706.145,106.28 716.812,105.28 727.5,104.5 Z" /></g>
+<g><path style="opacity:1" fill="#abdcf1" d="M 690.5,106.5 C 690.833,106.5 691.167,106.5 691.5,106.5C 691.5,106.833 691.5,107.167 691.5,107.5C 691.5,115.5 691.5,123.5 691.5,131.5C 691.167,131.5 690.833,131.5 690.5,131.5C 681.502,131.119 672.502,130.786 663.5,130.5C 671.021,123.485 679.021,116.985 687.5,111C 689.141,109.871 690.141,108.371 690.5,106.5 Z" /></g>
+<g><path style="opacity:1" fill="#54a5d7" d="M 691.5,107.5 C 691.833,107.5 692.167,107.5 692.5,107.5C 698.295,119.086 704.628,130.419 711.5,141.5C 704.456,138.721 697.789,135.388 691.5,131.5C 691.5,123.5 691.5,115.5 691.5,107.5 Z" /></g>
+<g><path style="opacity:1" fill="#b6e0f2" d="M 663.5,130.5 C 672.502,130.786 681.502,131.119 690.5,131.5C 690.5,138.833 690.5,146.167 690.5,153.5C 683.125,152.66 675.791,151.493 668.5,150C 666.973,148.968 665.64,147.801 664.5,146.5C 663.902,141.187 663.569,135.854 663.5,130.5 Z" /></g>
+<g><path style="opacity:1" fill="#58afde" d="M 690.5,131.5 C 690.833,131.5 691.167,131.5 691.5,131.5C 697.789,135.388 704.456,138.721 711.5,141.5C 711.833,142.167 712.167,142.833 712.5,143.5C 705.734,146.382 699.067,149.549 692.5,153C 691.544,156.394 691.211,159.894 691.5,163.5C 690.521,160.375 690.187,157.042 690.5,153.5C 690.5,146.167 690.5,138.833 690.5,131.5 Z" /></g>
+<g><path style="opacity:1" fill="#266fa8" d="M 712.5,143.5 C 705.845,154.806 699.178,166.139 692.5,177.5C 691.743,178.773 691.077,178.773 690.5,177.5C 691.486,173.03 691.819,168.363 691.5,163.5C 691.211,159.894 691.544,156.394 692.5,153C 699.067,149.549 705.734,146.382 712.5,143.5 Z" /></g>
+<g><path style="opacity:1" fill="#8fd3f0" d="M 664.5,146.5 C 665.64,147.801 666.973,148.968 668.5,150C 675.791,151.493 683.125,152.66 690.5,153.5C 690.187,157.042 690.521,160.375 691.5,163.5C 691.819,168.363 691.486,173.03 690.5,177.5C 682.207,168.037 673.707,158.704 665,149.5C 664.517,148.552 664.351,147.552 664.5,146.5 Z" /></g>
+</g>
+</g>
+<text x="60" y="36" font-size="22" fill="#14253A" font-weight="600" text-anchor="start" letter-spacing="-0.42">Apache Iceberg</text>
+<text x="492" y="36" font-size="18.5" fill="#42546B" font-weight="400" text-anchor="end" letter-spacing="0">sales_lake.sales.orders</text>
+<path d="M0 56H512" fill="none" stroke="#BFCEDD" stroke-width="1.15"/>
+<path d="M0 98H512" fill="none" stroke="#DFE7F0" stroke-width="1.15"/>
+<path d="M0 141H512" fill="none" stroke="#DFE7F0" stroke-width="1.15"/>
+<path d="M180 56V184" fill="none" stroke="#BFCEDD" stroke-width="1.15"/>
+<text x="20" y="83" font-size="18" fill="#42546B" font-weight="400" text-anchor="start" letter-spacing="0">store_id</text>
+<g transform="translate(200 66) scale(0.91)" data-mark="s3">
+<g transform="scale(.375)">
+    <rect width="64" height="64" fill="#7aa116"/>
+    <g fill="none" stroke="#fff" stroke-width="2">
+      <ellipse cx="30.5" cy="16.5" rx="18.5" ry="5.5"/>
+      <path d="M12 16.5L16.3 49C16.8 54.6 44.2 54.6 44.7 49L49 16.5M30.5 28Q46 35 51 35Q55 35 47.2 30"/>
+    </g>
+    <circle cx="30.5" cy="28" r="2" fill="#fff"/>
+  </g>
+</g>
+<text x="231" y="83" font-size="18" fill="#42546B" font-weight="400" text-anchor="start" letter-spacing="0">Parquet file on S3</text>
+<text x="20" y="126" font-size="20" fill="#095FBC" font-weight="400" text-anchor="start" letter-spacing="0">101</text>
+<text x="200" y="126" font-size="18.5" fill="#14253A" font-weight="400" text-anchor="start" letter-spacing="0">101.parquet</text>
+<text x="20" y="169" font-size="20" fill="#095FBC" font-weight="400" text-anchor="start" letter-spacing="0">205</text>
+<text x="200" y="169" font-size="18.5" fill="#14253A" font-weight="400" text-anchor="start" letter-spacing="0">205.parquet</text>
+</g>
+<rect x="156.5" y="308.5" width="7" height="7" fill="#506681" stroke="none" stroke-width="1.2"/>
+<rect x="956.5" y="308.5" width="7" height="7" fill="#506681" stroke="none" stroke-width="1.2"/>
+<rect x="508.5" y="172.5" width="7" height="7" fill="#095FBC" stroke="none" stroke-width="1.2"/>
+<rect x="604.5" y="172.5" width="7" height="7" fill="#095FBC" stroke="none" stroke-width="1.2"/>
+</g>
+<g transform="translate(32 516) scale(1)" id="file-comparison">
+<rect x="0" y="0" width="1056" height="138" fill="#F2F6FB" stroke="none" stroke-width="1.2"/>
+<rect x="0" y="0" width="4" height="138" fill="#1474D3" stroke="none" stroke-width="1.2"/>
+<text x="24" y="30" font-size="18" fill="#14253A" font-weight="600" text-anchor="start" letter-spacing="-0.23">Runtime filtering</text>
+<text x="221" y="30" font-size="18" fill="#095FBC" font-weight="400" text-anchor="middle" letter-spacing="0">101</text>
+<g transform="translate(221 63) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#ffffff" stroke="#546C85" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#546C85" stroke-width="1.7"/>
+</g>
+<g transform="translate(221 111) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#DAECFF" stroke="#095FBC" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#095FBC" stroke-width="1.7"/>
+</g>
+<text x="288" y="30" font-size="18" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">112</text>
+<g transform="translate(288 63) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#ffffff" stroke="#546C85" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#546C85" stroke-width="1.7"/>
+</g>
+<g transform="translate(288 111) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#F4F7FA" stroke="#9DACC0" stroke-width="1.45"/>
+<path d="M-5 0H5" fill="none" stroke="#9DACC0" stroke-width="1.55"/>
+</g>
+<text x="355" y="30" font-size="18" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">126</text>
+<g transform="translate(355 63) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#ffffff" stroke="#546C85" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#546C85" stroke-width="1.7"/>
+</g>
+<g transform="translate(355 111) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#F4F7FA" stroke="#9DACC0" stroke-width="1.45"/>
+<path d="M-5 0H5" fill="none" stroke="#9DACC0" stroke-width="1.55"/>
+</g>
+<text x="422" y="30" font-size="18" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">154</text>
+<g transform="translate(422 63) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#ffffff" stroke="#546C85" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#546C85" stroke-width="1.7"/>
+</g>
+<g transform="translate(422 111) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#F4F7FA" stroke="#9DACC0" stroke-width="1.45"/>
+<path d="M-5 0H5" fill="none" stroke="#9DACC0" stroke-width="1.55"/>
+</g>
+<text x="489" y="30" font-size="18" fill="#095FBC" font-weight="400" text-anchor="middle" letter-spacing="0">205</text>
+<g transform="translate(489 63) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#ffffff" stroke="#546C85" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#546C85" stroke-width="1.7"/>
+</g>
+<g transform="translate(489 111) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#DAECFF" stroke="#095FBC" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#095FBC" stroke-width="1.7"/>
+</g>
+<text x="556" y="30" font-size="18" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">233</text>
+<g transform="translate(556 63) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#ffffff" stroke="#546C85" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#546C85" stroke-width="1.7"/>
+</g>
+<g transform="translate(556 111) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#F4F7FA" stroke="#9DACC0" stroke-width="1.45"/>
+<path d="M-5 0H5" fill="none" stroke="#9DACC0" stroke-width="1.55"/>
+</g>
+<text x="623" y="30" font-size="18" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">308</text>
+<g transform="translate(623 63) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#ffffff" stroke="#546C85" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#546C85" stroke-width="1.7"/>
+</g>
+<g transform="translate(623 111) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#F4F7FA" stroke="#9DACC0" stroke-width="1.45"/>
+<path d="M-5 0H5" fill="none" stroke="#9DACC0" stroke-width="1.55"/>
+</g>
+<text x="690" y="30" font-size="18" fill="#42546B" font-weight="400" text-anchor="middle" letter-spacing="0">412</text>
+<g transform="translate(690 63) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#ffffff" stroke="#546C85" stroke-width="1.45"/>
+<path d="M-6 -6H6M-6 0H6M-6 6H2" fill="none" stroke="#546C85" stroke-width="1.7"/>
+</g>
+<g transform="translate(690 111) scale(1)">
+<rect x="-11" y="-14" width="22" height="28" fill="#F4F7FA" stroke="#9DACC0" stroke-width="1.45"/>
+<path d="M-5 0H5" fill="none" stroke="#9DACC0" stroke-width="1.55"/>
+</g>
+<text x="24" y="69" font-size="19" fill="#42546B" font-weight="400" text-anchor="start" letter-spacing="0">Off</text>
+<text x="24" y="117" font-size="19" fill="#095FBC" font-weight="400" text-anchor="start" letter-spacing="0">On</text>
+<text x="824" y="30" font-size="18" fill="#42546B" font-weight="500" text-anchor="middle" letter-spacing="0">Files opened</text>
+<text x="824" y="70" font-size="20" fill="#14253A" font-weight="400" text-anchor="middle" letter-spacing="0">8</text>
+<text x="824" y="118" font-size="20" fill="#095FBC" font-weight="400" text-anchor="middle" letter-spacing="0">2</text>
+<text x="978" y="30" font-size="18" fill="#42546B" font-weight="500" text-anchor="middle" letter-spacing="0">Rows read</text>
+<text x="978" y="70" font-size="20" fill="#14253A" font-weight="400" text-anchor="middle" letter-spacing="0">140</text>
+<text x="978" y="118" font-size="20" fill="#095FBC" font-weight="400" text-anchor="middle" letter-spacing="0">36</text>
+<path d="M24 87H1032" fill="none" stroke="#BFCEDD" stroke-width="1"/>
+<path d="M745 14V124" fill="none" stroke="#BFCEDD" stroke-width="1"/>
+</g>
+</svg>
