@@ -482,7 +482,8 @@ tidb_enable_ddl = true
 # [iceberg]
 # Maximum file readers per scan. The default is 2. Supported values are 1–8.
 # read-concurrency = 2
-# Opt in to byte-weighted task prefetch for uneven, delete-free Parquet scans.
+# Opt in to byte-weighted task prefetch. With no explicit reader limit,
+# eligible large, wide Parquet scans can target up to four readers.
 # adaptive-prefetch = false
 #
 # REST authentication for a SQL-managed Catalog using AUTH_PROFILE = 'reporting'.

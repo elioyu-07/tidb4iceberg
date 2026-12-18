@@ -373,7 +373,17 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	// The SDK's ordered queue can otherwise retain a whole task per reader.
 	limits := config.GetGlobalConfig().Iceberg
 	allowance := min(maxIcebergReaderAllowance, runtime.GOMAXPROCS(0))
-	requested := min(limits.IcebergReadConcurrency(), len(tasks), allowance)
+	readerLimit := limits.IcebergReadConcurrency()
+	if limits.AdaptivePrefetch && limits.ReadConcurrency == 0 {
+		// Only an unset limit permits automatic sizing. The existing per-scan
+		// byte cap and node admission still decide the effective concurrency.
+		target := automaticReadTarget(tasks, hasWideProjection(scan), readerLimit, allowance)
+		if target > readerLimit && stats != nil {
+			stats.AutoReadTarget = target
+		}
+		readerLimit = target
+	}
+	requested := min(readerLimit, len(tasks), allowance)
 	legacy := min(requested, int(maxPrefetchDataBytes/max(largestFile, 1)))
 	weights := adaptivePrefetchWeights(tasks, max(1, legacy), requested, limits.AdaptivePrefetch)
 	switch {
@@ -717,6 +727,7 @@ type ScanStats struct {
 	PlannedScanBytes        int64
 	PlanTime                time.Duration
 	ReadConcurrency         int
+	AutoReadTarget          int
 	AdaptivePrefetch        bool
 	PeakPrefetchBytes       int64
 	RuntimeBucketProjection bool

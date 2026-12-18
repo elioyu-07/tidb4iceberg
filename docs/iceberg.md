@@ -310,6 +310,14 @@ split tasks, tasks with row deletes, and scans where the budget cannot admit
 more readers than the fixed cap. No extra metadata or object requests are
 needed to make the scheduling decision.
 
+With adaptive prefetch enabled and no explicit `read-concurrency` (or 0),
+wide unsplit scans that project a string or binary column can target up to
+four readers. TiDB uses planned file bytes to decide whether there is enough
+work to use more readers, without fetching column statistics. The per-scan
+byte cap and process allowance still apply. `EXPLAIN ANALYZE` distinguishes
+the `auto_reader_target` from the effective `readers`. Explicit limits and
+deployments that leave adaptive prefetch disabled behave as before.
+
 When the adaptive path is used, `EXPLAIN ANALYZE` shows the peak concurrent
 readers and `peak_prefetch_estimated_bytes`. That byte estimate is not a Go
 heap limit or a sum of Arrow allocations; use the separate Arrow and query

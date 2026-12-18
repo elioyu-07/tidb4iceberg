@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,6 +58,34 @@ func TestIcebergAdaptivePrefetchEligibility(t *testing.T) {
 	require.Nil(t, adaptivePrefetchWeights(partial, 1, 3, true))
 	partial[0] = original[1]
 	require.Nil(t, adaptivePrefetchWeights(partial, 1, 3, true))
+}
+
+func TestIcebergAutomaticReadTarget(t *testing.T) {
+	makeTasks := func(n int, size int64) []table.FileScanTask {
+		tasks := make([]table.FileScanTask, n)
+		for i := range tasks {
+			builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+				fmt.Sprintf("s3://warehouse/table/part%d.parquet", i), iceberg.ParquetFile, nil, nil, nil, 10, size)
+			require.NoError(t, err)
+			tasks[i] = table.FileScanTask{File: builder.Build(), Length: size}
+		}
+		return tasks
+	}
+	const base = 2
+	const weight = 16 << 20
+	require.Equal(t, 2, automaticReadTarget(makeTasks(8, weight), true, base, 8))
+	require.Equal(t, 3, automaticReadTarget(makeTasks(12, weight), true, base, 8))
+	large := makeTasks(24, weight)
+	require.Equal(t, 4, automaticReadTarget(large, true, base, 8))
+	require.Equal(t, 3, automaticReadTarget(large, true, base, 3))
+	require.Equal(t, 2, automaticReadTarget(large, false, base, 8))
+	require.Equal(t, 2, automaticReadTarget(large[:2], true, base, 8))
+	require.Equal(t, 4, automaticReadTarget(makeTasks(12, math.MaxInt64), true, base, 8), "weight addition must saturate")
+	large[len(large)-1].Length--
+	require.Equal(t, 2, automaticReadTarget(large, true, base, 8))
+	large[len(large)-1].Length++
+	large[len(large)-1].DeleteFiles = []iceberg.DataFile{large[0].File}
+	require.Equal(t, 2, automaticReadTarget(large, true, base, 8))
 }
 
 func prefetchTestRecord(mem memory.Allocator, n int64) arrow.RecordBatch {

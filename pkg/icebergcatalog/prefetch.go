@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 )
 
@@ -36,6 +37,41 @@ func scanTaskFileBytes(task table.FileScanTask) int64 {
 		size += min(max(0, f.FileSizeBytes()), math.MaxInt64-size)
 	}
 	return size
+}
+
+// automaticReadTarget raises the opt-in default for wide, sustained reads.
+// Planned file bytes are a proxy for the work, not projected bytes or memory
+// consumption. Require enough work to amortize every additional reader.
+func automaticReadTarget(tasks []table.FileScanTask, wideProjection bool, baseline, allowance int) int {
+	const maxAutomaticReaders = 4
+	limit := min(maxAutomaticReaders, allowance, len(tasks))
+	if !wideProjection || limit <= baseline {
+		return baseline
+	}
+	var planned int64
+	for _, task := range tasks {
+		size := task.File.FileSizeBytes()
+		if size <= 0 || task.Start != 0 || task.Length != size ||
+			len(task.DeleteFiles)+len(task.EqualityDeleteFiles)+len(task.DeletionVectorFiles) != 0 {
+			return baseline
+		}
+		planned += min(size, int64(limit)*maxPrefetchDataBytes-planned)
+	}
+	return max(baseline, int(planned/maxPrefetchDataBytes))
+}
+
+func hasWideProjection(scan *table.Scan) bool {
+	schema, err := scan.Projection()
+	if err != nil {
+		return false
+	}
+	for _, field := range schema.Fields() {
+		switch field.Type.(type) {
+		case iceberg.StringType, iceberg.BinaryType:
+			return true
+		}
+	}
+	return false
 }
 
 // Adaptive prefetch is useful only if a contiguous group can beat the
