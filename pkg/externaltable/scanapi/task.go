@@ -5,7 +5,6 @@
 package scanapi
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -298,19 +297,6 @@ func (t *MPPQueryTask) MarkFallback() error {
 		}
 	}
 	return nil
-}
-
-// RunUntilCancelled is a small helper for callers that own a remote worker.
-// It makes cancellation observable without coupling the scan API to a worker
-// implementation.
-func (t *MPPQueryTask) RunUntilCancelled(ctx context.Context) error {
-	select {
-	case <-ctx.Done():
-		t.Cancel()
-		return ctx.Err()
-	default:
-		return nil
-	}
 }
 
 func (t *MPPQueryTask) activeAttempt(attempt SplitAttempt) (*splitExecution, error) {

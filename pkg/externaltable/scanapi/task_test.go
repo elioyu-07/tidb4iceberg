@@ -5,7 +5,6 @@
 package scanapi
 
 import (
-	"context"
 	"errors"
 	"testing"
 )
@@ -119,9 +118,6 @@ func TestMPPQueryTaskCancellationPropagatesAndDiscards(t *testing.T) {
 	}
 	if _, err := task.ResultRows(); !errors.Is(err, ErrIncompleteTask) {
 		t.Fatalf("result after cancel = %v", err)
-	}
-	if err := task.RunUntilCancelled(context.Background()); err != nil {
-		t.Fatal(err)
 	}
 }
 
