@@ -95,6 +95,20 @@ type MetadataCounter interface {
 	MetadataRowCount() (int64, bool)
 }
 
+// MetadataAggregate describes a scalar aggregate that storage may answer from
+// complete file metrics. The executor still owns the SQL aggregate semantics
+// and falls back to rows when the provider cannot prove the result.
+type MetadataAggregate struct {
+	Function string
+	FieldID  int64
+}
+
+// MetadataAggregator can try an exact scalar aggregate during Open.
+type MetadataAggregator interface {
+	EnableMetadataAggregate(MetadataAggregate)
+	MetadataAggregateValue() (types.Datum, bool)
+}
+
 // RuntimePruner consumes a complete, compatible build key set. A fallback
 // result must not exclude any rows. This interface is optional.
 type RuntimePruner interface {
@@ -118,6 +132,12 @@ type EstimateCoverage interface {
 // predicates agree exactly. The reader must separately prove the count.
 type MetadataCountPlanner interface {
 	MetadataCountCandidate(*expression.Schema, []*model.ColumnInfo, []expression.Expression) (string, bool)
+}
+
+// MetadataAggregatePlanner can nominate a min/max aggregate whose complete
+// file metrics can be checked by the provider during scan open.
+type MetadataAggregatePlanner interface {
+	MetadataAggregateCandidate(*expression.Schema, []*model.ColumnInfo, []expression.Expression, string, int64) (string, bool)
 }
 
 // RuntimeKeyPlanner validates a prospective build-key encoding against SQL

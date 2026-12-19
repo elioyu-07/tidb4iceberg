@@ -54,6 +54,8 @@ type batchReader struct {
 	buildWait                      time.Duration
 	tryMetadataCount               bool
 	metadataCount                  *int64
+	tryMetadataAggregate           *scanapi.MetadataAggregate
+	metadataAggregate              *types.Datum
 	skipScan                       bool
 }
 
@@ -72,6 +74,7 @@ func (e *batchReader) Open(ctx context.Context) error {
 	e.runtimeStatus, e.runtimeFallback = "", ""
 	e.runtimeKeys, e.buildWait = 0, 0
 	e.metadataCount = nil
+	e.metadataAggregate = nil
 	e.skipScan = false
 	e.stats = &ScanStats{ProfileRowGroups: e.opts.ProfileRowGroups}
 	if f := e.opts.JoinFilter; f != nil {
@@ -200,13 +203,18 @@ func (e *batchReader) openScan() error {
 	for i, col := range e.opts.Columns {
 		fields[i] = col.Name.O
 	}
-	opened, err := e.source.OpenWithRuntimeFilter(e.scanCtx, fields, e.filter, e.opts.BatchSize, e.stats, e.tryMetadataCount, e.runtimeFilter)
+	opened, err := e.source.OpenWithRuntimeFilter(e.scanCtx, fields, e.filter, e.opts.BatchSize, e.stats, e.tryMetadataCount, e.tryMetadataAggregate, e.runtimeFilter)
 	if err != nil {
 		return err
 	}
 	e.closeScan = opened.Close
 	e.metadataCount = opened.MetadataCount
+	e.metadataAggregate = opened.MetadataAggregate
 	if e.metadataCount != nil {
+		e.skipScan = true
+		return nil
+	}
+	if e.metadataAggregate != nil {
 		e.skipScan = true
 		return nil
 	}
@@ -378,7 +386,7 @@ func (e *batchReader) Close() error {
 			runtimeStatus: e.runtimeStatus, runtimeFallback: e.runtimeFallback, buildWait: e.buildWait, runtimeKeys: e.runtimeKeys,
 			runtimePlanning: e.stats.RuntimePlanning, runtimeFileMetrics: e.stats.RuntimeFileMetrics, runtimeRowGroups: e.stats.RuntimeRowGroups, runtimeBucketProjection: e.stats.RuntimeBucketProjection, partitions: e.stats.RuntimePartitions, droppedTasks: e.stats.RuntimeDroppedTasks, dataFiles: dataFiles, dataBytes: dataBytes,
 			planTime: e.stats.PlanTime, plannedDataBytes: e.stats.PlannedDataBytes, plannedScanBytes: e.stats.PlannedScanBytes, layers: e.stats.Layers(), plannedUniqueDataFiles: e.stats.PlannedUniqueDataFiles,
-			initialReadConcurrency: e.stats.InitialReadConcurrency, readConcurrency: e.stats.ReadConcurrency, autoReadTarget: e.stats.AutoReadTarget, adaptivePrefetch: e.stats.AdaptivePrefetch, peakPrefetchBytes: e.stats.PeakPrefetchBytes, metadataCount: e.metadataCount != nil,
+			initialReadConcurrency: e.stats.InitialReadConcurrency, readConcurrency: e.stats.ReadConcurrency, autoReadTarget: e.stats.AutoReadTarget, adaptivePrefetch: e.stats.AdaptivePrefetch, peakPrefetchBytes: e.stats.PeakPrefetchBytes, metadataCount: e.metadataCount != nil, metadataAggregate: e.metadataAggregate != nil,
 		})
 	}
 	e.stats = nil
@@ -465,11 +473,22 @@ func (e *batchReader) appendTime(req *chunk.Chunk, col int, input time.Time, tp 
 
 func (e *batchReader) EnableMetadataCount() { e.tryMetadataCount = true }
 
+func (e *batchReader) EnableMetadataAggregate(aggregate scanapi.MetadataAggregate) {
+	e.tryMetadataAggregate = &aggregate
+}
+
 func (e *batchReader) MetadataRowCount() (int64, bool) {
 	if e.metadataCount == nil {
 		return 0, false
 	}
 	return *e.metadataCount, true
+}
+
+func (e *batchReader) MetadataAggregateValue() (types.Datum, bool) {
+	if e.metadataAggregate == nil {
+		return types.Datum{}, false
+	}
+	return *e.metadataAggregate, true
 }
 
 type icebergRuntimeStats struct {
@@ -481,6 +500,7 @@ type icebergRuntimeStats struct {
 	adaptivePrefetch                                        bool
 	peakPrefetchBytes                                       int64
 	metadataCount                                           bool
+	metadataAggregate                                       bool
 	files, opens, bytesRead, peakArrow                      int64
 	runtimeStatus, runtimeFallback                          string
 	runtimePlanning                                         bool
@@ -512,6 +532,9 @@ func (s *icebergRuntimeStats) String() string {
 	}
 	if s.metadataCount {
 		info += ", metadata_count: true"
+	}
+	if s.metadataAggregate {
+		info += ", metadata_aggregate: true"
 	}
 	info += fmt.Sprintf(", data_files_opened: %d, data_read_bytes: %d", s.dataFiles, s.dataBytes)
 	if s.runtimeStatus != "" {
@@ -570,6 +593,7 @@ func (s *icebergRuntimeStats) Merge(other execdetails.RuntimeStats) {
 	s.adaptivePrefetch = s.adaptivePrefetch || n.adaptivePrefetch
 	s.peakPrefetchBytes = max(s.peakPrefetchBytes, n.peakPrefetchBytes)
 	s.metadataCount = s.metadataCount && n.metadataCount
+	s.metadataAggregate = s.metadataAggregate && n.metadataAggregate
 	s.files += n.files
 	s.opens += n.opens
 	s.bytesRead += n.bytesRead

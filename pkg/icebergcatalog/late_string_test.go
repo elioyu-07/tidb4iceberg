@@ -240,7 +240,7 @@ func testLateStringReaderAdmission(t *testing.T, root *url.URL, source string, r
 			options := []table.ScanOption{table.WithSelectedFields("key", "text")}
 			p := plannedScan{ctx: ctx, cancel: cancel, fsys: fs, pinned: tbl, scan: tbl.Scan(options...), options: options, closer: io.NopCloser(strings.NewReader("")), tasks: tasks, batchSize: 512,
 				lateRead: &lateStringRead{key: iceberg.NestedField{ID: 3, Name: "key"}, text: iceberg.NestedField{ID: 7, Name: "text"}, keyPos: 0, batch: 512, matches: func(v int64) bool { return v < 1000 }, mayMatch: func(lo, hi int64) bool { return lo < 1000 }}}
-			opened, err := p.read(stats, false, true)
+			opened, err := p.read(stats, false, nil, true)
 			require.NoError(t, err)
 			defer opened.Close()
 			var got int64

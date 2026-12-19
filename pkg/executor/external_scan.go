@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/privilege"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
@@ -147,6 +148,21 @@ func (e *externalScanExec) enableMetadataCountFor(plan *plannercore.PhysicalMemT
 	return ok
 }
 
+func (e *externalScanExec) enableMetadataAggregateFor(plan *plannercore.PhysicalMemTable, function string, fieldID int64) bool {
+	if e.plan != plan {
+		return false
+	}
+	aggregator, ok := e.reader.(scanapi.MetadataAggregator)
+	if ok {
+		aggregator.EnableMetadataAggregate(scanapi.MetadataAggregate{Function: function, FieldID: fieldID})
+	}
+	return ok
+}
+
 func (e *externalScanExec) metadataRowCount() (int64, bool) {
 	return e.reader.(scanapi.MetadataCounter).MetadataRowCount()
+}
+
+func (e *externalScanExec) metadataAggregateValue() (types.Datum, bool) {
+	return e.reader.(scanapi.MetadataAggregator).MetadataAggregateValue()
 }

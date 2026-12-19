@@ -2042,7 +2042,11 @@ func (b *executorBuilder) buildHashAgg(v *plannercore.PhysicalHashAgg) exec.Exec
 	}
 	agg := b.buildHashAggFromChildExec(src, v)
 	scan, _ := v.MetadataCountScan()
-	return withMetadataCount(agg, src, scan)
+	if scan != nil {
+		return withMetadataCount(agg, src, scan)
+	}
+	scan, _, metadata := v.MetadataAggregateScan()
+	return withMetadataAggregate(agg, src, scan, metadata.Function, metadata.FieldID)
 }
 
 func (b *executorBuilder) buildHashAggFromChildExec(childExec exec.Executor, v *plannercore.PhysicalHashAgg) *aggregate.HashAggExec {
@@ -2131,7 +2135,11 @@ func (b *executorBuilder) buildStreamAgg(v *plannercore.PhysicalStreamAgg) exec.
 	}
 	agg := b.buildStreamAggFromChildExec(src, v)
 	scan, _ := v.MetadataCountScan()
-	return withMetadataCount(agg, src, scan)
+	if scan != nil {
+		return withMetadataCount(agg, src, scan)
+	}
+	scan, _, metadata := v.MetadataAggregateScan()
+	return withMetadataAggregate(agg, src, scan, metadata.Function, metadata.FieldID)
 }
 
 func (b *executorBuilder) buildStreamAggFromChildExec(childExec exec.Executor, v *plannercore.PhysicalStreamAgg) *aggregate.StreamAggExec {

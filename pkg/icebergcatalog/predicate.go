@@ -455,6 +455,21 @@ func (e *icebergPredicateExtractor) MetadataCountCandidate(schema *expression.Sc
 	return label, pushed != nil && exact.Equals(pushed)
 }
 
+func (e *icebergPredicateExtractor) MetadataAggregateCandidate(_ *expression.Schema, columns []*model.ColumnInfo, conditions []expression.Expression, function string, fieldID int64) (string, bool) {
+	const label = "iceberg metadata aggregate candidate"
+	if (function != ast.AggFuncMin && function != ast.AggFuncMax) || len(conditions) != 0 || e.filter != nil || e.integerFilter != nil {
+		return "", false
+	}
+	for _, column := range columns {
+		if column.ID != fieldID {
+			continue
+		}
+		typ := column.FieldType.GetType()
+		return label, typ == mysql.TypeLong || typ == mysql.TypeLonglong
+	}
+	return "", false
+}
+
 // RuntimeJoinKeyKind validates that TiDB's equality semantics can safely
 // attribute complete build keys to this Iceberg field.
 func (e *icebergPredicateExtractor) RuntimeJoinKeyKind(cond *expression.ScalarFunction, build, probe *types.FieldType, source *model.ColumnInfo) (externaltable.JoinKeyKind, bool) {

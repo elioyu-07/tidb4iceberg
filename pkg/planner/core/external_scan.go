@@ -74,6 +74,79 @@ func (p *basePhysicalAgg) MetadataCountScan() (*PhysicalMemTable, string) {
 	return scan, label
 }
 
+// MetadataAggregateScan identifies a scalar MIN or MAX over one external scan.
+// The provider must prove the result from complete file metrics, otherwise the
+// executor keeps the ordinary aggregate path.
+func (p *basePhysicalAgg) MetadataAggregateScan() (*PhysicalMemTable, string, scanapi.MetadataAggregate) {
+	if len(p.GroupByItems) != 0 || len(p.AggFuncs) != 1 || len(p.Children()) != 1 {
+		return nil, "", scanapi.MetadataAggregate{}
+	}
+	agg := p.AggFuncs[0]
+	if (agg.Name != ast.AggFuncMin && agg.Name != ast.AggFuncMax) || (agg.Mode != aggregation.CompleteMode && agg.Mode != aggregation.FinalMode) ||
+		agg.HasDistinct || len(agg.OrderByItems) != 0 || len(agg.Args) != 1 {
+		return nil, "", scanapi.MetadataAggregate{}
+	}
+	arg, ok := agg.Args[0].(*expression.Column)
+	if !ok {
+		return nil, "", scanapi.MetadataAggregate{}
+	}
+
+	child := p.Children()[0]
+	var conditions []expression.Expression
+	for {
+		switch node := child.(type) {
+		case *PhysicalSelection:
+			if len(node.Children()) != 1 {
+				return nil, "", scanapi.MetadataAggregate{}
+			}
+			conditions = node.Conditions
+			child = node.Children()[0]
+		case *PhysicalLimit:
+			if len(node.Children()) != 1 {
+				return nil, "", scanapi.MetadataAggregate{}
+			}
+			child = node.Children()[0]
+		case *PhysicalTopN:
+			if len(node.Children()) != 1 {
+				return nil, "", scanapi.MetadataAggregate{}
+			}
+			child = node.Children()[0]
+		case *PhysicalTableReader:
+			child = node.GetTablePlan()
+		default:
+			goto unwrapped
+		}
+	}
+
+unwrapped:
+	scan, ok := child.(*PhysicalMemTable)
+	if !ok || scan.ExternalRead == nil || scan.ExternalJoinFilter != nil {
+		return nil, "", scanapi.MetadataAggregate{}
+	}
+	provider, ok := scan.ExternalScanPlanner().(scanapi.MetadataAggregatePlanner)
+	if !ok {
+		return nil, "", scanapi.MetadataAggregate{}
+	}
+	fieldID := int64(0)
+	for i, column := range scan.Schema().Columns {
+		if column.UniqueID == arg.UniqueID && i < len(scan.Columns) {
+			fieldID = scan.Columns[i].ID
+			break
+		}
+	}
+	if fieldID == 0 {
+		fieldID = arg.ID
+	}
+	if fieldID == 0 {
+		return nil, "", scanapi.MetadataAggregate{}
+	}
+	label, eligible := provider.MetadataAggregateCandidate(scan.Schema(), scan.Columns, conditions, agg.Name, fieldID)
+	if !eligible {
+		return nil, "", scanapi.MetadataAggregate{}
+	}
+	return scan, label, scanapi.MetadataAggregate{Function: agg.Name, FieldID: fieldID}
+}
+
 // GetPlanCostVer1 prices external scans using file or snapshot statistics when available.
 func (p *PhysicalMemTable) GetPlanCostVer1(taskType property.TaskType, option *optimizetrace.PlanCostOption) (float64, error) {
 	if p.ExternalEstimate == nil {

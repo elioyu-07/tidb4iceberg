@@ -46,6 +46,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/externaltable/scanapi"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/types"
 	"gocloud.dev/blob/s3blob"
 	"golang.org/x/sync/semaphore"
 )
@@ -161,10 +164,11 @@ func (s *ScanSource) Snapshots() []table.Snapshot {
 
 // OpenedScan holds an exact metadata count or a stream of Arrow records.
 type OpenedScan struct {
-	Schema        *arrow.Schema
-	Records       iter.Seq2[arrow.RecordBatch, error]
-	Close         func() error
-	MetadataCount *int64
+	Schema            *arrow.Schema
+	Records           iter.Seq2[arrow.RecordBatch, error]
+	Close             func() error
+	MetadataCount     *int64
+	MetadataAggregate *types.Datum
 }
 
 // plannedScan owns the immutable source, static filter, planned work and its
@@ -232,13 +236,13 @@ func (s *ScanSource) plan(ctx context.Context, fields []string, filter, earlyFil
 func (s *ScanSource) Open(ctx context.Context, fields []string, filter iceberg.BooleanExpression,
 	batchSize int, stats *ScanStats, tryMetadataCount bool,
 ) (*OpenedScan, error) {
-	return s.OpenWithRuntimeFilter(ctx, fields, filter, batchSize, stats, tryMetadataCount, nil)
+	return s.OpenWithRuntimeFilter(ctx, fields, filter, batchSize, stats, tryMetadataCount, nil, nil)
 }
 
 // OpenWithRuntimeFilter applies a completed runtime filter before opening data.
 // Keep task residuals intact; the SQL join remains authoritative.
 func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string, filter iceberg.BooleanExpression,
-	batchSize int, stats *ScanStats, tryMetadataCount bool, runtimeFilter *RuntimePartitionFilter,
+	batchSize int, stats *ScanStats, tryMetadataCount bool, metadataAggregate *scanapi.MetadataAggregate, runtimeFilter *RuntimePartitionFilter,
 ) (*OpenedScan, error) {
 	earlyFilter := s.identityRuntimePlanningFilter(runtimeFilter)
 	p, err := s.plan(ctx, fields, filter, earlyFilter, batchSize, stats)
@@ -271,7 +275,7 @@ func (s *ScanSource) OpenWithRuntimeFilter(ctx context.Context, fields []string,
 	if runtimeFilter == nil && filter != nil && batchSize > 0 {
 		p.lateRead = planLateStringRead(p.scan, filter, p.tasks, batchSize)
 	}
-	return p.read(stats, tryMetadataCount, filter != nil)
+	return p.read(stats, tryMetadataCount, metadataAggregate, filter != nil)
 }
 
 // applyRuntimeTaskFilter uses iceberg-go's task residual interface, which
@@ -305,7 +309,7 @@ func (s *ScanSource) applyRuntimeTaskFilter(plan *plannedScan, static iceberg.Bo
 	return true
 }
 
-func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter bool) (*OpenedScan, error) {
+func (p *plannedScan) read(stats *ScanStats, tryMetadataCount bool, metadataAggregate *scanapi.MetadataAggregate, hasStaticFilter bool) (*OpenedScan, error) {
 	tasks := p.tasks
 	scan := p.scan
 	workers := 1
@@ -328,6 +332,11 @@ func (p *plannedScan) read(stats *ScanStats, tryMetadataCount, hasStaticFilter b
 	if tryMetadataCount && !p.taskRowFilter {
 		if count, exact := countIcebergTasks(tasks, hasStaticFilter); exact {
 			return &OpenedScan{MetadataCount: &count, Close: closeScan}, nil
+		}
+	}
+	if metadataAggregate != nil && !p.taskRowFilter && !hasStaticFilter {
+		if value, exact := aggregateIcebergTasks(tasks, p.pinned.Schema(), *metadataAggregate); exact {
+			return &OpenedScan{MetadataAggregate: &value, Close: closeScan}, nil
 		}
 	}
 	var largestFile int64
@@ -493,6 +502,60 @@ func countIcebergTasks(tasks []table.FileScanTask, hasFilter bool) (int64, bool)
 		}
 	}
 	return count, true
+}
+
+// aggregateIcebergTasks answers integer MIN/MAX from complete Parquet file
+// metrics. It deliberately requires every participating row to be non-null
+// and declines delete files, unknown bounds, split ranges, and duplicate files.
+func aggregateIcebergTasks(tasks []table.FileScanTask, schema *iceberg.Schema, aggregate scanapi.MetadataAggregate) (types.Datum, bool) {
+	if aggregate.Function != ast.AggFuncMin && aggregate.Function != ast.AggFuncMax {
+		return types.Datum{}, false
+	}
+	field, ok := schema.FindFieldByID(int(aggregate.FieldID))
+	if !ok || (field.Type != (iceberg.Int32Type{}) && field.Type != (iceberg.Int64Type{})) {
+		return types.Datum{}, false
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	var value int64
+	found := false
+	for _, task := range tasks {
+		if task.Start != 0 || task.File.FileFormat() != iceberg.ParquetFile ||
+			len(task.DeleteFiles)+len(task.EqualityDeleteFiles)+len(task.DeletionVectorFiles) != 0 {
+			return types.Datum{}, false
+		}
+		path := task.File.FilePath()
+		if _, duplicate := seen[path]; duplicate {
+			continue
+		}
+		seen[path] = struct{}{}
+		rows := task.File.Count()
+		if rows < 0 {
+			return types.Datum{}, false
+		}
+		if rows == 0 {
+			continue
+		}
+		nulls, known := task.File.NullValueCounts()[int(aggregate.FieldID)]
+		if !known || nulls != 0 {
+			return types.Datum{}, false
+		}
+		bounds := task.File.LowerBoundValues()
+		if aggregate.Function == ast.AggFuncMax {
+			bounds = task.File.UpperBoundValues()
+		}
+		bound, known := bounds[int(aggregate.FieldID)]
+		current, valid := estimateIntegerBound(field.Type, bound)
+		if !known || !valid {
+			return types.Datum{}, false
+		}
+		if !found || (aggregate.Function == ast.AggFuncMin && current < value) || (aggregate.Function == ast.AggFuncMax && current > value) {
+			value, found = current, true
+		}
+	}
+	if !found {
+		return types.NewDatum(nil), true
+	}
+	return types.NewIntDatum(value), true
 }
 
 // Use only operator-configured I/O. REST table properties can carry credentials or endpoint overrides.
