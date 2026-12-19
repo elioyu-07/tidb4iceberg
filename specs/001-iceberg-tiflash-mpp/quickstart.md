@@ -100,9 +100,10 @@ The following contract-level checks are implemented in the working branches.
   with the repository Go toolchain.
 - TiFlash `tilake/external-scan-capability` adds an independent
   `IcebergSplitScheduler` with staged output, idempotent completion, retry
-  reassignment, cancellation propagation, and fallback isolation. Its GoogleTest
-  source is present, but this checkout has no usable C++ compiler, so the binary
-  remains an environment gate.
+  reassignment, cancellation propagation, and fallback isolation. After
+  installing GCC/Clang, the standalone GoogleTest binary ran all three scheduler
+  tests successfully. The full TiFlash build and descriptor-capability binary
+  still require the repository's generated/protobuf dependency set.
 - tipb `tilake/external-scan-protocol` is at `4ee2576` and TiFlash capability
   validation is at `f4cb1c1`. These are protocol/worker contract branches only.
 
