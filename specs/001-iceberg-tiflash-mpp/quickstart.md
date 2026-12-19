@@ -109,5 +109,8 @@ The following contract-level checks are implemented in the working branches.
 
 The native TiFlash Parquet/Arrow reader, full-stack failure injection, and
 cross-repository release matrix still require the selected TiFlash build
-environment and owner review. The capability gate therefore remains disabled by
-default until those gates are recorded.
+environment and owner review. The local TiFlash CMake configuration now reaches
+the AWS SDK source patch step with Clang and system dependencies installed, but
+the pinned `contrib/aws` plus aws-c-* submodules are not downloaded yet. The
+capability gate therefore remains disabled by default until those gates are
+recorded.
