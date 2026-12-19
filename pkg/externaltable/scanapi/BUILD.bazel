@@ -2,7 +2,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "scanapi",
-    srcs = ["catalog.go", "descriptor.go", "scan.go"],
+    srcs = ["catalog.go", "consistency.go", "descriptor.go", "evidence.go", "routing.go", "scan.go", "semantics.go", "task.go"],
     importpath = "github.com/pingcap/tidb/pkg/externaltable/scanapi",
     visibility = ["//visibility:public"],
     deps = [

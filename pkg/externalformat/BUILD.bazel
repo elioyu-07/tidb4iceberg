@@ -1,0 +1,11 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "externalformat",
+    srcs = ["adapter.go"],
+    importpath = "github.com/pingcap/tidb/pkg/externalformat",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/externaltable/scanapi",
+    ],
+)

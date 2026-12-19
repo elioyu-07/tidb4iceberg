@@ -14,16 +14,20 @@
 
 package scanapi
 
-import "errors"
+import (
+	"errors"
+	"strings"
+)
 
 // DescriptorVersion is the first format-neutral ExternalScan contract version.
 const DescriptorVersion uint32 = 1
 
 var (
-	ErrInvalidDescriptor       = errors.New("invalid external scan descriptor")
-	ErrUnsupportedDescriptor   = errors.New("unsupported external scan descriptor version")
-	ErrMissingExternalFormat   = errors.New("external scan descriptor has no format")
-	ErrMissingStorageProfile   = errors.New("external scan descriptor has no storage profile reference")
+	ErrInvalidDescriptor      = errors.New("invalid external scan descriptor")
+	ErrUnsupportedDescriptor  = errors.New("unsupported external scan descriptor version")
+	ErrMissingExternalFormat  = errors.New("external scan descriptor has no format")
+	ErrMissingStorageProfile  = errors.New("external scan descriptor has no storage profile reference")
+	ErrCredentialInDescriptor = errors.New("external scan descriptor contains credential material")
 )
 
 // ExternalTableFormat identifies a provider adapter without exposing its SDK
@@ -36,14 +40,14 @@ type ExternalTableFormat struct {
 
 // ExternalSnapshotBinding is immutable across all splits in one statement.
 type ExternalSnapshotBinding struct {
-	Format           ExternalTableFormat
-	TableIdentity    string
-	VersionIdentity  string
-	SchemaIdentity   string
-	FormatPayload    []byte
-	ConsistencyMode  string
-	TiKVReadTS       uint64
-	CDCWatermark     []byte
+	Format          ExternalTableFormat
+	TableIdentity   string
+	VersionIdentity string
+	SchemaIdentity  string
+	FormatPayload   []byte
+	ConsistencyMode string
+	TiKVReadTS      uint64
+	CDCWatermark    []byte
 }
 
 // ExternalScanSplit is a replayable unit of external work. FormatPayload is
@@ -64,11 +68,11 @@ type ExternalScanSplit struct {
 
 // ExternalResourceLimits bounds work independently of the provider.
 type ExternalResourceLimits struct {
-	MaxBytes             uint64
-	MaxRequests          uint64
-	MaxMemoryBytes       uint64
-	DeadlineUnixMillis   uint64
-	MaxConcurrentSplits  uint32
+	MaxBytes            uint64
+	MaxRequests         uint64
+	MaxMemoryBytes      uint64
+	DeadlineUnixMillis  uint64
+	MaxConcurrentSplits uint32
 }
 
 // ExternalScanDescriptor is the TiDB-side representation of the format-neutral
@@ -115,10 +119,37 @@ func (d *ExternalScanDescriptor) Validate() error {
 	if d.StorageProfileRef == "" {
 		return ErrMissingStorageProfile
 	}
+	if d.QueryID == "" || d.FragmentID == "" || d.Binding.TableIdentity == "" || d.Binding.VersionIdentity == "" || d.Binding.SchemaIdentity == "" {
+		return ErrInvalidDescriptor
+	}
+	if d.Binding.ConsistencyMode != "snapshot_at_start" && d.Binding.ConsistencyMode != "cdc_watermark" && d.Binding.ConsistencyMode != "materialized_strong" {
+		return ErrInvalidDescriptor
+	}
+	if containsCredentialMaterial(d.StorageProfileRef) {
+		return ErrCredentialInDescriptor
+	}
+	seen := make(map[string]struct{}, len(d.Splits))
 	for _, split := range d.Splits {
 		if split.ID == "" || split.FileURI == "" || split.FileFormat == "" {
 			return ErrInvalidDescriptor
 		}
+		if _, exists := seen[split.ID]; exists {
+			return ErrInvalidDescriptor
+		}
+		seen[split.ID] = struct{}{}
+		if containsCredentialMaterial(split.FileURI) {
+			return ErrCredentialInDescriptor
+		}
 	}
 	return nil
+}
+
+func containsCredentialMaterial(value string) bool {
+	value = strings.ToLower(value)
+	for _, marker := range []string{"password=", "secret=", "token=", "access_key=", "bearer "} {
+		if strings.Contains(value, marker) {
+			return true
+		}
+	}
+	return false
 }
