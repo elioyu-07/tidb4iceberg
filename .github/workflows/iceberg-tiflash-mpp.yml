@@ -1,0 +1,113 @@
+name: Iceberg TiFlash MPP contract matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      tipb_ref:
+        description: tipb commit or branch
+        required: true
+        default: master
+      tiflash_ref:
+        description: TiFlash commit or branch
+        required: true
+        default: master
+      kvproto_ref:
+        description: kvproto commit or branch
+        required: true
+        default: master
+      tikv_ref:
+        description: TiKV baseline commit or branch
+        required: true
+        default: master
+      pd_ref:
+        description: PD baseline commit or branch
+        required: true
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: pingcap/tipb
+          ref: ${{ inputs.tipb_ref }}
+          path: tipb
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24'
+      - name: Test generated protocol package
+        working-directory: tipb
+        run: go test ./go-tipb
+      - name: Record protocol SHA
+        working-directory: tipb
+        run: git rev-parse HEAD
+
+  tidb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Test external scan contracts
+        run: go test ./pkg/externaltable/scanapi ./pkg/externalformat
+      - name: Record TiDB SHA
+        run: git rev-parse HEAD
+
+  tiflash:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: pingcap/tiflash
+          ref: ${{ inputs.tiflash_ref }}
+          path: tiflash
+      - name: Check TiFlash contract sources
+        working-directory: tiflash
+        run: |
+          test -f dbms/src/Flash/Coprocessor/ExternalScanCapabilityGate.h
+          test -f dbms/src/Flash/Mpp/IcebergSplitScheduler.h
+          git diff --check
+      - name: Record TiFlash SHA
+        working-directory: tiflash
+        run: git rev-parse HEAD
+
+  unchanged-baselines:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: kvproto
+            repository: pingcap/kvproto
+            ref: ${{ inputs.kvproto_ref }}
+            check: cargo metadata --no-deps --format-version 1 >/dev/null
+          - name: tikv
+            repository: tikv/tikv
+            ref: ${{ inputs.tikv_ref }}
+            check: cargo metadata --no-deps --format-version 1 >/dev/null
+          - name: pd
+            repository: tikv/pd
+            ref: ${{ inputs.pd_ref }}
+            check: go list ./... >/dev/null
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: ${{ matrix.name }}
+      - uses: actions/setup-go@v6
+        if: matrix.name == 'pd'
+        with:
+          go-version: '1.24'
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.name != 'pd'
+      - name: Run unchanged baseline metadata check
+        working-directory: ${{ matrix.name }}
+        run: ${{ matrix.check }}
+      - name: Record baseline SHA
+        working-directory: ${{ matrix.name }}
+        run: git rev-parse HEAD
