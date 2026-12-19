@@ -36,3 +36,14 @@ func TestChooseRouteUsesDeterministicTieBreak(t *testing.T) {
 		t.Fatalf("unexpected deterministic tie break: %#v", chosen)
 	}
 }
+
+func TestChooseRouteForShapeRequiresMixedJoinAggregateSupport(t *testing.T) {
+	base := ConsistencyContext{Mode: ConsistencySnapshotAtStart, IcebergSnapshots: map[string]string{"lake": "s1"}, TiKVReadTS: 100}
+	chosen, ok := ChooseRouteForShape([]CostAlternative{
+		{Route: RouteMixedMPP, EstimatedCPU: 1, Eligible: true, SupportsJoinAgg: false, Consistency: base},
+		{Route: RouteNativeTiFlash, EstimatedCPU: 5, Eligible: true, Consistency: base},
+	}, true, true)
+	if !ok || chosen.Route != RouteNativeTiFlash {
+		t.Fatalf("unsupported mixed shape was selected: %#v", chosen)
+	}
+}

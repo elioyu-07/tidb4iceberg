@@ -41,15 +41,25 @@ func (c CostAlternative) score() float64 {
 // candidate that moves both large inputs to TiDB is ineligible even when its
 // arithmetic score is lower.
 func ChooseRoute(candidates []CostAlternative, mixed bool) (CostAlternative, bool) {
+	return ChooseRouteForShape(candidates, mixed, false)
+}
+
+// ChooseRouteForShape adds the physical-shape requirement used by mixed JOIN
+// and aggregation planning. An MPP candidate that cannot execute the required
+// shape is rejected even if its scan-only score is lower.
+func ChooseRouteForShape(candidates []CostAlternative, mixed, requiresJoinAgg bool) (CostAlternative, bool) {
 	eligible := make([]CostAlternative, 0, len(candidates))
 	for _, candidate := range candidates {
 		if !candidate.Eligible {
 			continue
 		}
+		if requiresJoinAgg && candidate.Route == RouteMixedMPP && !candidate.SupportsJoinAgg {
+			continue
+		}
 		if mixed && candidate.LargeInput && candidate.InputBytesToTiDB > 0 && candidate.Route == RouteTiDBFallback {
 			continue
 		}
-		if err := candidate.Consistency.Validate(mixed && candidate.Route == RouteMixedMPP); err != nil {
+		if err := candidate.Consistency.Validate(mixed); err != nil {
 			continue
 		}
 		eligible = append(eligible, candidate)
