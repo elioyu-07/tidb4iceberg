@@ -457,12 +457,15 @@ func (e *icebergPredicateExtractor) MetadataCountCandidate(schema *expression.Sc
 
 func (e *icebergPredicateExtractor) MetadataAggregateCandidate(_ *expression.Schema, columns []*model.ColumnInfo, conditions []expression.Expression, function string, fieldID int64) (string, bool) {
 	const label = "iceberg metadata aggregate candidate"
-	if (function != ast.AggFuncMin && function != ast.AggFuncMax) || len(conditions) != 0 || e.filter != nil || e.integerFilter != nil {
+	if (function != ast.AggFuncCount && function != ast.AggFuncMin && function != ast.AggFuncMax) || len(conditions) != 0 || e.filter != nil || e.integerFilter != nil {
 		return "", false
 	}
 	for _, column := range columns {
 		if column.ID != fieldID {
 			continue
+		}
+		if function == ast.AggFuncCount {
+			return label, true
 		}
 		typ := column.FieldType.GetType()
 		return label, typ == mysql.TypeLong || typ == mysql.TypeLonglong

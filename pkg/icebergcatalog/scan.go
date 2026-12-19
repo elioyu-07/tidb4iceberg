@@ -508,16 +508,17 @@ func countIcebergTasks(tasks []table.FileScanTask, hasFilter bool) (int64, bool)
 // metrics. It deliberately requires every participating row to be non-null
 // and declines delete files, unknown bounds, split ranges, and duplicate files.
 func aggregateIcebergTasks(tasks []table.FileScanTask, schema *iceberg.Schema, aggregate scanapi.MetadataAggregate) (types.Datum, bool) {
-	if aggregate.Function != ast.AggFuncMin && aggregate.Function != ast.AggFuncMax {
+	if aggregate.Function != ast.AggFuncCount && aggregate.Function != ast.AggFuncMin && aggregate.Function != ast.AggFuncMax {
 		return types.Datum{}, false
 	}
 	field, ok := schema.FindFieldByID(int(aggregate.FieldID))
-	if !ok || (field.Type != (iceberg.Int32Type{}) && field.Type != (iceberg.Int64Type{})) {
+	if !ok || aggregate.Function != ast.AggFuncCount && field.Type != (iceberg.Int32Type{}) && field.Type != (iceberg.Int64Type{}) {
 		return types.Datum{}, false
 	}
 	seen := make(map[string]struct{}, len(tasks))
 	var value int64
 	found := false
+	var count int64
 	for _, task := range tasks {
 		if task.Start != 0 || task.File.FileFormat() != iceberg.ParquetFile ||
 			len(task.DeleteFiles)+len(task.EqualityDeleteFiles)+len(task.DeletionVectorFiles) != 0 {
@@ -539,6 +540,13 @@ func aggregateIcebergTasks(tasks []table.FileScanTask, schema *iceberg.Schema, a
 		if !known || nulls != 0 {
 			return types.Datum{}, false
 		}
+		if aggregate.Function == ast.AggFuncCount {
+			if rows > math.MaxInt64-count {
+				return types.Datum{}, false
+			}
+			count += rows
+			continue
+		}
 		bounds := task.File.LowerBoundValues()
 		if aggregate.Function == ast.AggFuncMax {
 			bounds = task.File.UpperBoundValues()
@@ -551,6 +559,9 @@ func aggregateIcebergTasks(tasks []table.FileScanTask, schema *iceberg.Schema, a
 		if !found || (aggregate.Function == ast.AggFuncMin && current < value) || (aggregate.Function == ast.AggFuncMax && current > value) {
 			value, found = current, true
 		}
+	}
+	if aggregate.Function == ast.AggFuncCount {
+		return types.NewIntDatum(count), true
 	}
 	if !found {
 		return types.NewDatum(nil), true

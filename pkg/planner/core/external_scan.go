@@ -82,7 +82,7 @@ func (p *basePhysicalAgg) MetadataAggregateScan() (*PhysicalMemTable, string, sc
 		return nil, "", scanapi.MetadataAggregate{}
 	}
 	agg := p.AggFuncs[0]
-	if (agg.Name != ast.AggFuncMin && agg.Name != ast.AggFuncMax) || (agg.Mode != aggregation.CompleteMode && agg.Mode != aggregation.FinalMode) ||
+	if (agg.Name != ast.AggFuncCount && agg.Name != ast.AggFuncMin && agg.Name != ast.AggFuncMax) || (agg.Mode != aggregation.CompleteMode && agg.Mode != aggregation.FinalMode) ||
 		agg.HasDistinct || len(agg.OrderByItems) != 0 || len(agg.Args) != 1 {
 		return nil, "", scanapi.MetadataAggregate{}
 	}
