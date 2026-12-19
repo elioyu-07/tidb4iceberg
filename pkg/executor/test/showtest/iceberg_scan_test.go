@@ -190,6 +190,18 @@ func TestIcebergStreamingSQL(t *testing.T) {
 	tk.MustContainErrMsg("execute iceberg_stmt using @min_id", "require an autocommit SELECT")
 	tk.MustExec("rollback")
 	tk.MustExec("deallocate prepare iceberg_stmt")
+
+	// Keep a small complex-SQL contract beside the basic scan checks. These
+	// queries must retain ordinary TiDB semantics while the external relation
+	// supplies rows and metadata.
+	tk.MustQuery("with lake_rows as (select id, title from lake.analytics.orders where id > 1) select id, title from lake_rows order by id").
+		Check(testkit.Rows("2 <nil>", "3 blue"))
+	tk.MustQuery("select id, row_number() over (order by id) from lake.analytics.orders order by id").
+		Check(testkit.Rows("1 1", "2 2", "3 3"))
+	tk.MustQuery("select o.id, n.name from (select id from lake.analytics.orders where id >= 2) o join native_ids n on n.id = o.id order by o.id").
+		Check(testkit.Rows("2 second"))
+	tk.MustQuery("select o.id from lake.analytics.orders o where exists (select 1 from native_ids n where n.id = o.id and n.name is not null) order by o.id").
+		Check(testkit.Rows("1", "2"))
 }
 
 func checkIcebergHashJoinFilter(t *testing.T, tk *testkit.TestKit) {
