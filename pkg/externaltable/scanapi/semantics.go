@@ -30,6 +30,7 @@ type SemanticPolicy struct {
 	SchemaEvolution   bool
 	BoundSchemaID     string
 	ProjectedSchemaID string
+	UsesTimestamps    bool
 	Timezone          *time.Location
 }
 
@@ -45,7 +46,7 @@ func (p SemanticPolicy) Validate() error {
 	if !p.SchemaEvolution && p.BoundSchemaID != p.ProjectedSchemaID {
 		return ErrSchemaIdentityMismatch
 	}
-	if p.Timezone == nil {
+	if p.UsesTimestamps && p.Timezone == nil {
 		return ErrTimezoneRequired
 	}
 	return nil

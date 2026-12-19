@@ -25,8 +25,15 @@ func TestSemanticPolicyRejectsSchemaChangeWithoutEvolution(t *testing.T) {
 }
 
 func TestSemanticPolicyRequiresTimezone(t *testing.T) {
-	policy := SemanticPolicy{DeleteMode: DeleteModeNone, BoundSchemaID: "schema-1", ProjectedSchemaID: "schema-1"}
+	policy := SemanticPolicy{DeleteMode: DeleteModeNone, BoundSchemaID: "schema-1", ProjectedSchemaID: "schema-1", UsesTimestamps: true}
 	if !errors.Is(policy.Validate(), ErrTimezoneRequired) {
 		t.Fatalf("expected timezone requirement, got %v", policy.Validate())
+	}
+}
+
+func TestSemanticPolicyAllowsNonTemporalScanWithoutTimezone(t *testing.T) {
+	policy := SemanticPolicy{DeleteMode: DeleteModeNone, BoundSchemaID: "schema-1", ProjectedSchemaID: "schema-1"}
+	if err := policy.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }
