@@ -146,3 +146,9 @@ type MetadataAggregatePlanner interface {
 type RuntimeKeyPlanner interface {
 	RuntimeJoinKeyKind(*expression.ScalarFunction, *types.FieldType, *types.FieldType, *model.ColumnInfo) (externaltable.JoinKeyKind, bool)
 }
+
+// ExternalScanCapabilityGate selects a remote worker only when it supports the
+// format-neutral descriptor and the requested provider semantics.
+type ExternalScanCapabilityGate interface {
+	CanExecuteExternalScan(ExternalScanDescriptor) (bool, string)
+}
